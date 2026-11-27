@@ -2315,6 +2315,10 @@ class TagCategoryCreate(BaseModel):
     values: list[str] = Field(default_factory=list)
     # Refonte préférences (068) : autorise le choix d'un secteur principal
     primary_enabled: bool = Field(default=False)
+    # Groupes & droits (071) : "user" (préférence libre) | "admin" (droit métier)
+    assignment: str = Field(default='user', pattern=r'^(user|admin)$')
+    # « Applications concernées » (renseignement, pas un filtre du jeton)
+    app_ids: list[int] = Field(default_factory=list)
 
     @model_validator(mode='after')
     def validate_source_app(self):
@@ -2332,6 +2336,23 @@ class TagCategoryUpdate(BaseModel):
     source: Optional[str] = Field(None, pattern=r'^(csv|m2m)$')
     source_app_id: Optional[int] = None
     primary_enabled: Optional[bool] = None
+    # Groupes & droits (071) : bascule Libre <-> Droit (409 si la catégorie sert)
+    assignment: Optional[str] = Field(None, pattern=r'^(user|admin)$')
+    # Remplacement complet des « Applications concernées » si fourni
+    app_ids: Optional[list[int]] = None
+
+
+class TagCategoryAppRef(BaseModel):
+    """Application concernée par un droit (renseignement)."""
+    id: int
+    slug: str
+    name: str
+
+
+class TagCategoryUsage(BaseModel):
+    """État d'usage d'une catégorie : lignes user_tags et groupes distincts."""
+    users: int = 0
+    groups: int = 0
 
 
 class TagCategoryResponse(BaseModel):
@@ -2347,6 +2368,12 @@ class TagCategoryResponse(BaseModel):
     primary_enabled: bool = False
     created_at: datetime
     updated_at: datetime
+    # Groupes & droits (071) : "user" (préférence libre) | "admin" (droit métier)
+    assignment: str = 'user'
+    # « Applications concernées » et état d'usage — peuplés par les routes de
+    # lecture/écriture (_category_extras) ; vides par défaut (rétro-compatible).
+    apps: list[TagCategoryAppRef] = Field(default_factory=list)
+    in_use: TagCategoryUsage = Field(default_factory=TagCategoryUsage)
     # Fraîcheur des valeurs affichées ("live" | "cache" | "csv") — champ
     # calculé par la route (résolveur live) ; nom distinct de la colonne
     # `source` (csv|m2m) pour éviter toute collision.

@@ -5,9 +5,9 @@
 Routes pour la gestion des tags utilisateur globaux.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update
+from sqlalchemy import select, update, delete, func
 from sqlalchemy.orm import selectinload
 from datetime import timedelta
 import httpx
@@ -15,18 +15,30 @@ import time
 
 from app.database import get_db
 from app.auth import get_current_admin, get_current_user, get_current_entity, create_access_token
-from app.models import User, Application, TagCategory, UserTag, UserTagSeen
+from app.models import (
+    User,
+    Application,
+    TagCategory,
+    TagCategoryApp,
+    UserTag,
+    UserTagSeen,
+    UserGroup,
+    UserGroupRight,
+)
 from app.schemas import (
     TagCategoryCreate,
     TagCategoryUpdate,
     TagCategoryResponse,
     TagCategoryListResponse,
+    TagCategoryAppRef,
+    TagCategoryUsage,
     UserTagsResponse,
     UserTagsUpdate,
     UserTagsAcknowledge,
     UserTagsAcknowledgeResponse,
 )
 from app.routes.events import notify_event
+from app.routes.audit import log_action
 
 router = APIRouter(prefix="/api/tags", tags=["Tags"])
 
@@ -380,6 +392,55 @@ async def _app_names_by_id(db: AsyncSession, app_ids: set[int]) -> dict[int, str
     return {row[0]: row[1] for row in result.all()}
 
 
+async def _category_extras(
+    db: AsyncSession, category_ids: set[int]
+) -> tuple[dict[int, list[TagCategoryAppRef]], dict[int, TagCategoryUsage]]:
+    """Décorations « Applications concernées » et état d'usage (plan tâche 4).
+
+    Trois requêtes groupées, aucun N+1 :
+    - liaisons TagCategoryApp ⋈ Application (tri par nom d'application) ;
+    - nombre de lignes user_tags par catégorie ;
+    - nombre de groupes distincts dans user_group_rights par catégorie.
+    """
+    if not category_ids:
+        return {}, {}
+
+    apps_result = await db.execute(
+        select(TagCategoryApp.category_id, Application.id, Application.slug, Application.name)
+        .join(Application, Application.id == TagCategoryApp.app_id)
+        .where(TagCategoryApp.category_id.in_(category_ids))
+        .order_by(Application.name)
+    )
+    apps_by_category: dict[int, list[TagCategoryAppRef]] = {}
+    for category_id, app_id, app_slug, app_name in apps_result.all():
+        apps_by_category.setdefault(category_id, []).append(
+            TagCategoryAppRef(id=app_id, slug=app_slug, name=app_name)
+        )
+
+    users_result = await db.execute(
+        select(UserTag.category_id, func.count())
+        .where(UserTag.category_id.in_(category_ids))
+        .group_by(UserTag.category_id)
+    )
+    users_count = {row[0]: row[1] for row in users_result.all()}
+
+    groups_result = await db.execute(
+        select(UserGroupRight.category_id, func.count(func.distinct(UserGroupRight.group_id)))
+        .where(UserGroupRight.category_id.in_(category_ids))
+        .group_by(UserGroupRight.category_id)
+    )
+    groups_count = {row[0]: row[1] for row in groups_result.all()}
+
+    usage_by_category: dict[int, TagCategoryUsage] = {
+        category_id: TagCategoryUsage(
+            users=users_count.get(category_id, 0),
+            groups=groups_count.get(category_id, 0),
+        )
+        for category_id in category_ids
+    }
+    return apps_by_category, usage_by_category
+
+
 # ─── Admin endpoints ───────────────────────────────────────────────
 
 
@@ -394,9 +455,12 @@ async def list_categories(
     app_names = await _app_names_by_id(
         db, {c.source_app_id for c in categories if c.source_app_id}
     )
+    apps_by_category, usage_by_category = await _category_extras(db, {c.id for c in categories})
     out = [TagCategoryResponse.model_validate(c) for c in categories]
     for resp in out:
         resp.source_app_name = app_names.get(resp.source_app_id)
+        resp.apps = apps_by_category.get(resp.id, [])
+        resp.in_use = usage_by_category.get(resp.id, TagCategoryUsage())
     return TagCategoryListResponse(categories=out, total=len(out))
 
 
@@ -436,8 +500,9 @@ async def list_active_categories(
 @router.post("/categories", response_model=TagCategoryResponse, status_code=201)
 async def create_category(
     data: TagCategoryCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(get_current_admin),
+    admin: User = Depends(get_current_admin),
 ):
     existing = await db.execute(
         select(TagCategory).where(TagCategory.slug == data.slug)
@@ -452,17 +517,54 @@ async def create_category(
         if not app_result.scalar_one_or_none():
             raise HTTPException(status_code=400, detail="Application source introuvable")
 
+    # « Applications concernées » : identifiants inconnus → 400 (même règle que source_app_id).
+    apps: list[Application] = []
+    if data.app_ids:
+        apps_result = await db.execute(
+            select(Application).where(Application.id.in_(set(data.app_ids)))
+        )
+        apps = list(apps_result.scalars().all())
+        unknown = sorted(set(data.app_ids) - {a.id for a in apps})
+        if unknown:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Applications introuvables : {', '.join(str(i) for i in unknown)}",
+            )
+
+    # R1 : un droit est forcé cumulable, sans secteur principal (côté serveur).
+    is_admin_assignment = data.assignment == "admin"
     category = TagCategory(
         slug=data.slug,
         label=data.label,
-        is_multiple=data.is_multiple,
+        is_multiple=True if is_admin_assignment else data.is_multiple,
         source=data.source,
         source_app_id=data.source_app_id,
         m2m_endpoint=data.m2m_endpoint,
         values=data.values,
-        primary_enabled=data.primary_enabled,
+        primary_enabled=False if is_admin_assignment else data.primary_enabled,
+        assignment=data.assignment,
     )
     db.add(category)
+    await db.flush()  # category.id disponible pour les liaisons
+
+    if apps:
+        # Écriture directe via la table d'association : la relation
+        # TagCategory.category_apps est en lazy="raise" (pas d'assignation).
+        for app in apps:
+            db.add(TagCategoryApp(category_id=category.id, app_id=app.id))
+        await log_action(
+            db, admin.id, "category_apps",
+            target=category.slug,
+            details=f"Applications concernées : {', '.join(a.slug for a in apps)}",
+            request=request,
+        )
+    if is_admin_assignment:
+        await log_action(
+            db, admin.id, "category_assignment",
+            target=category.slug,
+            details="Catégorie créée avec l'attribution Droit",
+            request=request,
+        )
     await db.commit()
     await db.refresh(category)
 
@@ -470,17 +572,48 @@ async def create_category(
 
     notify_event("tags_updated", {"action": "category_created", "slug": category.slug})
 
-    return TagCategoryResponse.model_validate(category)
+    response = TagCategoryResponse.model_validate(category)
+    apps_by_category, usage_by_category = await _category_extras(db, {category.id})
+    response.apps = apps_by_category.get(category.id, [])
+    response.in_use = usage_by_category.get(category.id, TagCategoryUsage())
+    return response
 
 
 @router.patch("/categories/{slug}", response_model=TagCategoryResponse)
 async def update_category(
     slug: str,
     data: TagCategoryUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(get_current_admin),
+    admin: User = Depends(get_current_admin),
 ):
     category = await _get_category_or_404(db, slug)
+
+    # R3 : l'attribution est figée dès que la catégorie sert (user_tags ou groupes).
+    assignment_changed = data.assignment is not None and data.assignment != category.assignment
+    if assignment_changed:
+        _, usage = await _category_extras(db, {category.id})
+        current_usage = usage.get(category.id, TagCategoryUsage())
+        if current_usage.users > 0 or current_usage.groups > 0:
+            raise HTTPException(
+                status_code=409,
+                detail="Attribution non modifiable : cette catégorie est utilisée",
+            )
+
+    # « Applications concernées » : validation avant toute mutation (400 si inconnu).
+    apps: list[Application] = []
+    if data.app_ids is not None:
+        if data.app_ids:
+            apps_result = await db.execute(
+                select(Application).where(Application.id.in_(set(data.app_ids)))
+            )
+            apps = list(apps_result.scalars().all())
+            unknown = sorted(set(data.app_ids) - {a.id for a in apps})
+            if unknown:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Applications introuvables : {', '.join(str(i) for i in unknown)}",
+                )
 
     if data.label is not None:
         category.label = data.label
@@ -519,6 +652,39 @@ async def update_category(
     elif data.source_app_id is not None:
         category.source_app_id = data.source_app_id
 
+    # Attribution (R1 : un droit est forcé cumulable, sans secteur principal).
+    if assignment_changed:
+        previous_assignment = category.assignment
+        category.assignment = data.assignment
+        if data.assignment == "admin":
+            category.is_multiple = True
+            category.primary_enabled = False
+        await log_action(
+            db, admin.id, "category_assignment",
+            target=category.slug,
+            details=f"{previous_assignment} → {data.assignment}",
+            request=request,
+        )
+
+    # « Applications concernées » : remplacement complet des liaisons.
+    if data.app_ids is not None:
+        # Écriture directe via la table d'association (relation en lazy="raise").
+        await db.execute(
+            delete(TagCategoryApp).where(TagCategoryApp.category_id == category.id)
+        )
+        for app in apps:
+            db.add(TagCategoryApp(category_id=category.id, app_id=app.id))
+        details = (
+            f"Applications concernées : {', '.join(a.slug for a in apps)}"
+            if apps else "Applications concernées : aucune"
+        )
+        await log_action(
+            db, admin.id, "category_apps",
+            target=category.slug,
+            details=details,
+            request=request,
+        )
+
     await db.commit()
     await db.refresh(category)
 
@@ -526,7 +692,11 @@ async def update_category(
 
     notify_event("tags_updated", {"action": "category_updated", "slug": slug})
 
-    return TagCategoryResponse.model_validate(category)
+    response = TagCategoryResponse.model_validate(category)
+    apps_by_category, usage_by_category = await _category_extras(db, {category.id})
+    response.apps = apps_by_category.get(category.id, [])
+    response.in_use = usage_by_category.get(category.id, TagCategoryUsage())
+    return response
 
 
 @router.delete("/categories/{slug}", status_code=204)
@@ -928,6 +1098,19 @@ async def set_user_tags(
                         f"valeurs cochées pour '{slug}'"
                     )
                 )
+
+    # Remplacement complet côté admin : les catégories actives connues absentes
+    # du payload sont vidées (les lignes sur catégories inactives ou inconnues
+    # restent préservées, comme pour PUT /my).
+    mentioned = set(data.tags.keys())
+    absent_ids = [c.id for slug, c in valid_categories.items() if slug not in mentioned]
+    if absent_ids:
+        await db.execute(
+            delete(UserTag).where(
+                UserTag.user_id == user.id,
+                UserTag.category_id.in_(absent_ids),
+            )
+        )
 
     # Upsert diff (fini le delete-all) : valeurs inconnues → ignored,
     # catégories inactives préservées.
