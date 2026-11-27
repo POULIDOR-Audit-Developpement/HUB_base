@@ -2419,3 +2419,54 @@ class UserTagsAcknowledge(BaseModel):
 
 class UserTagsAcknowledgeResponse(BaseModel):
     acknowledged: list[str]
+
+
+# ─── Groupes d'utilisateurs (071) ──────────────────────────────────
+
+class UserGroupCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    slug: str = Field(..., min_length=1, max_length=80, pattern=r'^[a-z0-9_-]+$')
+    description: Optional[str] = None
+    # {slug de droit: [valeurs]} — validé côté serveur (catégories assignment='admin')
+    rights: dict[str, list[str]] = Field(default_factory=dict)
+
+
+class UserGroupUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=100)
+    description: Optional[str] = None
+    # Fourni = remplacement complet des droits du groupe
+    rights: Optional[dict[str, list[str]]] = None
+
+
+class UserGroupResponse(BaseModel):
+    id: int
+    slug: str
+    name: str
+    description: Optional[str] = None
+    member_count: int = 0
+    # Droits tels qu'enregistrés (valeurs obsolètes comprises, spec §10.2)
+    rights: dict[str, list[str]] = Field(default_factory=dict)
+    # Applications liées aux droits accordés (distinctes, tri par nom)
+    apps: list[TagCategoryAppRef] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+class UserGroupMemberRef(BaseModel):
+    user_id: int
+    username: str
+    full_name: Optional[str] = None
+
+
+class UserGroupDetail(UserGroupResponse):
+    members: list[UserGroupMemberRef] = Field(default_factory=list)
+
+
+class UserGroupMembersUpdate(BaseModel):
+    user_ids: list[int]
+
+
+class UserGroupMembersResult(BaseModel):
+    member_count: int
+    added: list[int]
+    removed: list[int]
