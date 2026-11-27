@@ -30,6 +30,10 @@ _DNS_NAME_RE = re.compile(rf"^{_DNS_LABEL}$")
 _ZONE_RE = re.compile(rf"^{_DNS_LABEL}(\.{_DNS_LABEL})+$")
 
 WILDCARD_CERT_DIR_NGINX = "/etc/nginx/ssl/server/hub-dns-wildcard"
+# Parent nginx des dossiers de certs dédiés (un par entrée routée hors zone).
+# ./certs est monté en entier sur /etc/nginx/ssl côté hub-frontend : un cert
+# écrit par la PKI sous certs/server/<name> y est visible sans autre config.
+DEDICATED_CERTS_ROOT_NGINX = "/etc/nginx/ssl/server"
 _ZONE_FILE_HEADER = "# Généré par hub-api (routing_service) — NE PAS ÉDITER"
 
 
@@ -263,6 +267,20 @@ def render_zone(entries: list[dict], zone: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _dedicated_cert_dir(fqdn: str) -> str:
+    """Chemin nginx du dossier du cert dédié d'une entrée HORS zone — pure.
+
+    Le nom du dossier est dérivé du fqdn par la PKI (points → tirets, ex.
+    services.exemple.org → services-exemple-org) et validé à la même occasion :
+    ValueError si le fqdn est douteux — l'appelant ne doit alors NI générer
+    de vhost NI émettre de cert (le wildcard *.<zone> ne couvrant pas ce
+    nom, il ne resterait qu'un mismatch TLS garanti côté client).
+    """
+    import pki  # hub/pki.py — racine du contexte /code (lazy : cf. publish)
+
+    return f"{DEDICATED_CERTS_ROOT_NGINX}/{pki.cert_name_for_fqdn(fqdn)}"
+
+
 def render_vhosts(entries: list[dict], zone: str, wildcard_dir: str) -> dict[str, str]:
     """Un vhost SNI par entrée (apps + services tiers activés) — dict {filename: contenu}."""
     if not zone:
@@ -279,13 +297,29 @@ def render_vhosts(entries: list[dict], zone: str, wildcard_dir: str) -> dict[str
                 repr(e["proxy_pass"])[:200],
             )
             continue
+        # Cert TLS : wildcard partagé pour une entrée in zone (inchangé) ;
+        # cert dédié (CN=SAN=fqdn exact) pour une entrée hors zone, dont le
+        # nom n'est pas couvert par *.<zone>. Un fqdn hors zone invalide ne
+        # produit JAMAIS de vhost : même discipline que le refus de
+        # proxy_pass, et publish() n'émettra pas de cert pour ce nom.
+        cert_dir = wildcard_dir
+        if not e.get("in_zone"):
+            try:
+                cert_dir = _dedicated_cert_dir(e["fqdn"])
+            except ValueError:
+                logger.warning(
+                    "Routage : fqdn hors zone invalide pour « %s » (%s), "
+                    "vhost non généré (aucun cert dédié possible) — fqdn=%s",
+                    e.get("ref"), e.get("kind"), repr(e.get("fqdn"))[:200],
+                )
+                continue
         vhosts[f"{e['dns_name']}.conf"] = (
             "# Généré par hub-api (routing_service) — NE PAS ÉDITER\n"
             "server {\n"
             "    listen 443 ssl;\n"
             f"    server_name {e['fqdn']};\n"
-            f"    ssl_certificate     {wildcard_dir}/server.crt;\n"
-            f"    ssl_certificate_key {wildcard_dir}/server.key;\n"
+            f"    ssl_certificate     {cert_dir}/server.crt;\n"
+            f"    ssl_certificate_key {cert_dir}/server.key;\n"
             "    location / {\n"
             f"        proxy_pass {proxy_pass};\n"
             "        proxy_set_header Host $host;\n"
@@ -415,10 +449,11 @@ async def publish() -> None:
     """Publie l'état courant du registre : zone DNS + vhosts SNI.
 
     Ouvre sa propre session (les endpoints committent leur mutation MÉTIER puis
-    appellent regenerate()). TOUT échec — wildcard, écritures, reload — déclenche
-    rollback (fichiers + re-reload) + routing_last_error persisté +
-    RoutingPublishError (review I7). Les opérations bloquantes (SDK docker,
-    résolutions, RSA) passent en to_thread (review I8 — jamais dans la boucle).
+    appellent regenerate()). TOUT échec — wildcard, certs dédiés hors zone,
+    écritures, reload — déclenche rollback (fichiers + re-reload) +
+    routing_last_error persisté + RoutingPublishError (review I7). Les
+    opérations bloquantes (SDK docker, résolutions, RSA) passent en to_thread
+    (review I8 — jamais dans la boucle).
     """
     import asyncio
     import logging
@@ -447,6 +482,27 @@ async def publish() -> None:
             import pki  # hub/pki.py — racine du contexte /code
 
             await asyncio.to_thread(pki.ensure_wildcard_cert, zone)
+            # Certs dédiés : uniquement les entrées HORS zone (le wildcard ne
+            # couvre pas leur fqdn) — les entrées in zone ne déclenchent
+            # AUCUNE émission dédiée. Un fqdn invalide est écarté AVANT
+            # émission (même validation que le rendu : pas de vhost non plus)
+            # ; tout autre échec d'émission (CA absente, crypto…) tombe dans
+            # le except global : rollback + routing_last_error.
+            for e in entries:
+                if e.get("in_zone"):
+                    continue
+                try:
+                    _dedicated_cert_dir(e["fqdn"])  # validation avant émission
+                except ValueError:
+                    logger.warning(
+                        "Routage : cert dédié impossible pour « %s » (%s), "
+                        "entrée hors zone écartée — fqdn=%s",
+                        e.get("ref"), e.get("kind"), repr(e.get("fqdn"))[:200],
+                    )
+                    continue
+                await asyncio.to_thread(pki.ensure_server_cert, e["fqdn"])
+                logger.info(
+                    "Routage : cert dédié prêt pour %s (hors zone)", e["fqdn"])
         old_dns = await asyncio.to_thread(
             # hub.hosts TOUJOURS écrit (vide si pas de zone) : dnsmasq.conf
             # référence addn-hosts=…/hub.hosts inconditionnellement — un fichier
