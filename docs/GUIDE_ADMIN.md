@@ -26,6 +26,19 @@ Un profil est un **modèle de rôles** applicable en un clic.
 3. Sélectionner les applications et rôles associés
 4. Appliquer le profil aux utilisateurs dans leur fiche
 
+### Groupes d'utilisateurs et droits
+
+Les **droits** sont des préférences attribuées par les administrateurs et transmises aux applications au login — l'utilisateur ne les voit pas.
+
+1. **Déclarer un droit** : Préférences → Catégories → Nouvelle préférence → Attribution « Droit (admin) ». Lier les applications concernées (renseignement pour les admins : le droit est envoyé à toutes les applications dans le jeton). Un droit est toujours cumulable.
+2. **Créer un groupe** : Préférences → Groupes → Nouveau groupe. Le groupe porte un tag (son slug, envoyé aux applications dans le jeton) et un panier de droits. Après la création, la fenêtre « Membres » s'ouvre directement.
+3. **Gérer les membres** : bouton « personne + » sur la ligne du groupe (cocher pour ajouter, décocher pour retirer).
+4. **Attribuer un droit à une personne** : Préférences → Utilisateurs → Modifier → bloc « Droits attribués (admin) ». Les droits hérités d'un groupe y sont affichés mais verrouillés : on les change dans le groupe.
+
+**Quand ça s'applique** : à la prochaine ouverture de l'application depuis le portail, ou au prochain renouvellement du jeton (8 h au plus). « Révoquer les sessions » (fiche utilisateur) empêche le renouvellement ; un jeton déjà émis reste valable jusqu'à expiration.
+
+**Limites connues** : l'export/import d'environnement et le coffre `hubctl` n'emportent ni les préférences, ni les profils, ni les groupes — les snapshots PRA, oui. L'attribution d'une catégorie (Libre ↔ Droit) est figée dès qu'elle est utilisée.
+
 ### Supprimer / désactiver un utilisateur
 
 1. Table des utilisateurs → bouton crayon sur la ligne → **Désactiver**

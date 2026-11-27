@@ -1,7 +1,7 @@
 # Guide d'Intégration - Hub d'Authentification
 
-> **Version** : 3.108.0
-> **Dernière mise à jour** : 26 novembre 2026
+> **Version** : 3.109.0
+> **Dernière mise à jour** : 27 novembre 2026
 > **Auteur** : Équipe Hub
 
 Ce document décrit comment intégrer vos applications avec le Hub d'authentification centralisé.
@@ -2098,6 +2098,36 @@ networks:
   "jti": "def456"
 }
 \`\`\`
+
+### Droits métiers et groupes d'utilisateurs (`tags`)
+
+Les préférences déclarées par les administrateurs — dont les **droits métiers** — et les tags des **groupes d'utilisateurs** voyagent dans le claim `tags` du token utilisateur : `{"slug de catégorie": ["valeurs"]}`.
+
+```json
+{
+  "tags": {
+    "secteur-geographique": ["sud"],
+    "role-exemple": ["saisie", "validation"],
+    "hub:groupes": ["comptables"]
+  }
+}
+```
+
+- Un **droit** est une clé ordinaire du claim : `tags.get("role-exemple", [])`.
+- L'appartenance à un groupe se lit dans la clé réservée `hub:groupes` :
+  `"comptables" in tags.get("hub:groupes", [])`. Les clés préfixées `hub:` sont
+  réservées au Hub (aucune catégorie ne peut porter ce slug).
+- Les droits sont **cumulables** : plusieurs valeurs par catégorie, fusion des
+  droits directs et des droits hérités des groupes, sans doublon.
+- Gérés par les administrateurs dans **Préférences → Groupes** du Hub. Une
+  valeur supprimée d'un droit cesse d'être accordée ; un droit retiré disparaît
+  au prochain renouvellement du token (au plus 8 h) ou à la prochaine ouverture
+  depuis le portail.
+- Le claim `tags_primary` reste `{slug: valeur}` pour les préférences à secteur
+  principal — jamais pour les droits.
+- Les droits allongent le token, qui transite aussi dans l'URL des endpoints
+  `/api/auth/apps/{slug}/launch` et `/api/auth/sso` : éviter les valeurs
+  verbeuses.
 
 ### Rôles disponibles
 
