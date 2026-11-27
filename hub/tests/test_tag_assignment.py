@@ -93,3 +93,54 @@ class TestCategoryAssignment:
     async def test_reserved_slug_is_rejected(self, client, admin_user):
         response = await self._create(client, admin_user, slug="hub:groupes")
         assert response.status_code == 422
+
+
+class TestRightsHiddenFromUsers:
+
+    @pytest.mark.asyncio
+    async def _create_droit(self, client, admin_user):
+        return await client.post("/api/tags/categories", json={
+            "slug": "role-exemple", "label": "Rôle Exemple", "source": "csv",
+            "values": ["consultation", "saisie"], "assignment": "admin"}, headers=_make_admin_headers(admin_user))
+
+    @pytest.mark.asyncio
+    async def test_active_categories_exclude_droits_even_for_admin(self, client, admin_user):
+        await self._create_droit(client, admin_user)
+        await client.post("/api/tags/categories", json={
+            "slug": "secteurs", "label": "Secteurs", "source": "csv", "values": ["Nord"]}, headers=_make_admin_headers(admin_user))
+        data = (await client.get("/api/tags/categories/active", headers=_make_admin_headers(admin_user))).json()
+        assert [c["slug"] for c in data["categories"]] == ["secteurs"]
+
+    @pytest.mark.asyncio
+    async def test_my_tags_hide_direct_droits(self, client, admin_user, test_user):
+        await self._create_droit(client, admin_user)
+        await client.put(f"/api/tags/user/{test_user.username}", json={
+            "tags": {"role-exemple": ["saisie"]}}, headers=_make_admin_headers(admin_user))
+        data = (await client.get("/api/tags/my", headers=_make_user_headers(test_user))).json()
+        assert "role-exemple" not in data["tags"]
+
+    @pytest.mark.asyncio
+    async def test_put_my_ignores_droit_keys_silently(self, client, async_session, admin_user, test_user):
+        from app.models import UserTag, TagCategory
+        await self._create_droit(client, admin_user)
+        response = await client.put("/api/tags/my", json={
+            "tags": {"role-exemple": ["saisie"]}}, headers=_make_user_headers(test_user))
+        assert response.status_code == 200
+        assert response.json()["ignored"] == {} and response.json()["tags"] == {}
+        stored = (await async_session.execute(select(UserTag).join(TagCategory).where(TagCategory.slug == "role-exemple"))).scalars().all()
+        assert stored == []
+
+    @pytest.mark.asyncio
+    async def test_onboarding_reason_ignores_droits(self, client, admin_user, test_user):
+        await self._create_droit(client, admin_user)
+        data = (await client.get("/api/tags/my", params={"with_reason": 1}, headers=_make_user_headers(test_user))).json()
+        assert data["onboarding_reason"] == "onboarding"      # et non « newcat »
+
+    @pytest.mark.asyncio
+    async def test_libre_values_are_unchanged(self, client, admin_user, test_user):
+        await client.post("/api/tags/categories", json={
+            "slug": "secteurs", "label": "Secteurs", "source": "csv", "values": ["Nord", "Sud"]},
+            headers=_make_admin_headers(admin_user))
+        await client.put("/api/tags/my", json={"tags": {"secteurs": ["Nord"]}}, headers=_make_user_headers(test_user))
+        data = (await client.get("/api/tags/my", headers=_make_user_headers(test_user))).json()
+        assert data["tags"] == {"secteurs": ["Nord"]}

@@ -56,7 +56,9 @@ async def _get_category_or_404(db: AsyncSession, slug: str) -> TagCategory:
     return category
 
 
-async def _get_user_tags(db: AsyncSession, user_id: int) -> dict[str, list[str]]:
+async def _get_user_tags(
+    db: AsyncSession, user_id: int, include_admin: bool = False
+) -> dict[str, list[str]]:
     result = await db.execute(
         select(UserTag)
         .options(selectinload(UserTag.category))
@@ -66,6 +68,8 @@ async def _get_user_tags(db: AsyncSession, user_id: int) -> dict[str, list[str]]
     tags: dict[str, list[str]] = {}
     for ut in result.scalars():
         if ut.category.is_active:
+            if not include_admin and ut.category.assignment == "admin":
+                continue  # R2 : les droits ne sont jamais vus par l'utilisateur
             tags.setdefault(ut.category.slug, []).append(ut.value)
     return tags
 
@@ -476,7 +480,10 @@ async def list_active_categories(
     `source_flag` reflète la fraîcheur ("live" | "cache" | "csv").
     """
     result = await db.execute(
-        select(TagCategory).where(TagCategory.is_active == True).order_by(TagCategory.label)
+        select(TagCategory).where(
+            TagCategory.is_active == True,  # noqa: E712
+            TagCategory.assignment == "user",  # R2 : les droits restent côté admin
+        ).order_by(TagCategory.label)
     )
     categories = result.scalars().all()
 
@@ -822,7 +829,10 @@ async def _compute_onboarding_reason(db: AsyncSession, user_id: int) -> str | No
     """
     result = await db.execute(
         select(TagCategory)
-        .where(TagCategory.is_active == True)  # noqa: E712
+        .where(
+            TagCategory.is_active == True,  # noqa: E712
+            TagCategory.assignment == "user",  # R2 : l'onboarding ignore les droits
+        )
         .order_by(TagCategory.label)
     )
     active_cats = result.scalars().all()
@@ -884,8 +894,13 @@ async def update_my_tags(
     current_user: User = Depends(get_current_user),
 ):
     # Garde structurelle inchangée : une catégorie single-select n'accepte qu'une valeur.
+    # R2 : seules les catégories libres sont modifiables par l'utilisateur —
+    # une clé de droit envoyée à PUT /my est ignorée en silence (pas dans ignored).
     all_categories = await db.execute(
-        select(TagCategory).where(TagCategory.is_active == True)
+        select(TagCategory).where(
+            TagCategory.is_active == True,  # noqa: E712
+            TagCategory.assignment == "user",
+        )
     )
     valid_categories = {c.slug: c for c in all_categories.scalars()}
 
