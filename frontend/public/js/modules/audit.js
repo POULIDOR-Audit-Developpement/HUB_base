@@ -25,7 +25,16 @@ function getActionLabel(action) {
         'create_user': 'Création utilisateur',
         'delete_user': 'Suppression utilisateur',
         'create_app': 'Création app',
-        'delete_app': 'Suppression app'
+        'delete_app': 'Suppression app',
+        'group_create': 'Création groupe',
+        'group_update': 'Modification groupe',
+        'group_delete': 'Suppression groupe',
+        'group_members': 'Membres groupe',
+        'user_rights': 'Droits utilisateur',
+        'user_groups': 'Groupes utilisateur',
+        'category_assignment': 'Attribution préférence',
+        'category_apps': 'Applications concernées',
+        'user_tags': 'Préférences utilisateur'
     };
     return labels[action] || action;
 }
@@ -63,7 +72,16 @@ function getActionBadge(action) {
         'login': '<span class="badge bg-secondary">Connexion</span>',
         'login_failed': '<span class="badge bg-danger"><i class="bi bi-x-octagon me-1"></i>Connexion échouée</span>',
         'logout': '<span class="badge bg-light text-dark">Déconnexion</span>',
-        'service_account_login': '<span class="badge bg-dark">M2M</span>'
+        'service_account_login': '<span class="badge bg-dark">M2M</span>',
+        'group_create': '<span class="badge bg-info">Création groupe</span>',
+        'group_update': '<span class="badge bg-info">Modification groupe</span>',
+        'group_delete': '<span class="badge bg-danger">Suppression groupe</span>',
+        'group_members': '<span class="badge bg-info">Membres groupe</span>',
+        'user_rights': '<span class="badge bg-danger">Droits utilisateur</span>',
+        'user_groups': '<span class="badge bg-info">Groupes utilisateur</span>',
+        'category_assignment': '<span class="badge bg-info">Attribution préférence</span>',
+        'category_apps': '<span class="badge bg-info">Applications concernées</span>',
+        'user_tags': '<span class="badge bg-info">Préférences utilisateur</span>'
     };
     return badges[action] || `<span class="badge bg-light text-dark">${action}</span>`;
 }
