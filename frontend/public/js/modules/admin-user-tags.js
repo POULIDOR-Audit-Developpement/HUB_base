@@ -894,6 +894,105 @@ function renderAdminTagUsersTable() {
 let _userTagsModalInstance = null;
 let _userTagsModalTarget = null;
 
+// Clé réservée du sélecteur de groupes dans le form (le slug voyage dans
+// tags côté client, puis est sorti du payload pour l'envoi en `groups`).
+const USER_GROUPS_PICKER_SLUG = 'hub:groupes';
+
+/**
+ * Sélecteur de groupes (pur) : délègue à buildPrefFieldHTML avec les slugs
+ * comme valeurs et les noms comme libellés, sous l'id-prefixe utmGroups.
+ */
+function userGroupPickerHtml(groups, selected) {
+    const list = (Array.isArray(groups) ? groups : []).filter(g => g && g.slug);
+    const sel = Array.isArray(selected) ? selected : [];
+    const slugs = list.map(g => g.slug);
+    const slugToName = {};
+    list.forEach(g => { slugToName[g.slug] = g.name || g.slug; });
+    return buildPrefFieldHTML(
+        { slug: USER_GROUPS_PICKER_SLUG, label: 'Groupes', is_multiple: true, values: slugs },
+        sel, 'utmGroups', slugToName
+    );
+}
+
+/**
+ * Bloc de chips d'un droit direct : valeurs enregistrées cochées (les
+ * supprimées restent cochées, marquées « valeur supprimée »), puis les
+ * valeurs du droit non choisies, décochées. Même règle d'affichage que la
+ * modale Groupe (§11.3) ; à l'enregistrement, les valeurs obsolètes sont
+ * écartées par le serveur (ignore).
+ */
+function _userDirectRightsBlockHtml(cat, selected) {
+    const sel = Array.isArray(selected) ? selected : [];
+    const values = cat.values || [];
+    const chip = (val, checked, obsolete) => {
+        const cls = 'pref-chip' + (obsolete ? ' pref-chip-obsolete' : '');
+        const text = obsolete
+            ? escapeHtml(val) + ' <span class="pref-grp-obsolete-hint">(valeur supprimée)</span>'
+            : escapeHtml(val);
+        return '<label class="' + cls + '">'
+            + '<input type="checkbox" data-category="' + escapeAttr(cat.slug) + '" value="' + escapeAttr(val) + '"' + (checked ? ' checked' : '') + '>'
+            + '<i class="bi bi-check-lg pref-chip-check" aria-hidden="true"></i><span>' + text + '</span></label>';
+    };
+    const chips = sel.map(v => chip(v, true, !values.includes(v))).join('')
+        + values.filter(v => !sel.includes(v)).map(v => chip(v, false, false)).join('');
+    const inactiveBadge = cat.is_active === false
+        ? ' <span class="pref-badge pref-badge-off" title="Droit désactivé">Inactif</span>'
+        : '';
+    const apps = Array.isArray(cat.apps) ? cat.apps : [];
+    const appBadges = apps.map(a =>
+        '<span class="badge bg-white border pref-grp-app">'
+        + escapeHtml(String((a && (a.name || a.slug)) || '?')) + '</span>').join('');
+    return '<div class="pref-grp-bloc">'
+        + '<div class="pref-grp-bloc-head"><span class="pref-cat-name">' + escapeHtml(cat.label) + '</span>'
+        + inactiveBadge + appBadges + '</div>'
+        + '<div class="pref-chips">' + chips + '</div>'
+        + '</div>';
+}
+
+/**
+ * Blocs « Droits attribués (admin) » (pur) : titre verrouillé, droits
+ * hérités des groupes en lecture seule (aucun <input>), puis attribution
+ * directe cochable (un bloc par droit). Vide si aucun droit déclaré.
+ */
+function userRightsHtml(droits, direct, inherited, groupLabels) {
+    const list = Array.isArray(droits) ? droits : [];
+    if (!list.length) return '';
+    const stored = direct || {};
+    const inheritedMap = inherited || {};
+    const groupNames = groupLabels || {};
+    const byLabel = (a, b) => String(a.label || '').localeCompare(String(b.label || ''));
+    const active = list.filter(c => c.is_active !== false).slice().sort(byLabel);
+    const inactiveUsed = list
+        .filter(c => c.is_active === false && Array.isArray(stored[c.slug]))
+        .slice().sort(byLabel);
+    const ordered = active.concat(inactiveUsed);
+    if (!ordered.length) return '';
+
+    const droitLabel = slug => {
+        const cat = list.find(c => c.slug === slug);
+        return (cat && cat.label) || groupNames[slug] || slug;
+    };
+    const inheritedEntries = Object.entries(inheritedMap)
+        .filter(([, vals]) => Array.isArray(vals) && vals.length > 0);
+
+    let html = '<div class="pref-grp-droits">'
+        + '<div class="pref-section-title"><i class="bi bi-lock me-1" aria-hidden="true"></i>Droits attribués (admin)</div>'
+        + '<div class="text-secondary small mb-1">Hérités des groupes — non modifiables ici</div>';
+    html += inheritedEntries.length
+        ? '<div class="pref-grp-inherited">'
+            + inheritedEntries.map(([slug, vals]) => {
+                const full = droitLabel(slug) + ' : ' + vals.join(', ');
+                return '<span class="pref-chip-mini pref-chip-group" title="Droit hérité d\'un groupe">'
+                    + '<i class="bi bi-lock pref-grp-lock"></i>' + escapeHtml(full) + '</span>';
+            }).join('')
+            + '</div>'
+        : '<p class="text-muted small mb-2">Aucun droit hérité d\'un groupe.</p>';
+    html += '<div class="text-secondary small mb-1 mt-2">Attribution directe — s\'ajoute aux droits hérités</div>'
+        + ordered.map(cat => _userDirectRightsBlockHtml(cat, stored[cat.slug] || [])).join('')
+        + '</div>';
+    return html;
+}
+
 /** Listener unique : reconstruction des radios ★ quand les chips changent. */
 function _bindUserTagsModalRebuild() {
     const fields = document.getElementById('userTagsModalFields');
@@ -915,23 +1014,43 @@ async function showUserTagsModal(username) {
     document.getElementById('userTagsModalFields').innerHTML = '<p class="text-muted">Chargement...</p>';
     _userTagsModalInstance.show();
     try {
-        const [categoriesData, userTagsData] = await Promise.all([
-            api.getActiveTagCategories(), api.getUserTags(username)
+        const [activeData, allData, groupsData, userTagsData] = await Promise.all([
+            api.getActiveTagCategories(),
+            api.getTagCategories(),
+            api.getUserGroups(),
+            api.getUserTags(username),
         ]);
-        const categories = categoriesData.categories || [];
+        const libres = activeData.categories || [];       // catégories libres actives (le serveur filtre déjà)
+        const allCats = (allData && allData.categories) || [];
+        const droits = allCats.filter(c => c.assignment === 'admin');
+        const groups = Array.isArray(groupsData) ? groupsData : [];
         const userTags = userTagsData.tags || {};
         const userPrimary = userTagsData.primary || {};
-        if (!categories.length) {
+        const selectedGroups = Array.isArray(userTagsData.groups) ? userTagsData.groups : [];
+        // Droits directs enregistrés = entrées de tags pour les catégories Droit.
+        const direct = {};
+        droits.forEach(c => {
+            if (Array.isArray(userTags[c.slug])) direct[c.slug] = userTags[c.slug];
+        });
+        const groupLabels = {};
+        groups.forEach(g => { groupLabels[g.slug] = g.name; });
+
+        if (!libres.length && !droits.length && !groups.length) {
             document.getElementById('userTagsModalFields').innerHTML =
                 '<p class="text-muted mb-0">Aucune préférence disponible. Créez-en d\'abord dans l\'onglet Catégories.</p>';
             return;
         }
-        // Passerelle ★ : le primary du user est passé au helper partagé pour
-        // afficher la section « Secteur principal » des catégories qui
-        // l'autorisent (extension rétro-compatible de buildTagsFormHTML).
-        const sections = `<div data-pref-root="1">` +
-            buildTagsFormHTML(categories, userTags, 'utm', userPrimary) +
-            '</div>';
+        // Groupes (sélecteur), droits attribués (hérités verrouillés + directs),
+        // puis les préférences libres comme aujourd'hui. Passerelle ★ inchangée :
+        // le primary du user est passé au helper partagé buildTagsFormHTML.
+        const sections = '<div data-pref-root="1">'
+            + (groups.length
+                ? '<div class="pref-section-title">Groupes</div>'
+                    + userGroupPickerHtml(groups, selectedGroups)
+                : '')
+            + userRightsHtml(droits, direct, userTagsData.inherited || {}, groupLabels)
+            + buildTagsFormHTML(libres, userTags, 'utm', userPrimary)
+            + '</div>';
         document.getElementById('userTagsModalFields').innerHTML = sections;
     } catch (error) {
         document.getElementById('userTagsModalFields').innerHTML = '<p class="text-danger mb-0">Erreur lors du chargement.</p>';
@@ -942,11 +1061,15 @@ async function handleSaveUserTagsModal() {
     if (!_userTagsModalTarget) return;
     const fieldsRoot = document.getElementById('userTagsModalFields');
     // collectTagsFromForm ignore les radios ★ (data-primary-category) ;
-    // collectPrimaryFromForm les lit — payload { tags, primary } complet.
+    // collectPrimaryFromForm les lit. Le sélecteur de groupes émet une entrée
+    // tags[hub:groupes] : sortie du payload et envoyée en `groups` (le serveur
+    // remplace complètement les appartenances quand `groups` est fourni).
     const tags = collectTagsFromForm('#userTagsModalFields');
+    const groups = tags[USER_GROUPS_PICKER_SLUG] || [];
+    delete tags[USER_GROUPS_PICKER_SLUG];
     const primary = fieldsRoot ? collectPrimaryFromForm(fieldsRoot) : {};
     try {
-        await api.setUserTags(_userTagsModalTarget, { tags, primary });
+        await api.setUserTags(_userTagsModalTarget, { tags, primary, groups });
         showToast('Préférences de ' + _userTagsModalTarget + ' mises à jour', 'success');
         _userTagsModalInstance.hide();
         loadAdminTagUsers();

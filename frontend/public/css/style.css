@@ -2934,3 +2934,15 @@ body {
     color: var(--bs-danger-text-emphasis);
 }
 .pref-grp-obsolete-hint { font-weight: 600; }
+
+/* Droits hérités des groupes (modale « Préférences d'un utilisateur ») :
+   lecture seule — aucune case cochable, ton discret sur fond tertiaire */
+.pref-grp-inherited {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 6px 8px;
+    border: 1px dashed var(--bs-border-color);
+    border-radius: 8px;
+    background: var(--bs-tertiary-bg);
+}
