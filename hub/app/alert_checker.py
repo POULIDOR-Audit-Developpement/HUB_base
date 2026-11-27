@@ -54,6 +54,25 @@ ALERT_ACTIONS: Dict[str, dict] = {
 }
 
 
+def _action_for(key: str) -> dict | None:
+    """Résoud l'action deeplink d'une clé d'alerte : exact via ALERT_ACTIONS,
+    puis préfixe pour les clés dynamiques brute_force:* (le coupable — IP ou
+    client_id — n'est connu qu'au moment du fire), sinon None (pas de bouton)."""
+    if key in ALERT_ACTIONS:
+        return ALERT_ACTIONS[key]
+    if key.startswith("brute_force:ip:"):
+        return {
+            "action_url": f"#audit?tab=logs&f_ip={key.split(':', 2)[2]}",
+            "action_label": "Ouvrir dans l'Audit",
+        }
+    if key.startswith("brute_force:m2m:"):
+        return {
+            "action_url": "#audit?tab=errors&f_path=/api/auth/token",
+            "action_label": "Ouvrir dans l'Audit",
+        }
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Partie pure (testée) : seuils + cooldown
 # ---------------------------------------------------------------------------
@@ -81,7 +100,7 @@ def evaluate_alerts(
             return
         state[key] = now
         alert = {"key": key, "title": title, "body": body, "priority": priority}
-        action = ALERT_ACTIONS.get(key)
+        action = _action_for(key)
         if action:
             alert["action_url"] = action["action_url"]
             alert["action_label"] = action["action_label"]
@@ -104,6 +123,36 @@ def evaluate_alerts(
             f"(seuil {thresholds['auth_failures_10m']}).",
             "warning",
         )
+
+    # Bruteforce par identité — fenêtre courte, coupable nommé, clé par
+    # coupable (cooldown indépendant). Strictement >.
+    window = thresholds["bf_window_s"]
+    for target, info in metrics["brute_force"]["login"].items():
+        if info["count"] > thresholds["bf_login_max"]:
+            fire(
+                f"brute_force:login:{target}",
+                f"🚨 Bruteforce login : {target}",
+                f"{info['count']} échecs de login sur « {target} » en {window}s "
+                f"depuis {info['ips']} IP distinctes.",
+                "urgent",
+            )
+    for ip, count in metrics["brute_force"]["ip"].items():
+        if count > thresholds["bf_ip_max"]:
+            fire(
+                f"brute_force:ip:{ip}",
+                f"🚨 Bruteforce depuis l'IP {ip}",
+                f"{count} échecs de login (401+429) depuis {ip} en {window}s.",
+                "urgent",
+            )
+    for client_id, count in metrics["brute_force"]["m2m"].items():
+        if count > thresholds["bf_m2m_max"]:
+            fire(
+                f"brute_force:m2m:{client_id}",
+                f"🚨 Martelage M2M : {client_id}",
+                f"{count} échecs M2M (401/403/429) sur le client {client_id} "
+                f"en {window}s.",
+                "urgent",
+            )
 
     if metrics["sse_auth_failures_1h"] > thresholds["sse_auth_failures_1h"]:
         fire(

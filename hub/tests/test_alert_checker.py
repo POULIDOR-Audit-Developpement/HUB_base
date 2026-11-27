@@ -12,13 +12,10 @@ import pytest
 from app.alert_checker import evaluate_alerts
 
 THRESHOLDS = {
-    "error_rate_10m": 30,
-    "auth_failures_10m": 20,
-    "sse_auth_failures_1h": 100,
-    "sse_clients_max": 500,
-    "app_offline_min": 5,
-    "db_write_errors_1h": 10,
-    "cooldown_min": 30,
+    "error_rate_10m": 30, "auth_failures_10m": 20,
+    "sse_auth_failures_1h": 100, "sse_clients_max": 500,
+    "app_offline_min": 5, "db_write_errors_1h": 10, "cooldown_min": 30,
+    "bf_window_s": 60, "bf_login_max": 10, "bf_ip_max": 15, "bf_m2m_max": 15,
 }
 NOW = 1_000_000.0
 
@@ -31,6 +28,7 @@ def _metrics(**overrides):
         "sse_clients": 0,
         "db_write_errors_1h": 0,
         "apps_offline_min": {},
+        "brute_force": {"login": {}, "ip": {}, "m2m": {}},
     }
     base.update(overrides)
     return base
@@ -423,3 +421,64 @@ def test_thresholds_from_settings_exposes_brute_force():
     for k, v in (("bf_window_s", 60), ("bf_login_max", 10),
                  ("bf_ip_max", 15), ("bf_m2m_max", 15)):
         assert t[k] == v
+
+
+def test_bruteforce_login_alert_urgent():
+    """Attaque distribuée : 15 échecs sur UN login depuis 2 IP (chaque IP sous
+    le seuil IP) → Urgent, coupable nommé."""
+    state = {}
+    m = _metrics(brute_force={"login": {"jdupont": {"count": 15, "ips": 2}},
+                              "ip": {}, "m2m": {}})
+    alerts = evaluate_alerts(m, THRESHOLDS, state, NOW)
+    assert _keys(alerts) == ["brute_force:login:jdupont"]
+    a = alerts[0]
+    assert a["priority"] == "urgent"
+    assert "jdupont" in a["title"]
+    assert "15" in a["body"] and "2 IP" in a["body"] and "60s" in a["body"]
+
+
+def test_bruteforce_ip_alert_with_deeplink():
+    state = {}
+    m = _metrics(brute_force={"login": {}, "ip": {"203.0.113.9": 20}, "m2m": {}})
+    a = _alert_by_key(evaluate_alerts(m, THRESHOLDS, state, NOW), "brute_force:ip:203.0.113.9")
+    assert a["priority"] == "urgent"
+    assert a["action_url"] == "#audit?tab=logs&f_ip=203.0.113.9"
+    assert a["action_label"] == "Ouvrir dans l'Audit"
+
+
+def test_bruteforce_m2m_alert_with_deeplink():
+    state = {}
+    m = _metrics(brute_force={"login": {}, "ip": {}, "m2m": {"client-x": 18}})
+    a = _alert_by_key(evaluate_alerts(m, THRESHOLDS, state, NOW), "brute_force:m2m:client-x")
+    assert a["priority"] == "urgent"
+    assert a["action_url"] == "#audit?tab=errors&f_path=/api/auth/token"
+
+
+def test_bruteforce_login_alert_has_no_action():
+    """Pas de filtre par login visé côté Audit (onglet Logs filtre par IP) →
+    pas de bouton (convention ALERT_ACTIONS)."""
+    state = {}
+    m = _metrics(brute_force={"login": {"jdupont": {"count": 15, "ips": 1}}, "ip": {}, "m2m": {}})
+    a = _alert_by_key(evaluate_alerts(m, THRESHOLDS, state, NOW), "brute_force:login:jdupont")
+    assert "action_url" not in a
+
+
+def test_bruteforce_at_threshold_silent():
+    """Strictement > (cohérence) : == seuil → silence."""
+    state = {}
+    m = _metrics(brute_force={"login": {"jdupont": {"count": 10, "ips": 1}},
+                              "ip": {"1.2.3.4": 15}, "m2m": {"c": 15}})
+    assert evaluate_alerts(m, THRESHOLDS, state, NOW) == []
+
+
+def test_bruteforce_cooldown_per_culprit():
+    """Cooldown indépendant par coupable : un NOUVEAU coupable alerte pendant
+    le cooldown d'un autre."""
+    state = {}
+    m1 = _metrics(brute_force={"login": {"jdupont": {"count": 15, "ips": 1}}, "ip": {}, "m2m": {}})
+    assert _keys(evaluate_alerts(m1, THRESHOLDS, state, NOW)) == ["brute_force:login:jdupont"]
+    # même coupable 1 min plus tard : silence
+    assert evaluate_alerts(m1, THRESHOLDS, state, NOW + 60) == []
+    # autre coupable pendant ce cooldown : alerte
+    m2 = _metrics(brute_force={"login": {"marie": {"count": 12, "ips": 1}}, "ip": {}, "m2m": {}})
+    assert _keys(evaluate_alerts(m2, THRESHOLDS, state, NOW + 60)) == ["brute_force:login:marie"]
