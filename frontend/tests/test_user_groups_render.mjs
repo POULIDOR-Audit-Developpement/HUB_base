@@ -57,6 +57,7 @@ globalThis._adminAvatarColor = seed => {
 ;globalThis.__userGroupsTest = {
     userGroupsFilter, userGroupsStats, userGroupRightsChipsHtml,
     userGroupAppsBadgesHtml, userGroupMembersHtml, userGroupRightsBlocksHtml,
+    userGroupMemberRowsHtml,
 };`
 );
 const t = globalThis.__userGroupsTest;
@@ -130,5 +131,13 @@ const off = [{ slug: 'off', label: 'Droit off', values: ['x'], is_active: false,
 const inactive = t.userGroupRightsBlocksHtml({ off: ['x'] }, off);
 assert.ok(inactive.includes('Inactif') && inactive.includes('value="x" checked'));
 assert.equal(t.userGroupRightsBlocksHtml({}, []), '');
+
+// ===== Lignes de la modale Membres =====
+
+const rows = t.userGroupMemberRowsHtml(users, [2], 'comptables', { comptables: 'Comptables', valideurs: 'Valideurs' });
+assert.ok(rows.includes('value="2" checked') && rows.includes('(membre)'));
+assert.ok(rows.includes('value="1"') && !rows.includes('value="1" checked'));
+assert.ok(rows.includes('Valideurs') && !rows.includes('Comptables'), 'autres groupes seulement');
+assert.ok(rows.includes('Sophie Martin') && rows.includes('Amélie Noel'));
 
 console.log('OK — test_user_groups_render : toutes les assertions passent.');

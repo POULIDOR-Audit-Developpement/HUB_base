@@ -2775,6 +2775,38 @@
     </div>
 </div>
 
+<!-- Modal Members of a User Group (calquée sur applyProfileModal) -->
+<div class="modal fade" id="userGroupMembersModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">Membres de <span id="userGroupMembersName" class="badge text-bg-secondary" style="font-size: 0.9em;"></span></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fermer"></button>
+            </div>
+            <div class="modal-body">
+                <p class="text-muted small">Cochez pour ajouter au groupe, décochez pour retirer. Les droits du groupe s'appliquent à la prochaine connexion de chaque membre.</p>
+                <div class="mb-3">
+                    <div class="input-group input-group-sm">
+                        <span class="input-group-text"><i class="bi bi-search"></i></span>
+                        <input type="text" class="form-control" id="userGroupMembersSearch"
+                               placeholder="Filtrer les utilisateurs…" autocomplete="off"
+                               data-action="filterUserGroupMembers" data-arg1="$el">
+                    </div>
+                </div>
+                <div id="userGroupMembersList" class="border rounded p-2" style="max-height: 300px; overflow-y: auto;">
+                    <!-- Chargé dynamiquement -->
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Annuler</button>
+                <button type="button" class="btn btn-primary" data-action="handleSaveUserGroupMembers">
+                    <i class="bi bi-check-lg me-1"></i><span id="userGroupMembersSaveLabel">Enregistrer · 0 membre</span>
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <!-- Modal User Tags (préférences d'un utilisateur) -->
 <div class="modal fade" id="userTagsModal" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog modal-lg">

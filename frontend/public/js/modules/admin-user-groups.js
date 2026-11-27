@@ -385,3 +385,129 @@ async function deleteUserGroup(slug) {
         showToast('Erreur lors de la suppression', error.message || '', 'danger');
     }
 }
+
+// ─── Modale Membres (cases à cocher, remplacement complet) ────────
+
+let _userGroupMembersModalInstance = null;
+let _userGroupMembersModalSlug = null;
+let _userGroupMembersMemberIds = [];   // membres enregistrés côté serveur
+
+/**
+ * Lignes de la liste : case à cocher (value = identifiant), identifiant,
+ * nom complet, chips des AUTRES groupes, mention « (membre) » pour l'état
+ * enregistré. Aucun data-action sur les cases (le délégué click les
+ * ignorerait) — le compteur passe par un listener change sur la liste.
+ */
+function userGroupMemberRowsHtml(users, memberIds, groupSlug, groupLabels) {
+    const members = Array.isArray(memberIds) ? memberIds : [];
+    const labels = groupLabels || {};
+    const list = Array.isArray(users) ? users : [];
+    if (!list.length) return '<div class="text-muted small mb-0">Aucun utilisateur.</div>';
+    return list.map(u => {
+        const isMember = members.includes(u.id);
+        const fullName = String(u.full_name || '').trim();
+        const search = normalizeSearch(String(u.username || '') + ' ' + fullName);
+        const chips = (Array.isArray(u.groups) ? u.groups : [])
+            .filter(slug => slug !== groupSlug)
+            .map(slug => {
+                const name = labels[slug] || slug;
+                return '<span class="pref-chip-mini pref-chip-group" title="Groupe : '
+                    + escapeAttr(name) + '">' + escapeHtml(name) + '</span>';
+            }).join('');
+        return '<label class="pref-grp-member-row d-flex align-items-center gap-2 py-1" '
+            + 'data-search="' + escapeAttr(search) + '">'
+            + '<input type="checkbox" class="form-check-input pref-grp-cb flex-shrink-0 m-0" '
+            + 'value="' + escapeAttr(String(u.id)) + '"' + (isMember ? ' checked' : '') + '>'
+            + '<span class="pref-user-name">' + escapeHtml(u.username) + '</span>'
+            + (fullName ? '<span class="pref-user-sub">' + escapeHtml(fullName) + '</span>' : '')
+            + chips
+            + (isMember ? ' <span class="pref-grp-member-tag small text-muted">(membre)</span>' : '')
+            + '</label>';
+    }).join('');
+}
+
+/** Rend la liste complète (une fois par ouverture) puis met à jour le compteur. */
+function _renderUserGroupMembersList() {
+    const listEl = document.getElementById('userGroupMembersList');
+    if (!listEl) return;
+    const sorted = _userGroupsUsers.slice()
+        .sort((a, b) => String(a.username || '').localeCompare(String(b.username || '')));
+    listEl.innerHTML = userGroupMemberRowsHtml(sorted, _userGroupMembersMemberIds,
+        _userGroupMembersModalSlug, _userGroupLabels);
+    updateUserGroupMembersCount();
+}
+
+async function showUserGroupMembersModal(slug) {
+    const modalEl = document.getElementById('userGroupMembersModal');
+    if (!_userGroupMembersModalInstance) {
+        _userGroupMembersModalInstance = new bootstrap.Modal(modalEl);
+        const list = document.getElementById('userGroupMembersList');
+        // Une seule liaison : toute case cochée/décochée met à jour le libellé.
+        if (list && !list.dataset.prefBound) {
+            list.dataset.prefBound = '1';
+            list.addEventListener('change', () => updateUserGroupMembersCount());
+        }
+    }
+    _userGroupMembersModalSlug = slug;
+    _userGroupMembersMemberIds = [];
+    document.getElementById('userGroupMembersName').textContent = _userGroupLabels[slug] || slug;
+    const searchEl = document.getElementById('userGroupMembersSearch');
+    if (searchEl) searchEl.value = '';
+    const listEl = document.getElementById('userGroupMembersList');
+    listEl.innerHTML = '<div class="text-muted small mb-0">Chargement…</div>';
+    _userGroupMembersModalInstance.show();
+    try {
+        // _userGroupsUsers peut être vide (onglet Utilisateurs jamais ouvert).
+        if (!_userGroupsUsers.length) {
+            const users = await api.getUsersWithTags();
+            _userGroupsUsers = Array.isArray(users) ? users : [];
+        }
+        const detail = await api.getUserGroup(slug);
+        _userGroupMembersMemberIds = (detail.members || []).map(m => m.user_id);
+        _renderUserGroupMembersList();
+    } catch (error) {
+        listEl.innerHTML = '<div class="text-danger small mb-0">Erreur lors du chargement.</div>';
+    }
+}
+
+/** Filtre immédiat (identifiant + nom complet, insensible aux accents) :
+ *  bascule d-none sur les lignes — l'état coché des lignes cachées est
+ *  conservé pour l'envoi complet. */
+function filterUserGroupMembers(el) {
+    const list = document.getElementById('userGroupMembersList');
+    if (!list) return;
+    const q = normalizeSearch(el ? el.value : '');
+    list.querySelectorAll('.pref-grp-member-row').forEach(row => {
+        const hay = row.getAttribute('data-search') || '';
+        row.classList.toggle('d-none', !!q && !hay.includes(q));
+    });
+}
+
+/** Libellé du bouton d'enregistrement : « Enregistrer · N membres ». */
+function updateUserGroupMembersCount() {
+    const label = document.getElementById('userGroupMembersSaveLabel');
+    if (!label) return;
+    const list = document.getElementById('userGroupMembersList');
+    const checked = list ? list.querySelectorAll('.pref-grp-cb:checked').length : 0;
+    label.textContent = 'Enregistrer · ' + checked + ' membre' + (checked > 1 ? 's' : '');
+}
+
+async function handleSaveUserGroupMembers() {
+    if (!_userGroupMembersModalSlug) return;
+    const list = document.getElementById('userGroupMembersList');
+    // L'envoi remplace la liste complète : toutes les cases cochées comptent,
+    // y compris celles cachées par le filtre (état conservé dans le DOM).
+    const ids = [...(list ? list.querySelectorAll('.pref-grp-cb:checked') : [])]
+        .map(i => parseInt(i.value, 10)).filter(Number.isFinite);
+    try {
+        const result = await api.setUserGroupMembers(_userGroupMembersModalSlug, ids);
+        const added = result && Array.isArray(result.added) ? result.added.length : 0;
+        const removed = result && Array.isArray(result.removed) ? result.removed.length : 0;
+        showToast('Membres du groupe', added + ' ajout(s), ' + removed + ' retrait(s)', 'success');
+        _userGroupMembersModalInstance.hide();
+        loadUserGroupsTab();
+        loadAdminTagUsers();
+    } catch (error) {
+        showToast("Erreur lors de l'enregistrement", error.message || '', 'danger');
+    }
+}
