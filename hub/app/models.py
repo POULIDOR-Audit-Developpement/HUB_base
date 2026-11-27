@@ -118,11 +118,17 @@ class TagCategory(Base):
     is_active = Column(Boolean, default=True, nullable=False)
     # Refonte préférences (068) : autorise le choix d'un secteur principal
     primary_enabled = Column(Boolean, nullable=False, default=False)
+    # Groupes & droits (071) : "user" (préférence libre) | "admin" (droit métier)
+    assignment = Column(String(20), nullable=False, default="user", server_default="user")
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     source_app = relationship("Application", lazy="raise")
     user_tags = relationship("UserTag", back_populates="category", cascade="all, delete-orphan", lazy="raise")
+    # « Applications concernées » d'un droit (renseignement, pas un filtre du jeton)
+    category_apps = relationship("Application", secondary="tag_category_apps", lazy="raise",
+                                 order_by="Application.name")
+    group_rights = relationship("UserGroupRight", cascade="all, delete-orphan", lazy="raise")
 
 
 class UserTag(Base):
@@ -158,6 +164,72 @@ class UserTagSeen(Base):
 
     user = relationship("User", back_populates="seen_tag_categories", lazy="raise")
     category = relationship("TagCategory", lazy="raise")
+
+
+class TagCategoryApp(Base):
+    """Table d'association TagCategory <-> Application (« applications concernées » d'un droit)."""
+    __tablename__ = "tag_category_apps"
+    __table_args__ = (
+        Index("ix_tag_category_apps_app_id", "app_id"),
+    )
+
+    category_id = Column(Integer, ForeignKey('tag_categories.id', ondelete='CASCADE'), primary_key=True)
+    app_id = Column(Integer, ForeignKey('applications.id', ondelete='CASCADE'), primary_key=True)
+
+
+class UserGroup(Base):
+    """Groupe d'utilisateurs : un tag (slug) et un panier de droits métiers."""
+    __tablename__ = "user_groups"
+
+    id = Column(Integer, primary_key=True, index=True)
+    slug = Column(String(80), unique=True, nullable=False)
+    name = Column(String(100), unique=True, nullable=False)
+    description = Column(Text)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+    # Relations (le calcul des droits hérités se fait par requêtes explicites,
+    # pas par une relation User.groups — lazy="raise" sur toutes les relations User)
+    members = relationship("UserGroupMember", back_populates="group",
+                           cascade="all, delete-orphan", lazy="raise")
+    rights = relationship("UserGroupRight", back_populates="group",
+                          cascade="all, delete-orphan", lazy="raise")
+
+    def __repr__(self):
+        return f"<UserGroup {self.slug}>"
+
+
+class UserGroupMember(Base):
+    """Table d'association UserGroup <-> User (appartenance)."""
+    __tablename__ = "user_group_members"
+    __table_args__ = (
+        Index("ix_user_group_members_group_id", "group_id"),
+        Index("ix_user_group_members_user_id", "user_id"),
+    )
+
+    group_id = Column(Integer, ForeignKey('user_groups.id', ondelete='CASCADE'), primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), primary_key=True)
+    created_at = Column(DateTime, default=utcnow)
+
+    group = relationship("UserGroup", back_populates="members", lazy="raise")
+
+
+class UserGroupRight(Base):
+    """Droit accordé par un groupe : une valeur d'une catégorie assignment='admin'."""
+    __tablename__ = "user_group_rights"
+    __table_args__ = (
+        Index("ix_user_group_rights_group_id", "group_id"),
+        Index("ix_user_group_rights_category_id", "category_id"),
+        Index("uq_user_group_rights_group_category_value", "group_id", "category_id", "value", unique=True),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    group_id = Column(Integer, ForeignKey('user_groups.id', ondelete='CASCADE'), nullable=False)
+    category_id = Column(Integer, ForeignKey('tag_categories.id', ondelete='CASCADE'), nullable=False)
+    value = Column(String(255), nullable=False)
+    created_at = Column(DateTime, default=utcnow)
+
+    group = relationship("UserGroup", back_populates="rights", lazy="raise")
 
 
 class UserAppRole(Base):
