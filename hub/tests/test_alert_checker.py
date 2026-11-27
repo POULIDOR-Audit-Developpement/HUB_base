@@ -398,3 +398,28 @@ async def test_deliver_alerts_without_action_persists_null_fields(
     assert msg is not None
     assert msg.action_url is None
     assert msg.action_label is None
+
+
+# =============================================================================
+# SEUILS — defaults recalibrés + exposition brute-force (design 27/11/2026)
+# =============================================================================
+
+def test_default_thresholds_recalibrated():
+    """Bruit normal d'un parc ~150 users (20 échecs/1 h) ne doit plus alerter :
+    défauts globaux relevés + nouveau bloc brute-force."""
+    from app.config import Settings
+    s = Settings()
+    assert s.alert_auth_failures_10m == 150
+    assert s.alert_error_rate_10m == 200
+    assert s.alert_bf_window_s == 60
+    assert s.alert_bf_login_max == 10
+    assert s.alert_bf_ip_max == 15
+    assert s.alert_bf_m2m_max == 15
+
+
+def test_thresholds_from_settings_exposes_brute_force():
+    from app.alert_checker import thresholds_from_settings
+    t = thresholds_from_settings()
+    for k, v in (("bf_window_s", 60), ("bf_login_max", 10),
+                 ("bf_ip_max", 15), ("bf_m2m_max", 15)):
+        assert t[k] == v

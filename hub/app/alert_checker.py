@@ -181,6 +181,10 @@ def thresholds_from_settings() -> dict:
         "app_offline_min": s.alert_app_offline_min,
         "db_write_errors_1h": s.alert_db_write_errors_1h,
         "cooldown_min": s.alert_cooldown_min,
+        "bf_window_s": s.alert_bf_window_s,
+        "bf_login_max": s.alert_bf_login_max,
+        "bf_ip_max": s.alert_bf_ip_max,
+        "bf_m2m_max": s.alert_bf_m2m_max,
     }
 
 
