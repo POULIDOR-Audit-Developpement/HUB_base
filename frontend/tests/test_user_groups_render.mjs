@@ -56,7 +56,7 @@ globalThis._adminAvatarColor = seed => {
     + `
 ;globalThis.__userGroupsTest = {
     userGroupsFilter, userGroupsStats, userGroupRightsChipsHtml,
-    userGroupAppsBadgesHtml, userGroupMembersHtml,
+    userGroupAppsBadgesHtml, userGroupMembersHtml, userGroupRightsBlocksHtml,
 };`
 );
 const t = globalThis.__userGroupsTest;
@@ -115,5 +115,20 @@ assert.ok(t.userGroupAppsBadgesHtml(groups[1]).includes('—'));
 const members = t.userGroupMembersHtml(groups[0], users);
 assert.ok(members.indexOf('a.noel') < members.indexOf('b.berg'), 'avatars triés par identifiant');
 assert.ok(members.includes('+6') && members.includes('>8<'), 'membres connus affichés, +N, total');
+
+// ===== Blocs de droits de la modale Groupe =====
+
+// Valeurs enregistrées, catégorie encore présente : cochées ; valeurs de la
+// catégorie non choisies : décochées
+const blocks = t.userGroupRightsBlocksHtml({ 'role-exemple': ['saisie', 'validation'] }, droits);
+assert.ok(blocks.includes('data-category="role-exemple" value="saisie" checked'));
+assert.ok(blocks.includes('value="consultation"') && !blocks.includes('value="consultation" checked'));
+assert.ok(blocks.includes('pref-chip-obsolete') && blocks.includes('valeur supprimée'), '« validation » a disparu du droit');
+assert.ok(blocks.includes('data-category="acces-ged"'), 'un droit actif non utilisé par le groupe est proposé');
+// Droit devenu inactif alors que le groupe l'utilise : affiché avec son badge
+const off = [{ slug: 'off', label: 'Droit off', values: ['x'], is_active: false, apps: [] }];
+const inactive = t.userGroupRightsBlocksHtml({ off: ['x'] }, off);
+assert.ok(inactive.includes('Inactif') && inactive.includes('value="x" checked'));
+assert.equal(t.userGroupRightsBlocksHtml({}, []), '');
 
 console.log('OK — test_user_groups_render : toutes les assertions passent.');

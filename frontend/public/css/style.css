@@ -2907,3 +2907,29 @@ body {
     color: var(--bs-secondary-color);
     font-variant-numeric: tabular-nums;
 }
+
+/* Bloc d'un droit dans la modale Groupe */
+.pref-grp-bloc {
+    border: 1px solid var(--bs-border-color);
+    border-radius: 8px;
+    padding: 8px 10px;
+    margin-bottom: 8px;
+}
+.pref-grp-bloc-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 6px;
+}
+
+/* Valeur enregistrée supprimée du droit : reste cochée, mais signalée
+   (l'emporte sur le ton « cochée » de .pref-chip:has(input:checked)) */
+.pref-chip.pref-chip-obsolete,
+.pref-chip.pref-chip-obsolete:has(input:checked) {
+    border-style: dashed;
+    border-color: var(--bs-danger-border-subtle);
+    background: var(--bs-danger-bg-subtle);
+    color: var(--bs-danger-text-emphasis);
+}
+.pref-grp-obsolete-hint { font-weight: 600; }

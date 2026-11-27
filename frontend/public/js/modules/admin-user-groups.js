@@ -231,3 +231,157 @@ function renderUserGroupsTable() {
             <tbody>${rows}</tbody>
         </table>`;
 }
+
+// ─── Modale Groupe (identité + droits attribués) ──────────────────
+
+let _userGroupModalInstance = null;
+let _userGroupModalSlug = null;   // null = création
+
+/** Aperçu du slug sous le champ nom — figé en édition (le slug ne se renomme pas). */
+function setUserGroupFormSlug() {
+    if (_userGroupModalSlug) return;
+    const label = document.getElementById('userGroupFormLabel').value.trim();
+    const el = document.getElementById('userGroupFormSlugPreview');
+    if (el) el.textContent = 'slug : ' + (slugify(label) || '—');
+}
+
+/** Bloc de chips d'un droit : valeurs enregistrées cochées (les supprimées
+ *  sont marquées), puis les valeurs du droit non choisies, décochées. */
+function _userGroupRightsBlockHtml(cat, selected) {
+    const sel = Array.isArray(selected) ? selected : [];
+    const values = cat.values || [];
+    const chip = (val, checked, obsolete) => {
+        const cls = 'pref-chip' + (obsolete ? ' pref-chip-obsolete' : '');
+        const text = obsolete
+            ? escapeHtml(val) + ' <span class="pref-grp-obsolete-hint">(valeur supprimée)</span>'
+            : escapeHtml(val);
+        return '<label class="' + cls + '">'
+            + '<input type="checkbox" data-category="' + escapeAttr(cat.slug) + '" value="' + escapeAttr(val) + '"' + (checked ? ' checked' : '') + '>'
+            + '<i class="bi bi-check-lg pref-chip-check" aria-hidden="true"></i><span>' + text + '</span></label>';
+    };
+    const chips = sel.map(v => chip(v, true, !values.includes(v))).join('')
+        + values.filter(v => !sel.includes(v)).map(v => chip(v, false, false)).join('');
+    const inactiveBadge = cat.is_active === false
+        ? ' <span class="pref-badge pref-badge-off" title="Droit désactivé">Inactif</span>'
+        : '';
+    return '<div class="pref-grp-bloc">'
+        + '<div class="pref-grp-bloc-head"><span class="pref-cat-name">' + escapeHtml(cat.label) + '</span>'
+        + inactiveBadge + userGroupAppsBadgesHtml(cat) + '</div>'
+        + '<div class="pref-chips">' + chips + '</div>'
+        + '</div>';
+}
+
+/**
+ * Blocs de droits de la modale Groupe : un bloc par droit actif (utilisé ou
+ * non par le groupe, triés par label), puis les droits du groupe devenus
+ * inactifs (badge « Inactif »). Marquage identique à buildPrefFieldHTML
+ * (input[data-category]) pour que collectTagsFromForm lise la sélection.
+ */
+function userGroupRightsBlocksHtml(rights, droits) {
+    const stored = rights || {};
+    const list = Array.isArray(droits) ? droits : [];
+    const byLabel = (a, b) => String(a.label || '').localeCompare(String(b.label || ''));
+    const active = list.filter(c => c.is_active !== false).slice().sort(byLabel);
+    const inactiveUsed = list
+        .filter(c => c.is_active === false && Array.isArray(stored[c.slug]))
+        .slice().sort(byLabel);
+    const ordered = active.concat(inactiveUsed);
+    if (!ordered.length) return '';
+    return ordered.map(cat => _userGroupRightsBlockHtml(cat, stored[cat.slug] || [])).join('');
+}
+
+/** Corps de la section ② : blocs de droits, ou état vide vers Catégories. */
+function _renderUserGroupFormRights(rights) {
+    const container = document.getElementById('userGroupFormRights');
+    if (!container) return;
+    if (!_userGroupDroits.length) {
+        container.innerHTML = '<p class="text-muted mb-1">Aucun droit déclaré.</p>'
+            + '<button type="button" class="btn btn-sm btn-outline-primary" data-action="goToTagCategoriesTab">'
+            + '<i class="bi bi-arrow-right-square me-1"></i>Aller à l\'onglet Catégories</button>';
+        return;
+    }
+    container.innerHTML = userGroupRightsBlocksHtml(rights, _userGroupDroits);
+}
+
+async function showUserGroupModal(slug) {
+    const modalEl = document.getElementById('userGroupModal');
+    if (!_userGroupModalInstance) _userGroupModalInstance = new bootstrap.Modal(modalEl);
+    _userGroupModalSlug = slug || null;
+    const saveBtn = document.getElementById('userGroupModalSaveBtn');
+
+    document.getElementById('userGroupModalTitle').textContent =
+        _userGroupModalSlug ? 'Modifier le groupe' : '＋ Nouveau groupe';
+    if (saveBtn) saveBtn.textContent = _userGroupModalSlug ? 'Enregistrer' : 'Créer le groupe';
+    document.getElementById('userGroupFormLabel').value = '';
+    document.getElementById('userGroupFormDescription').value = '';
+    document.getElementById('userGroupFormSlugPreview').textContent = 'slug : —';
+    _renderUserGroupFormRights({});
+
+    if (_userGroupModalSlug) {
+        try {
+            const g = await api.getUserGroup(_userGroupModalSlug);
+            document.getElementById('userGroupModalTitle').textContent = 'Modifier : ' + g.name;
+            document.getElementById('userGroupFormLabel').value = g.name;
+            document.getElementById('userGroupFormDescription').value = g.description || '';
+            // Slug figé en édition : c'est lui que les applications ont intégré.
+            document.getElementById('userGroupFormSlugPreview').textContent = 'slug : ' + g.slug;
+            _renderUserGroupFormRights(g.rights || {});
+        } catch (error) {
+            showToast('Erreur lors du chargement', error.message || '', 'danger');
+            return;
+        }
+    }
+    _userGroupModalInstance.show();
+}
+
+/** Ferme la modale Groupe et active l'onglet Catégories (créer un droit). */
+function goToTagCategoriesTab() {
+    if (_userGroupModalInstance) _userGroupModalInstance.hide();
+    const tabBtn = document.querySelector('[data-bs-target="#tabTagCategories"]');
+    if (tabBtn && typeof bootstrap !== 'undefined' && bootstrap.Tab) {
+        bootstrap.Tab.getOrCreateInstance(tabBtn).show();
+    }
+}
+
+async function handleSaveUserGroup() {
+    const name = document.getElementById('userGroupFormLabel').value.trim();
+    const description = document.getElementById('userGroupFormDescription').value.trim();
+    if (!name) { showToast('Le nom du groupe est obligatoire', '', 'danger'); return; }
+    const rights = collectTagsFromForm('#userGroupFormRights');
+    try {
+        if (_userGroupModalSlug) {
+            await api.updateUserGroup(_userGroupModalSlug, { name, description: description || null, rights });
+            showToast('Groupe mis à jour', '', 'success');
+            _userGroupModalInstance.hide();
+            await loadUserGroupsTab();
+        } else {
+            const slug = slugify(name);
+            if (!slug) { showToast('Le nom ne permet pas de générer un identifiant valide', '', 'danger'); return; }
+            await api.createUserGroup({ name, slug, description: description || null, rights });
+            showToast('Groupe créé', '', 'success');
+            _userGroupModalInstance.hide();
+            await loadUserGroupsTab();
+            // Après une création, la modale Membres s'ouvre directement.
+            showUserGroupMembersModal(slug);
+        }
+    } catch (error) {
+        showToast("Erreur lors de l'enregistrement", error.message || '', 'danger');
+    }
+}
+
+async function deleteUserGroup(slug) {
+    const group = _userGroups.find(g => g.slug === slug);
+    const name = group ? group.name : slug;
+    const count = group ? (group.member_count || 0) : 0;
+    const warn = count > 0
+        ? '\n\nLes ' + count + ' membres perdent les droits hérités de ce groupe à leur prochaine connexion.'
+        : '';
+    if (!confirm('Supprimer le groupe « ' + name + ' » ?' + warn)) return;
+    try {
+        await api.deleteUserGroup(slug);
+        showToast('Groupe supprimé', '', 'success');
+        loadUserGroupsTab();
+    } catch (error) {
+        showToast('Erreur lors de la suppression', error.message || '', 'danger');
+    }
+}

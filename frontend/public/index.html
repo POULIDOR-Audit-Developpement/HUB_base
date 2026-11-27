@@ -2737,6 +2737,44 @@
     </div>
 </div>
 
+<!-- Modal User Group (groupes d'utilisateurs et droits attribués) -->
+<div class="modal fade" id="userGroupModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="userGroupModalTitle">＋ Nouveau groupe</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fermer"></button>
+            </div>
+            <div class="modal-body">
+                <!-- ① Identité -->
+                <div class="pref-section-title">① Identité</div>
+                <div class="mb-3">
+                    <label class="form-label" for="userGroupFormLabel">Nom du groupe *</label>
+                    <input type="text" class="form-control form-control-sm" id="userGroupFormLabel"
+                           placeholder="ex : Comptables" autocomplete="off"
+                           data-action="setUserGroupFormSlug" data-arg1="$el">
+                    <span id="userGroupFormSlugPreview" class="pref-slug-preview mt-1">slug : —</span>
+                    <div class="form-text">Le slug est le tag du groupe : c'est lui qu'une application retrouve dans le jeton de login.</div>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label" for="userGroupFormDescription">Description</label>
+                    <input type="text" class="form-control form-control-sm" id="userGroupFormDescription"
+                           placeholder="Optionnel" autocomplete="off">
+                </div>
+
+                <!-- ② Droits attribués -->
+                <div class="pref-section-title">② Droits attribués</div>
+                <div class="form-text mb-2">Les membres héritent de ces droits. Seules les préférences « Droit » sont listées ici.</div>
+                <div id="userGroupFormRights"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Annuler</button>
+                <button type="button" class="btn btn-primary" id="userGroupModalSaveBtn" data-action="handleSaveUserGroup">Créer le groupe</button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <!-- Modal User Tags (préférences d'un utilisateur) -->
 <div class="modal fade" id="userTagsModal" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog modal-lg">
