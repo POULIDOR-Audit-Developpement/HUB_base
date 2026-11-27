@@ -94,6 +94,20 @@ class TestCategoryAssignment:
         response = await self._create(client, admin_user, slug="hub:groupes")
         assert response.status_code == 422
 
+    @pytest.mark.asyncio
+    async def test_patch_on_droit_forces_multiple_and_no_primary(self, client, admin_user):
+        """R1 : un droit reste cumulable et sans ★, quoi que envoie le PATCH."""
+        headers = _make_admin_headers(admin_user)
+        response = await self._create(client, admin_user)
+        assert response.status_code == 201
+        patched = await client.patch("/api/tags/categories/role-exemple",
+                                     json={"primary_enabled": True, "is_multiple": False},
+                                     headers=headers)
+        assert patched.status_code == 200, patched.text
+        data = patched.json()
+        assert data["assignment"] == "admin"
+        assert data["is_multiple"] is True and data["primary_enabled"] is False
+
 
 class TestRightsHiddenFromUsers:
 

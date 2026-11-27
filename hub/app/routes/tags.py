@@ -663,6 +663,11 @@ async def update_category(
     elif data.source_app_id is not None:
         category.source_app_id = data.source_app_id
 
+    # R1 : un droit reste cumulable et sans ★, quoi que envoie le client.
+    if category.assignment == "admin":
+        category.is_multiple = True
+        category.primary_enabled = False
+
     # Attribution (R1 : un droit est forcé cumulable, sans secteur principal).
     if assignment_changed:
         previous_assignment = category.assignment
