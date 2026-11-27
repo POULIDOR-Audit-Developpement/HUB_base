@@ -2483,6 +2483,11 @@
                     </button>
                 </li>
                 <li class="nav-item">
+                    <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tabTagGroups" data-action="loadUserGroupsTab">
+                        <i class="bi bi-collection me-1"></i>Groupes
+                    </button>
+                </li>
+                <li class="nav-item">
                     <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tabTagMine">
                         <i class="bi bi-person-check me-1"></i>Mes préférences
                     </button>
@@ -2544,7 +2549,34 @@
                     </div>
                 </div>
 
-                <!-- Onglet 3 : Mes préférences -->
+                <!-- Onglet 3 : Groupes (réservé aux admins — cf. applyUserTagsTabsVisibility) -->
+                <div class="tab-pane fade" id="tabTagGroups">
+                    <!-- Toolbar : recherche client + filtre par droit + stats + action -->
+                    <div class="pref-toolbar mb-3">
+                        <input type="search" id="tagGroupsSearch" class="form-control form-control-sm pref-toolbar-search"
+                               placeholder="Rechercher un groupe…" aria-label="Rechercher un groupe par nom, identifiant ou description"
+                               data-action="filterAdminUserGroups" data-arg1="$el" autocomplete="off">
+                        <select id="tagGroupsFilterDroit" class="form-select form-select-sm w-auto"
+                                aria-label="Filtrer par droit"
+                                data-action="filterAdminUserGroupsDroit" data-arg1="$el">
+                            <option value="all">Droit : Tous</option>
+                            <option value="tag-seul">Tag seul</option>
+                        </select>
+                        <span id="tagGroupsStats" class="pref-toolbar-stats" aria-live="polite"></span>
+                        <button class="btn btn-primary btn-sm ms-auto" data-action="showUserGroupModal" title="Créer un nouveau groupe">
+                            <i class="bi bi-plus-lg me-1"></i>Nouveau groupe
+                        </button>
+                    </div>
+                    <div class="card">
+                        <div class="card-body p-0">
+                            <div id="adminUserGroupsTable" class="table-responsive">
+                                <div class="data-loading">Chargement...</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Onglet 4 : Mes préférences -->
                 <div class="tab-pane fade" id="tabTagMine">
                     <div id="prefPageRoot" data-pref-autosave>
                         <div class="pref-status-row">
@@ -4939,6 +4971,7 @@
     <script src="js/modules/audit-page.js?v=3.108.0"></script>
     <script src="js/modules/admin-users-profiles.js?v=3.108.0"></script>
     <script src="js/modules/admin-user-tags.js?v=3.108.0"></script>
+    <script src="js/modules/admin-user-groups.js?v=3.108.0"></script>
     <script src="js/modules/user-tags.js?v=3.108.0"></script>
     <script src="js/modules/audit-errors.js?v=3.108.0"></script>
     <script src="js/modules/apps-health.js?v=3.108.0"></script>

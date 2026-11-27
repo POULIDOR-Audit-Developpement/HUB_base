@@ -600,6 +600,12 @@ function handleSSEEvent(data) {
                     if (typeof loadUserTagsAdmin === 'function') loadUserTagsAdmin();
                     if (typeof loadAdminMyTags === 'function') loadAdminMyTags();
                 }
+                // Un autre admin a écrit un groupe (droits ou membres) :
+                // rafraîchir l'onglet Groupes et la colonne « Groupes » des utilisateurs.
+                if (action === 'groups_updated') {
+                    if (typeof loadUserGroupsTab === 'function') loadUserGroupsTab();
+                    if (typeof loadAdminTagUsers === 'function') loadAdminTagUsers();
+                }
             }
             break;
     }

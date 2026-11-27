@@ -770,6 +770,39 @@ class HubAPI {
         });
     }
 
+    // User Groups (groupes d'utilisateurs et droits, admin uniquement)
+    async getUserGroups() {
+        return this.request('/user-groups');
+    }
+
+    async getUserGroup(slug) {
+        return this.request(`/user-groups/${encodeURIComponent(slug)}`);
+    }
+
+    async createUserGroup(data) {
+        return this.request('/user-groups', {
+            method: 'POST', body: JSON.stringify(data)
+        });
+    }
+
+    async updateUserGroup(slug, data) {
+        return this.request(`/user-groups/${encodeURIComponent(slug)}`, {
+            method: 'PATCH', body: JSON.stringify(data)
+        });
+    }
+
+    async deleteUserGroup(slug) {
+        return this.request(`/user-groups/${encodeURIComponent(slug)}`, {
+            method: 'DELETE'
+        });
+    }
+
+    async setUserGroupMembers(slug, userIds) {
+        return this.request(`/user-groups/${encodeURIComponent(slug)}/members`, {
+            method: 'PUT', body: JSON.stringify({ user_ids: userIds })
+        });
+    }
+
     async discoverSourceTables(appId) {
         return this.request(`/tags/discover/tables?app_id=${appId}`);
     }
