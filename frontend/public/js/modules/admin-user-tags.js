@@ -25,6 +25,7 @@ const _adminUsersState = {
     search: '',       // filtre client (nom + username)
     primary: 'all',   // all | with | without
     prefs: 'all',     // all | with | without
+    group: 'all',     // all | slug de groupe
     sortKey: 'username', // username | primary
     sortDir: 'asc',   // asc | desc
     page: 1,
@@ -624,6 +625,27 @@ function _adminUserHasTags(u) {
     return Object.values((u && u.tags) || {}).some(v => Array.isArray(v) && v.length > 0);
 }
 
+/**
+ * Chips « Groupes » d'une ligne utilisateur (pur) : libellés des groupes,
+ * trois au plus puis +N ; « — » si aucun. Les labels viennent de
+ * _userGroupLabels (admin-user-groups.js), passés en argument.
+ */
+function userGroupsChipsHtml(user, groupLabels) {
+    const labels = groupLabels || {};
+    const slugs = (user && Array.isArray(user.groups)) ? user.groups : [];
+    if (!slugs.length) return '<span class="pref-cat-none">—</span>';
+    let html = slugs.slice(0, 3).map(slug => {
+        const name = labels[slug] || slug;
+        return '<span class="pref-chip-mini pref-chip-group" title="Groupe : ' + escapeAttr(name) + '">'
+            + escapeHtml(name) + '</span>';
+    }).join('');
+    if (slugs.length > 3) {
+        const more = slugs.length - 3;
+        html += '<span class="pref-chip-mini" title="' + more + ' autre(s) groupe(s)">+' + more + '</span>';
+    }
+    return html;
+}
+
 /** Nom complet affiché en sous-texte (champs tolérés : full_name | name). */
 function _adminUserFullName(u) {
     return (u && (u.full_name || u.name)) || '';
@@ -660,6 +682,10 @@ function _adminFilteredSortedUsers() {
         const hasTags = _adminUserHasTags(u);
         if (s.prefs === 'with' && !hasTags) return false;
         if (s.prefs === 'without' && hasTags) return false;
+        if (s.group && s.group !== 'all') {
+            const inGroup = Array.isArray(u.groups) && u.groups.includes(s.group);
+            if (!inGroup) return false;
+        }
         return true;
     });
     const dir = s.sortDir === 'desc' ? -1 : 1;
@@ -688,11 +714,17 @@ async function loadAdminTagUsers() {
     const container = document.getElementById('adminTagUsersTable');
     if (!container) return;
     try {
-        const [users, categoriesData] = await Promise.all([
-            api.getUsersWithTags(), api.getTagCategories()
+        const [users, categoriesData, groupsData] = await Promise.all([
+            api.getUsersWithTags(), api.getTagCategories(), api.getUserGroups()
         ]);
         _tagCategoryLabels = {};
         (categoriesData.categories || []).forEach(c => { _tagCategoryLabels[c.slug] = c.label; });
+        // Labels des groupes : variable déclarée dans admin-user-groups.js
+        // (tâche 8) — remplie ici pour les chips et la modale Membres.
+        const groups = Array.isArray(groupsData) ? groupsData : [];
+        _userGroupLabels = {};
+        groups.forEach(g => { _userGroupLabels[g.slug] = g.name; });
+        populateUserGroupFilter(groups);
         _adminUsersState.users = Array.isArray(users) ? users : [];
         _adminUsersState.page = 1;
         renderAdminTagUsersTable();
@@ -700,6 +732,23 @@ async function loadAdminTagUsers() {
         console.error('Erreur chargement utilisateurs tags:', error);
         container.innerHTML = '<div class="data-error">Erreur lors du chargement</div>';
     }
+}
+
+/** Select « Groupe » de la toolbar : Tous, puis une option par groupe (tri par nom). */
+function populateUserGroupFilter(groups) {
+    const select = document.getElementById('tagUsersFilterGroup');
+    if (!select) return;
+    const current = _adminUsersState.group || 'all';
+    const list = (Array.isArray(groups) ? groups : []).slice()
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+    const options = ['<option value="all">Groupe : Tous</option>'];
+    list.forEach(g => {
+        options.push('<option value="' + escapeAttr(g.slug) + '">' + escapeHtml(g.name) + '</option>');
+    });
+    select.innerHTML = options.join('');
+    const values = [...select.options].map(o => o.value);
+    _adminUsersState.group = values.includes(current) ? current : 'all';
+    select.value = _adminUsersState.group;
 }
 
 /** Recherche utilisateurs (debounce 200 ms, filtre client nom + username). */
@@ -720,6 +769,12 @@ function filterAdminTagUsersPrimary(el) {
 
 function filterAdminTagUsersPrefs(el) {
     _adminUsersState.prefs = (el && el.value) || 'all';
+    _adminUsersState.page = 1;
+    renderAdminTagUsersTable();
+}
+
+function filterAdminTagUsersGroup(el) {
+    _adminUsersState.group = (el && el.value) || 'all';
     _adminUsersState.page = 1;
     renderAdminTagUsersTable();
 }
@@ -802,6 +857,7 @@ function renderAdminTagUsersTable() {
             </div></td>
             <td>${primaryCell}</td>
             <td>${chips}</td>
+            <td>${userGroupsChipsHtml(u, _userGroupLabels)}</td>
             <td class="text-nowrap"><button class="btn btn-sm btn-outline-primary" data-action="showUserTagsModal" data-arg1="${escapeAttr(u.username)}" title="Modifier les préférences de ${escapeAttr(u.username)}"><i class="bi bi-pencil me-1"></i>Modifier</button></td>
         </tr>`;
     }).join('');
@@ -825,6 +881,7 @@ function renderAdminTagUsersTable() {
                 <th scope="col" class="pref-th-sort" data-action="adminTagUsersSort" data-arg1="username" aria-sort="${ariaSort('username')}" title="Trier par utilisateur">Utilisateur${sortArrow('username')}</th>
                 <th scope="col" class="pref-th-sort" data-action="adminTagUsersSort" data-arg1="primary" aria-sort="${ariaSort('primary')}" title="Trier par secteur principal">Secteur principal ★${sortArrow('primary')}</th>
                 <th scope="col">Préférences</th>
+                <th scope="col">Groupes</th>
                 <th scope="col">Actions</th>
             </tr></thead>
             <tbody>${rows}</tbody>

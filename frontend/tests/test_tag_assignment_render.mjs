@@ -41,7 +41,7 @@ globalThis.showToast = () => {};
     // le même scope.
     + `
 ;globalThis.__tagAssignmentTest = {
-    tagAttributionBadgeHtml,
+    tagAttributionBadgeHtml, userGroupsChipsHtml,
 };`
 );
 const t = globalThis.__tagAssignmentTest;
@@ -59,5 +59,13 @@ const two = { assignment: 'admin', apps: [{ slug: 'a', name: 'A<b>' }, { slug: '
 const badge = t.tagAttributionBadgeHtml(two);
 assert.ok(badge.includes('Droit · 2 apps') && badge.includes('A&lt;b>') && !badge.includes('<b>'));
 assert.ok(t.tagAttributionBadgeHtml({ assignment: 'admin', apps: [] }).includes('Droit · toutes'));
+
+// ===== Colonne « Groupes » de l'onglet Utilisateurs (tâche 12) =====
+
+const uchips = t.userGroupsChipsHtml({ groups: ['comptables', 'valideurs', 'ged', 'doc'] },
+                                     { comptables: 'Comptables', valideurs: 'Valideurs', ged: 'GED', doc: 'Doc' });
+assert.ok(uchips.includes('Comptables') && uchips.includes('Valideurs') && uchips.includes('GED') && uchips.includes('+1'));
+assert.ok(!uchips.includes('>Doc<'), 'quatrième groupe compté dans +N, pas rendu');
+assert.ok(t.userGroupsChipsHtml({ groups: [] }, {}).includes('—'));
 
 console.log('OK — test_tag_assignment_render : toutes les assertions passent.');
