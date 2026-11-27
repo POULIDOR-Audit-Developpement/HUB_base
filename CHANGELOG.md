@@ -5,6 +5,41 @@
 
 ---
 
+## [3.109.0] - 27 novembre 2026
+
+### 👥 Groupes d'utilisateurs et droits métiers dans le jeton de login
+
+Les administrateurs peuvent attribuer des **droits métiers** et des **groupes
+d'utilisateurs** depuis la page Préférences, sans toucher aux applications :
+
+- **Droits** : une préférence peut être déclarée « Droit (admin) » — attribuée
+  par les admins seulement (via un groupe ou la fiche d'un utilisateur),
+  invisible pour l'utilisateur, toujours cumulable, avec la liste des
+  applications concernées (renseignement pour les admins ; le droit part dans
+  le jeton comme les autres préférences).
+- **Groupes** : nouvel onglet dans Préférences — un tag, un panier de droits,
+  des membres ; les membres héritent des droits, calculés à l'émission du
+  jeton (jamais copiés).
+- **Jeton de login** : les droits (directs + hérités) et les tags des groupes
+  partent dans le claim `tags` (`hub:groupes` pour les groupes). Les
+  applications les lisent avec `current_user.tags`, sans aucune modification.
+  Un changement s'applique au prochain renouvellement (8 h au plus) ou à la
+  prochaine ouverture depuis le portail ; une valeur supprimée d'un droit
+  cesse d'être accordée immédiatement à l'émission.
+- **Durcissements** : `GET /api/tags/user/{username}` limité à soi-même, aux
+  admins et aux comptes de service ; les droits n'apparaissent jamais dans
+  « Mes préférences », la popup d'onboarding ni `PUT /api/tags/my` ; un
+  renommage de groupe tolère une valeur de droit devenue obsolète mais refuse
+  toute valeur inconnue.
+- **Audit** : création/modification/suppression de groupes et de membres,
+  droits directs d'un utilisateur, préférences d'un utilisateur posées par un
+  admin, attribution et applications d'une catégorie — désormais journalisés.
+- Interface : onglet « Groupes » (table dense, recherche, filtre par droit),
+  modales Groupe / Membres, colonnes « Attribution » et « Groupes », blocs
+  groupes et droits dans la modale utilisateur — composants et variables
+  existants, aucune animation.
+- Migration 071 ; tests backend (5 fichiers nouveaux) et interface (3 tests
+  Node) ; GUIDE_ADMIN et INTEGRATION documentés.
 ## [3.108.2] - 27 novembre 2026
 
 ### 📚 GUIDE_INSTALLATION : retrait de l'option seed YAML

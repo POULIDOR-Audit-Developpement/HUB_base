@@ -158,6 +158,8 @@ class TestUserTags:
         assert response.json() == {
             "tags": {}, "primary": {}, "ignored": {},
             "onboarding_reason": None, "seen_categories": [],
+            # Groupes & droits (071) : champs de la fiche admin, vides côté /my.
+            "groups": [], "inherited": {}, "effective": {},
         }
 
     @pytest.mark.asyncio
@@ -177,6 +179,8 @@ class TestUserTags:
         assert response.json() == {
             "tags": {"sec": ["Nord"]}, "primary": {}, "ignored": {},
             "onboarding_reason": None, "seen_categories": [],
+            # Groupes & droits (071) : champs de la fiche admin, vides côté /my.
+            "groups": [], "inherited": {}, "effective": {},
         }
 
     @pytest.mark.asyncio

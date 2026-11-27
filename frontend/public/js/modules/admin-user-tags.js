@@ -16,6 +16,8 @@
 let _adminCategories = [];        // dernières catégories chargées
 let _adminCatSearchTerm = '';     // filtre client courant (label/slug)
 let _adminCatSearchTimer = null;  // debounce ~200 ms
+let _tagFormAppIds = [];          // « Applications concernées » de la modale (ids)
+let _tagFormAppOptions = [];      // cache {id, name, slug} pour libeller les chips
 
 // Onglet Utilisateurs
 const _adminUsersState = {
@@ -23,6 +25,7 @@ const _adminUsersState = {
     search: '',       // filtre client (nom + username)
     primary: 'all',   // all | with | without
     prefs: 'all',     // all | with | without
+    group: 'all',     // all | slug de groupe
     sortKey: 'username', // username | primary
     sortDir: 'asc',   // asc | desc
     page: 1,
@@ -110,7 +113,104 @@ function _syncTagFormMultipleUI() {
     if (multipleBtn) multipleBtn.setAttribute('aria-pressed', String(multiple));
 }
 
+// ─── Contrôle segmenté Libre | Droit (admin) ──────────────────────
+// L'état est porté par l'input caché #tagFormAssignment ("user" | "admin") :
+// même principe que #tagFormIsMultiple pour le type de choix. En « Droit »,
+// type de choix et ★ disparaissent au profit des « Applications concernées ».
+
+function setTagFormAssignment(el, val) {
+    const state = document.getElementById('tagFormAssignment');
+    if (state) state.value = (val === 'admin') ? 'admin' : 'user';
+    _syncTagFormAssignmentUI();
+}
+
+function _syncTagFormAssignmentUI() {
+    const state = document.getElementById('tagFormAssignment');
+    const admin = !!(state && state.value === 'admin');
+    const libreBtn = document.getElementById('tagSegLibre');
+    const droitBtn = document.getElementById('tagSegDroit');
+    if (libreBtn) libreBtn.setAttribute('aria-pressed', String(!admin));
+    if (droitBtn) droitBtn.setAttribute('aria-pressed', String(admin));
+    const multipleGroup = document.getElementById('tagFormMultipleGroup');
+    const primaryGroup = document.getElementById('tagFormPrimaryGroup');
+    const droitGroup = document.getElementById('tagFormDroitGroup');
+    if (multipleGroup) multipleGroup.classList.toggle('d-none', admin);
+    if (primaryGroup) primaryGroup.classList.toggle('d-none', admin);
+    if (droitGroup) droitGroup.classList.toggle('d-none', !admin);
+    // Aide figée quand la catégorie est utilisée (posé par showTagCategoryModal).
+    const hint = document.getElementById('tagFormAttributionHint');
+    if (hint && !hint.dataset.locked) {
+        hint.textContent = admin
+            ? 'Attribué par un admin seulement — via un groupe ou la fiche d\'un utilisateur. Jamais affiché dans « Mes préférences » ni dans la popup d\'onboarding.'
+            : 'Chacun choisit ses valeurs dans « Mes préférences ».';
+    }
+}
+
+/** Verrou du segmenté Attribution : figé dès que la catégorie sert (R3). */
+function _setTagFormSegDisabled(locked) {
+    ['tagSegLibre', 'tagSegDroit'].forEach(id => {
+        const btn = document.getElementById(id);
+        if (btn) btn.disabled = locked;
+    });
+}
+
+/** Select « Lier une application » (change) : ajoute l'app aux chips. */
+function addTagFormApp(el) {
+    const id = parseInt(el && el.value, 10);
+    if (!Number.isFinite(id)) return;
+    if (!_tagFormAppIds.some(x => String(x) === String(id))) {
+        _tagFormAppIds.push(id);
+        renderTagFormApps();
+    }
+    el.value = '';
+}
+
+/** Croix d'une chip d'application : retire l'app des chips. */
+function removeTagFormApp(el, appId) {
+    _tagFormAppIds = _tagFormAppIds.filter(x => String(x) !== String(appId));
+    renderTagFormApps();
+}
+
+/** Chips retirables des applications concernées (bouton ➕ du select inchangé). */
+function renderTagFormApps() {
+    const container = document.getElementById('tagFormApps');
+    if (!container) return;
+    if (!_tagFormAppIds.length) {
+        container.innerHTML = '<span class="pref-cat-none">Aucune application liée — droit envoyé à toutes</span>';
+        return;
+    }
+    container.innerHTML = _tagFormAppIds.map(id => {
+        const app = _tagFormAppOptions.find(a => String(a.id) === String(id));
+        const name = app ? app.name : ('app #' + id);
+        return '<span class="badge bg-white border pref-grp-app">' + escapeHtml(name)
+            + '<button type="button" class="btn btn-link p-0 ms-1 align-baseline" data-action="removeTagFormApp" data-arg1="$el" data-arg2="' + escapeAttr(String(id)) + '" title="Retirer cette application" aria-label="Retirer l\'application ' + escapeAttr(name) + '"><i class="bi bi-x-lg" aria-hidden="true"></i></button></span>';
+    }).join('');
+}
+
 // ─── Rendu table Catégories (dense, filtre client) ────────────────
+
+/** Badge « Attribution » (pur) : Libre, ou Droit · app / N apps / toutes. */
+function tagAttributionBadgeHtml(cat) {
+    const assignment = (cat && cat.assignment) === 'admin' ? 'admin' : 'user';
+    if (assignment !== 'admin') {
+        return '<span class="pref-badge pref-badge-unique">Libre</span>';
+    }
+    const apps = (cat && Array.isArray(cat.apps)) ? cat.apps : [];
+    const names = apps.map(a => String((a && (a.name || a.slug)) || '?'));
+    const label = apps.length === 0
+        ? 'Droit · toutes'
+        : apps.length === 1
+            ? 'Droit · ' + names[0]
+            : 'Droit · ' + apps.length + ' apps';
+    const title = apps.length === 0
+        ? 'Droit (admin) — envoyé à toutes les applications'
+        : 'Droit (admin) — applications concernées : ' + names.join(', ');
+    // Title d'attribut : sémantique escapeHtml (liste lisible, < neutralisé)
+    // + neutralisation des guillemets pour rester dans l'attribut.
+    const titleAttr = escapeHtml(title).replace(/"/g, '&quot;');
+    return '<span class="pref-badge pref-badge-dark" title="' + titleAttr + '">'
+        + '<i class="bi bi-lock me-1" aria-hidden="true"></i>' + escapeHtml(label) + '</span>';
+}
 
 function renderTagCategoriesTable(categories) {
     const container = document.getElementById('adminUserTagsTable');
@@ -153,6 +253,7 @@ function renderTagCategoriesTable(categories) {
             <td>${cat.is_active
                 ? '<span class="pref-badge pref-badge-on">Actif</span>'
                 : '<span class="pref-badge pref-badge-off">Inactif</span>'}</td>
+            <td>${tagAttributionBadgeHtml(cat)}</td>
             <td class="text-nowrap">
                 ${syncBtn}
                 <button class="btn btn-sm btn-outline-secondary me-1" data-action="showTagCategoryModal" data-arg1="${escapeAttr(cat.slug)}" title="Modifier"><i class="bi bi-pencil"></i></button>
@@ -162,7 +263,7 @@ function renderTagCategoriesTable(categories) {
     `}).join('');
     container.innerHTML = `
         <table class="table table-striped table-hover align-middle mb-0 pref-table">
-            <thead><tr><th scope="col">Préférence</th><th scope="col">Type</th><th scope="col">★ Principal</th><th scope="col">Source</th><th scope="col">Choix</th><th scope="col">Statut</th><th scope="col">Actions</th></tr></thead>
+            <thead><tr><th scope="col">Préférence</th><th scope="col">Type</th><th scope="col">★ Principal</th><th scope="col">Source</th><th scope="col">Choix</th><th scope="col">Statut</th><th scope="col">Attribution</th><th scope="col">Actions</th></tr></thead>
             <tbody>${rows}</tbody>
         </table>`;
 }
@@ -198,8 +299,17 @@ async function showTagCategoryModal(slug) {
     document.getElementById('tagFormM2mColumn').innerHTML = '<option value="">-- Choisir --</option>';
     document.getElementById('tagFormTableColGroup').classList.add('d-none');
     document.getElementById('tagFormValues').value = '';
+    // Attribution : Libre par défaut, apps vidées, segmenté réactivé.
+    const assignmentState = document.getElementById('tagFormAssignment');
+    if (assignmentState) assignmentState.value = 'user';
+    _tagFormAppIds = [];
+    const attrHint = document.getElementById('tagFormAttributionHint');
+    if (attrHint) delete attrHint.dataset.locked;
+    _setTagFormSegDisabled(false);
+    renderTagFormApps();
     updateTagFormSlug();
     _syncTagFormMultipleUI();
+    _syncTagFormAssignmentUI();
 
     await loadSourceAppsDropdown();
 
@@ -219,8 +329,29 @@ async function showTagCategoryModal(slug) {
                     document.getElementById('tagFormSourceApp').value = cat.source_app_id || '';
                 }
                 document.getElementById('tagFormValues').value = (cat.values || []).join('\n');
+                // Attribution : segmenté sur cat.assignment, chips des apps liées ;
+                // figé si la catégorie est utilisée (R3 — 409 serveur sinon).
+                const editAssignment = document.getElementById('tagFormAssignment');
+                if (editAssignment) editAssignment.value = (cat.assignment === 'admin') ? 'admin' : 'user';
+                _tagFormAppIds = (cat.apps || []).map(a => a.id);
+                (cat.apps || []).forEach(a => {
+                    if (!_tagFormAppOptions.some(o => String(o.id) === String(a.id))) _tagFormAppOptions.push(a);
+                });
+                const inUse = !!(cat.in_use && ((cat.in_use.users || 0) > 0 || (cat.in_use.groups || 0) > 0));
+                _setTagFormSegDisabled(inUse);
+                const editHint = document.getElementById('tagFormAttributionHint');
+                if (editHint) {
+                    if (inUse) {
+                        editHint.dataset.locked = '1';
+                        editHint.textContent = 'Attribution non modifiable : cette catégorie est utilisée.';
+                    } else {
+                        delete editHint.dataset.locked;
+                    }
+                }
+                renderTagFormApps();
                 updateTagFormSlug();
                 _syncTagFormMultipleUI();
+                _syncTagFormAssignmentUI();
                 toggleTagSource();
             }
         } catch (e) {
@@ -243,11 +374,21 @@ async function showTagCategoryModal(slug) {
 async function loadSourceAppsDropdown() {
     try {
         const apps = await api.getAllApps();
+        _tagFormAppOptions = Array.isArray(apps) ? apps : [];
         const select = document.getElementById('tagFormSourceApp');
         select.innerHTML = '<option value="">-- Sélectionner une app --</option>';
-        (Array.isArray(apps) ? apps : []).forEach(app => {
+        _tagFormAppOptions.forEach(app => {
             select.innerHTML += `<option value="${app.id}">${escapeHtml(app.name)} (${escapeHtml(app.slug)})</option>`;
         });
+        // Sélecteur « Applications concernées » d'un droit (cf. #tagFormDroitGroup).
+        const picker = document.getElementById('tagFormAppPicker');
+        if (picker) {
+            picker.innerHTML = '<option value="">Lier une application…</option>';
+            _tagFormAppOptions.forEach(app => {
+                picker.innerHTML += `<option value="${app.id}">${escapeHtml(app.name)}</option>`;
+            });
+        }
+        renderTagFormApps();
     } catch (e) {
         console.warn('Impossible de charger les apps:', e);
     }
@@ -315,6 +456,8 @@ async function handleSaveTagCategory() {
         : (source === 'm2m' ? '/api/hub/data/values' : null);
     const valuesRaw = document.getElementById('tagFormValues').value.trim();
     const values = valuesRaw ? valuesRaw.split('\n').map(v => v.trim()).filter(v => v) : [];
+    const assignmentState = document.getElementById('tagFormAssignment');
+    const assignment = (assignmentState && assignmentState.value === 'admin') ? 'admin' : 'user';
 
     if (!label) { showToast('Le nom de la préférence est obligatoire', 'danger'); return; }
 
@@ -326,13 +469,19 @@ async function handleSaveTagCategory() {
         if (existing) {
             const updateData = { label, is_multiple: isMultiple, values, is_active: existing.is_active, primary_enabled: primaryEnabled };
             if (source === 'm2m') updateData.m2m_endpoint = m2mEndpoint;
+            // Attribution et applications concernées : envoyées seulement si
+            // changées (toute présence est auditee et remplacee côté serveur).
+            if (assignment !== (existing.assignment || 'user')) updateData.assignment = assignment;
+            const currentIds = (existing.apps || []).map(a => a.id).slice().sort((a, b) => a - b);
+            const wantedIds = _tagFormAppIds.slice().sort((a, b) => a - b);
+            if (JSON.stringify(currentIds) !== JSON.stringify(wantedIds)) updateData.app_ids = _tagFormAppIds;
             await api.updateTagCategory(slug, updateData);
             showToast('Préférence mise à jour', 'success');
         } else {
             if (!slug) { showToast('Le nom ne permet pas de générer un identifiant valide', 'danger'); return; }
             // m2m_endpoint: str non-Optional côté backend (default '/api/tags/export')
             // — ne pas envoyer la clé quand elle est nulle (source csv), sinon 422.
-            const payload = { slug, label, is_multiple: isMultiple, source, source_app_id: sourceAppId, values, primary_enabled: primaryEnabled };
+            const payload = { slug, label, is_multiple: isMultiple, source, source_app_id: sourceAppId, values, primary_enabled: primaryEnabled, assignment, app_ids: _tagFormAppIds };
             if (m2mEndpoint) payload.m2m_endpoint = m2mEndpoint;
             await api.createTagCategory(payload);
             showToast('Préférence créée', 'success');
@@ -345,7 +494,14 @@ async function handleSaveTagCategory() {
 }
 
 async function deleteTagCategory(slug) {
-    if (!confirm('Supprimer cette préférence ? Les choix des utilisateurs seront perdus.')) return;
+    // Groupes qui accordent ce droit : leurs droits hérités disparaîtraient.
+    const cat = _adminCategories.find(c => c.slug === slug);
+    const groupsCount = (cat && cat.in_use && cat.in_use.groups) || 0;
+    const warn = groupsCount > 0
+        ? ' Utilisée par ' + groupsCount + (groupsCount > 1 ? ' groupes' : ' groupe')
+          + ' : leurs droits hérités seront retirés.'
+        : '';
+    if (!confirm('Supprimer cette préférence ? Les choix des utilisateurs seront perdus.' + warn)) return;
     try {
         await api.deleteTagCategory(slug);
         showToast('Préférence supprimée', 'success');
@@ -469,6 +625,27 @@ function _adminUserHasTags(u) {
     return Object.values((u && u.tags) || {}).some(v => Array.isArray(v) && v.length > 0);
 }
 
+/**
+ * Chips « Groupes » d'une ligne utilisateur (pur) : libellés des groupes,
+ * trois au plus puis +N ; « — » si aucun. Les labels viennent de
+ * _userGroupLabels (admin-user-groups.js), passés en argument.
+ */
+function userGroupsChipsHtml(user, groupLabels) {
+    const labels = groupLabels || {};
+    const slugs = (user && Array.isArray(user.groups)) ? user.groups : [];
+    if (!slugs.length) return '<span class="pref-cat-none">—</span>';
+    let html = slugs.slice(0, 3).map(slug => {
+        const name = labels[slug] || slug;
+        return '<span class="pref-chip-mini pref-chip-group" title="Groupe : ' + escapeAttr(name) + '">'
+            + escapeHtml(name) + '</span>';
+    }).join('');
+    if (slugs.length > 3) {
+        const more = slugs.length - 3;
+        html += '<span class="pref-chip-mini" title="' + more + ' autre(s) groupe(s)">+' + more + '</span>';
+    }
+    return html;
+}
+
 /** Nom complet affiché en sous-texte (champs tolérés : full_name | name). */
 function _adminUserFullName(u) {
     return (u && (u.full_name || u.name)) || '';
@@ -505,6 +682,10 @@ function _adminFilteredSortedUsers() {
         const hasTags = _adminUserHasTags(u);
         if (s.prefs === 'with' && !hasTags) return false;
         if (s.prefs === 'without' && hasTags) return false;
+        if (s.group && s.group !== 'all') {
+            const inGroup = Array.isArray(u.groups) && u.groups.includes(s.group);
+            if (!inGroup) return false;
+        }
         return true;
     });
     const dir = s.sortDir === 'desc' ? -1 : 1;
@@ -533,11 +714,17 @@ async function loadAdminTagUsers() {
     const container = document.getElementById('adminTagUsersTable');
     if (!container) return;
     try {
-        const [users, categoriesData] = await Promise.all([
-            api.getUsersWithTags(), api.getTagCategories()
+        const [users, categoriesData, groupsData] = await Promise.all([
+            api.getUsersWithTags(), api.getTagCategories(), api.getUserGroups()
         ]);
         _tagCategoryLabels = {};
         (categoriesData.categories || []).forEach(c => { _tagCategoryLabels[c.slug] = c.label; });
+        // Labels des groupes : variable déclarée dans admin-user-groups.js
+        // (tâche 8) — remplie ici pour les chips et la modale Membres.
+        const groups = Array.isArray(groupsData) ? groupsData : [];
+        _userGroupLabels = {};
+        groups.forEach(g => { _userGroupLabels[g.slug] = g.name; });
+        populateUserGroupFilter(groups);
         _adminUsersState.users = Array.isArray(users) ? users : [];
         _adminUsersState.page = 1;
         renderAdminTagUsersTable();
@@ -545,6 +732,23 @@ async function loadAdminTagUsers() {
         console.error('Erreur chargement utilisateurs tags:', error);
         container.innerHTML = '<div class="data-error">Erreur lors du chargement</div>';
     }
+}
+
+/** Select « Groupe » de la toolbar : Tous, puis une option par groupe (tri par nom). */
+function populateUserGroupFilter(groups) {
+    const select = document.getElementById('tagUsersFilterGroup');
+    if (!select) return;
+    const current = _adminUsersState.group || 'all';
+    const list = (Array.isArray(groups) ? groups : []).slice()
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+    const options = ['<option value="all">Groupe : Tous</option>'];
+    list.forEach(g => {
+        options.push('<option value="' + escapeAttr(g.slug) + '">' + escapeHtml(g.name) + '</option>');
+    });
+    select.innerHTML = options.join('');
+    const values = [...select.options].map(o => o.value);
+    _adminUsersState.group = values.includes(current) ? current : 'all';
+    select.value = _adminUsersState.group;
 }
 
 /** Recherche utilisateurs (debounce 200 ms, filtre client nom + username). */
@@ -565,6 +769,12 @@ function filterAdminTagUsersPrimary(el) {
 
 function filterAdminTagUsersPrefs(el) {
     _adminUsersState.prefs = (el && el.value) || 'all';
+    _adminUsersState.page = 1;
+    renderAdminTagUsersTable();
+}
+
+function filterAdminTagUsersGroup(el) {
+    _adminUsersState.group = (el && el.value) || 'all';
     _adminUsersState.page = 1;
     renderAdminTagUsersTable();
 }
@@ -647,6 +857,7 @@ function renderAdminTagUsersTable() {
             </div></td>
             <td>${primaryCell}</td>
             <td>${chips}</td>
+            <td>${userGroupsChipsHtml(u, _userGroupLabels)}</td>
             <td class="text-nowrap"><button class="btn btn-sm btn-outline-primary" data-action="showUserTagsModal" data-arg1="${escapeAttr(u.username)}" title="Modifier les préférences de ${escapeAttr(u.username)}"><i class="bi bi-pencil me-1"></i>Modifier</button></td>
         </tr>`;
     }).join('');
@@ -670,6 +881,7 @@ function renderAdminTagUsersTable() {
                 <th scope="col" class="pref-th-sort" data-action="adminTagUsersSort" data-arg1="username" aria-sort="${ariaSort('username')}" title="Trier par utilisateur">Utilisateur${sortArrow('username')}</th>
                 <th scope="col" class="pref-th-sort" data-action="adminTagUsersSort" data-arg1="primary" aria-sort="${ariaSort('primary')}" title="Trier par secteur principal">Secteur principal ★${sortArrow('primary')}</th>
                 <th scope="col">Préférences</th>
+                <th scope="col">Groupes</th>
                 <th scope="col">Actions</th>
             </tr></thead>
             <tbody>${rows}</tbody>
@@ -681,6 +893,105 @@ function renderAdminTagUsersTable() {
 
 let _userTagsModalInstance = null;
 let _userTagsModalTarget = null;
+
+// Clé réservée du sélecteur de groupes dans le form (le slug voyage dans
+// tags côté client, puis est sorti du payload pour l'envoi en `groups`).
+const USER_GROUPS_PICKER_SLUG = 'hub:groupes';
+
+/**
+ * Sélecteur de groupes (pur) : délègue à buildPrefFieldHTML avec les slugs
+ * comme valeurs et les noms comme libellés, sous l'id-prefixe utmGroups.
+ */
+function userGroupPickerHtml(groups, selected) {
+    const list = (Array.isArray(groups) ? groups : []).filter(g => g && g.slug);
+    const sel = Array.isArray(selected) ? selected : [];
+    const slugs = list.map(g => g.slug);
+    const slugToName = {};
+    list.forEach(g => { slugToName[g.slug] = g.name || g.slug; });
+    return buildPrefFieldHTML(
+        { slug: USER_GROUPS_PICKER_SLUG, label: 'Groupes', is_multiple: true, values: slugs },
+        sel, 'utmGroups', slugToName
+    );
+}
+
+/**
+ * Bloc de chips d'un droit direct : valeurs enregistrées cochées (les
+ * supprimées restent cochées, marquées « valeur supprimée »), puis les
+ * valeurs du droit non choisies, décochées. Même règle d'affichage que la
+ * modale Groupe (§11.3) ; à l'enregistrement, les valeurs obsolètes sont
+ * écartées par le serveur (ignore).
+ */
+function _userDirectRightsBlockHtml(cat, selected) {
+    const sel = Array.isArray(selected) ? selected : [];
+    const values = cat.values || [];
+    const chip = (val, checked, obsolete) => {
+        const cls = 'pref-chip' + (obsolete ? ' pref-chip-obsolete' : '');
+        const text = obsolete
+            ? escapeHtml(val) + ' <span class="pref-grp-obsolete-hint">(valeur supprimée)</span>'
+            : escapeHtml(val);
+        return '<label class="' + cls + '">'
+            + '<input type="checkbox" data-category="' + escapeAttr(cat.slug) + '" value="' + escapeAttr(val) + '"' + (checked ? ' checked' : '') + '>'
+            + '<i class="bi bi-check-lg pref-chip-check" aria-hidden="true"></i><span>' + text + '</span></label>';
+    };
+    const chips = sel.map(v => chip(v, true, !values.includes(v))).join('')
+        + values.filter(v => !sel.includes(v)).map(v => chip(v, false, false)).join('');
+    const inactiveBadge = cat.is_active === false
+        ? ' <span class="pref-badge pref-badge-off" title="Droit désactivé">Inactif</span>'
+        : '';
+    const apps = Array.isArray(cat.apps) ? cat.apps : [];
+    const appBadges = apps.map(a =>
+        '<span class="badge bg-white border pref-grp-app">'
+        + escapeHtml(String((a && (a.name || a.slug)) || '?')) + '</span>').join('');
+    return '<div class="pref-grp-bloc">'
+        + '<div class="pref-grp-bloc-head"><span class="pref-cat-name">' + escapeHtml(cat.label) + '</span>'
+        + inactiveBadge + appBadges + '</div>'
+        + '<div class="pref-chips">' + chips + '</div>'
+        + '</div>';
+}
+
+/**
+ * Blocs « Droits attribués (admin) » (pur) : titre verrouillé, droits
+ * hérités des groupes en lecture seule (aucun <input>), puis attribution
+ * directe cochable (un bloc par droit). Vide si aucun droit déclaré.
+ */
+function userRightsHtml(droits, direct, inherited, groupLabels) {
+    const list = Array.isArray(droits) ? droits : [];
+    if (!list.length) return '';
+    const stored = direct || {};
+    const inheritedMap = inherited || {};
+    const groupNames = groupLabels || {};
+    const byLabel = (a, b) => String(a.label || '').localeCompare(String(b.label || ''));
+    const active = list.filter(c => c.is_active !== false).slice().sort(byLabel);
+    const inactiveUsed = list
+        .filter(c => c.is_active === false && Array.isArray(stored[c.slug]))
+        .slice().sort(byLabel);
+    const ordered = active.concat(inactiveUsed);
+    if (!ordered.length) return '';
+
+    const droitLabel = slug => {
+        const cat = list.find(c => c.slug === slug);
+        return (cat && cat.label) || groupNames[slug] || slug;
+    };
+    const inheritedEntries = Object.entries(inheritedMap)
+        .filter(([, vals]) => Array.isArray(vals) && vals.length > 0);
+
+    let html = '<div class="pref-grp-droits">'
+        + '<div class="pref-section-title"><i class="bi bi-lock me-1" aria-hidden="true"></i>Droits attribués (admin)</div>'
+        + '<div class="text-secondary small mb-1">Hérités des groupes — non modifiables ici</div>';
+    html += inheritedEntries.length
+        ? '<div class="pref-grp-inherited">'
+            + inheritedEntries.map(([slug, vals]) => {
+                const full = droitLabel(slug) + ' : ' + vals.join(', ');
+                return '<span class="pref-chip-mini pref-chip-group" title="Droit hérité d\'un groupe">'
+                    + '<i class="bi bi-lock pref-grp-lock"></i>' + escapeHtml(full) + '</span>';
+            }).join('')
+            + '</div>'
+        : '<p class="text-muted small mb-2">Aucun droit hérité d\'un groupe.</p>';
+    html += '<div class="text-secondary small mb-1 mt-2">Attribution directe — s\'ajoute aux droits hérités</div>'
+        + ordered.map(cat => _userDirectRightsBlockHtml(cat, stored[cat.slug] || [])).join('')
+        + '</div>';
+    return html;
+}
 
 /** Listener unique : reconstruction des radios ★ quand les chips changent. */
 function _bindUserTagsModalRebuild() {
@@ -703,23 +1014,43 @@ async function showUserTagsModal(username) {
     document.getElementById('userTagsModalFields').innerHTML = '<p class="text-muted">Chargement...</p>';
     _userTagsModalInstance.show();
     try {
-        const [categoriesData, userTagsData] = await Promise.all([
-            api.getActiveTagCategories(), api.getUserTags(username)
+        const [activeData, allData, groupsData, userTagsData] = await Promise.all([
+            api.getActiveTagCategories(),
+            api.getTagCategories(),
+            api.getUserGroups(),
+            api.getUserTags(username),
         ]);
-        const categories = categoriesData.categories || [];
+        const libres = activeData.categories || [];       // catégories libres actives (le serveur filtre déjà)
+        const allCats = (allData && allData.categories) || [];
+        const droits = allCats.filter(c => c.assignment === 'admin');
+        const groups = Array.isArray(groupsData) ? groupsData : [];
         const userTags = userTagsData.tags || {};
         const userPrimary = userTagsData.primary || {};
-        if (!categories.length) {
+        const selectedGroups = Array.isArray(userTagsData.groups) ? userTagsData.groups : [];
+        // Droits directs enregistrés = entrées de tags pour les catégories Droit.
+        const direct = {};
+        droits.forEach(c => {
+            if (Array.isArray(userTags[c.slug])) direct[c.slug] = userTags[c.slug];
+        });
+        const groupLabels = {};
+        groups.forEach(g => { groupLabels[g.slug] = g.name; });
+
+        if (!libres.length && !droits.length && !groups.length) {
             document.getElementById('userTagsModalFields').innerHTML =
                 '<p class="text-muted mb-0">Aucune préférence disponible. Créez-en d\'abord dans l\'onglet Catégories.</p>';
             return;
         }
-        // Passerelle ★ : le primary du user est passé au helper partagé pour
-        // afficher la section « Secteur principal » des catégories qui
-        // l'autorisent (extension rétro-compatible de buildTagsFormHTML).
-        const sections = `<div data-pref-root="1">` +
-            buildTagsFormHTML(categories, userTags, 'utm', userPrimary) +
-            '</div>';
+        // Groupes (sélecteur), droits attribués (hérités verrouillés + directs),
+        // puis les préférences libres comme aujourd'hui. Passerelle ★ inchangée :
+        // le primary du user est passé au helper partagé buildTagsFormHTML.
+        const sections = '<div data-pref-root="1">'
+            + (groups.length
+                ? '<div class="pref-section-title">Groupes</div>'
+                    + userGroupPickerHtml(groups, selectedGroups)
+                : '')
+            + userRightsHtml(droits, direct, userTagsData.inherited || {}, groupLabels)
+            + buildTagsFormHTML(libres, userTags, 'utm', userPrimary)
+            + '</div>';
         document.getElementById('userTagsModalFields').innerHTML = sections;
     } catch (error) {
         document.getElementById('userTagsModalFields').innerHTML = '<p class="text-danger mb-0">Erreur lors du chargement.</p>';
@@ -730,11 +1061,15 @@ async function handleSaveUserTagsModal() {
     if (!_userTagsModalTarget) return;
     const fieldsRoot = document.getElementById('userTagsModalFields');
     // collectTagsFromForm ignore les radios ★ (data-primary-category) ;
-    // collectPrimaryFromForm les lit — payload { tags, primary } complet.
+    // collectPrimaryFromForm les lit. Le sélecteur de groupes émet une entrée
+    // tags[hub:groupes] : sortie du payload et envoyée en `groups` (le serveur
+    // remplace complètement les appartenances quand `groups` est fourni).
     const tags = collectTagsFromForm('#userTagsModalFields');
+    const groups = tags[USER_GROUPS_PICKER_SLUG] || [];
+    delete tags[USER_GROUPS_PICKER_SLUG];
     const primary = fieldsRoot ? collectPrimaryFromForm(fieldsRoot) : {};
     try {
-        await api.setUserTags(_userTagsModalTarget, { tags, primary });
+        await api.setUserTags(_userTagsModalTarget, { tags, primary, groups });
         showToast('Préférences de ' + _userTagsModalTarget + ' mises à jour', 'success');
         _userTagsModalInstance.hide();
         loadAdminTagUsers();

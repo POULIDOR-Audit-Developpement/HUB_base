@@ -7,10 +7,10 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Hub - Portail d'Applications</title>
-    <link rel="icon" type="image/svg+xml" href="favicon.svg?v=3.108.2">
+    <link rel="icon" type="image/svg+xml" href="favicon.svg?v=3.109.0">
     <link href="/vendor/bootstrap.min.css" rel="stylesheet">
     <link href="/vendor/bootstrap-icons.css" rel="stylesheet">
-    <link href="css/style.css?v=3.108.2" rel="stylesheet">
+    <link href="css/style.css?v=3.109.0" rel="stylesheet">
 </head>
 <body>
     <!-- Loading Screen - affiché pendant la vérification de l'authentification -->
@@ -29,7 +29,7 @@
             <a class="navbar-brand d-flex align-items-center" href="#" data-action="showPage" data-args="dashboard">
                 <i class="bi bi-grid-3x3-gap-fill me-2"></i>
                 <span>Hub</span>
-                <small class="navbar-version ms-2" id="navbarVersionBadge">v3.108.2</small>
+                <small class="navbar-version ms-2" id="navbarVersionBadge">v3.109.0</small>
                 <span id="systemUpdateBadgeSlot" class="ms-2 d-inline-flex align-items-center d-none"></span>
             </a>
             
@@ -2483,6 +2483,11 @@
                     </button>
                 </li>
                 <li class="nav-item">
+                    <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tabTagGroups" data-action="loadUserGroupsTab">
+                        <i class="bi bi-collection me-1"></i>Groupes
+                    </button>
+                </li>
+                <li class="nav-item">
                     <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tabTagMine">
                         <i class="bi bi-person-check me-1"></i>Mes préférences
                     </button>
@@ -2533,6 +2538,11 @@
                             <option value="with">Préférences : Avec</option>
                             <option value="without">Préférences : Sans</option>
                         </select>
+                        <select id="tagUsersFilterGroup" class="form-select form-select-sm w-auto"
+                                aria-label="Filtrer par groupe"
+                                data-action="filterAdminTagUsersGroup" data-arg1="$el">
+                            <option value="all">Groupe : Tous</option>
+                        </select>
                         <span id="tagUsersCount" class="pref-toolbar-count" aria-live="polite">0 utilisateur</span>
                     </div>
                     <div class="card">
@@ -2544,7 +2554,34 @@
                     </div>
                 </div>
 
-                <!-- Onglet 3 : Mes préférences -->
+                <!-- Onglet 3 : Groupes (réservé aux admins — cf. applyUserTagsTabsVisibility) -->
+                <div class="tab-pane fade" id="tabTagGroups">
+                    <!-- Toolbar : recherche client + filtre par droit + stats + action -->
+                    <div class="pref-toolbar mb-3">
+                        <input type="search" id="tagGroupsSearch" class="form-control form-control-sm pref-toolbar-search"
+                               placeholder="Rechercher un groupe…" aria-label="Rechercher un groupe par nom, identifiant ou description"
+                               data-action="filterAdminUserGroups" data-arg1="$el" autocomplete="off">
+                        <select id="tagGroupsFilterDroit" class="form-select form-select-sm w-auto"
+                                aria-label="Filtrer par droit"
+                                data-action="filterAdminUserGroupsDroit" data-arg1="$el">
+                            <option value="all">Droit : Tous</option>
+                            <option value="tag-seul">Tag seul</option>
+                        </select>
+                        <span id="tagGroupsStats" class="pref-toolbar-stats" aria-live="polite"></span>
+                        <button class="btn btn-primary btn-sm ms-auto" data-action="showUserGroupModal" title="Créer un nouveau groupe">
+                            <i class="bi bi-plus-lg me-1"></i>Nouveau groupe
+                        </button>
+                    </div>
+                    <div class="card">
+                        <div class="card-body p-0">
+                            <div id="adminUserGroupsTable" class="table-responsive">
+                                <div class="data-loading">Chargement...</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Onglet 4 : Mes préférences -->
                 <div class="tab-pane fade" id="tabTagMine">
                     <div id="prefPageRoot" data-pref-autosave>
                         <div class="pref-status-row">
@@ -2624,6 +2661,18 @@
                 <!-- ② Comportement -->
                 <div class="pref-section-title">② Comportement</div>
                 <div class="mb-3">
+                    <label class="form-label d-block">Attribution</label>
+                    <!-- État porté par l'input caché #tagFormAssignment ("user" | "admin") -->
+                    <input type="hidden" id="tagFormAssignment" value="user">
+                    <div class="pref-seg" role="group" aria-label="Attribution">
+                        <button type="button" class="pref-seg-btn" id="tagSegLibre"
+                                data-action="setTagFormAssignment" data-arg1="user" aria-pressed="true">Libre</button>
+                        <button type="button" class="pref-seg-btn" id="tagSegDroit"
+                                data-action="setTagFormAssignment" data-arg1="admin" aria-pressed="false"><i class="bi bi-lock me-1" aria-hidden="true"></i>Droit (admin)</button>
+                    </div>
+                    <div class="form-text" id="tagFormAttributionHint">Chacun choisit ses valeurs dans « Mes préférences ».</div>
+                </div>
+                <div class="mb-3" id="tagFormMultipleGroup">
                     <label class="form-label d-block">Type de choix</label>
                     <!-- État porté par la checkbox cachée #tagFormIsMultiple (logique de sauvegarde inchangée) -->
                     <input type="checkbox" id="tagFormIsMultiple" class="d-none">
@@ -2635,12 +2684,22 @@
                     </div>
                     <div class="form-text">Unique = un seul choix possible · Multiples = plusieurs sélectionnables.</div>
                 </div>
-                <div class="mb-3">
+                <div class="mb-3" id="tagFormPrimaryGroup">
                     <div class="form-check form-switch">
                         <input class="form-check-input" type="checkbox" role="switch" id="tagFormPrimaryEnabled">
                         <label class="form-check-label" for="tagFormPrimaryEnabled">Autoriser un secteur principal ★</label>
                     </div>
                     <div class="form-text">Favori unique parmi les choix — exposé aux apps.</div>
+                </div>
+                <div class="mb-3 d-none" id="tagFormDroitGroup">
+                    <label class="form-label d-block">Applications concernées</label>
+                    <div id="tagFormApps" class="mb-2"></div>
+                    <select class="form-select form-select-sm w-auto" id="tagFormAppPicker"
+                            aria-label="Lier une application" data-action="addTagFormApp">
+                        <option value="">Lier une application…</option>
+                    </select>
+                    <div class="form-text">Indique quelles applications utilisent ce droit. Il est envoyé à toutes les applications dans le jeton, comme les autres préférences.</div>
+                    <div class="form-text">Un droit est toujours cumulable : pas de choix unique, pas de ★ principal.</div>
                 </div>
 
                 <!-- ③ Valeurs -->
@@ -2700,6 +2759,76 @@
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Annuler</button>
                 <button type="button" class="btn btn-primary" id="tagModalSaveBtn" data-action="handleSaveTagCategory">Créer la préférence</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Modal User Group (groupes d'utilisateurs et droits attribués) -->
+<div class="modal fade" id="userGroupModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="userGroupModalTitle">＋ Nouveau groupe</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fermer"></button>
+            </div>
+            <div class="modal-body">
+                <!-- ① Identité -->
+                <div class="pref-section-title">① Identité</div>
+                <div class="mb-3">
+                    <label class="form-label" for="userGroupFormLabel">Nom du groupe *</label>
+                    <input type="text" class="form-control form-control-sm" id="userGroupFormLabel"
+                           placeholder="ex : Comptables" autocomplete="off"
+                           data-action="setUserGroupFormSlug" data-arg1="$el">
+                    <span id="userGroupFormSlugPreview" class="pref-slug-preview mt-1">slug : —</span>
+                    <div class="form-text">Le slug est le tag du groupe : c'est lui qu'une application retrouve dans le jeton de login.</div>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label" for="userGroupFormDescription">Description</label>
+                    <input type="text" class="form-control form-control-sm" id="userGroupFormDescription"
+                           placeholder="Optionnel" autocomplete="off">
+                </div>
+
+                <!-- ② Droits attribués -->
+                <div class="pref-section-title">② Droits attribués</div>
+                <div class="form-text mb-2">Les membres héritent de ces droits. Seules les préférences « Droit » sont listées ici.</div>
+                <div id="userGroupFormRights"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Annuler</button>
+                <button type="button" class="btn btn-primary" id="userGroupModalSaveBtn" data-action="handleSaveUserGroup">Créer le groupe</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Modal Members of a User Group (calquée sur applyProfileModal) -->
+<div class="modal fade" id="userGroupMembersModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">Membres de <span id="userGroupMembersName" class="badge text-bg-secondary" style="font-size: 0.9em;"></span></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fermer"></button>
+            </div>
+            <div class="modal-body">
+                <p class="text-muted small">Cochez pour ajouter au groupe, décochez pour retirer. Les droits du groupe s'appliquent à la prochaine connexion de chaque membre.</p>
+                <div class="mb-3">
+                    <div class="input-group input-group-sm">
+                        <span class="input-group-text"><i class="bi bi-search"></i></span>
+                        <input type="text" class="form-control" id="userGroupMembersSearch"
+                               placeholder="Filtrer les utilisateurs…" autocomplete="off"
+                               data-action="filterUserGroupMembers" data-arg1="$el">
+                    </div>
+                </div>
+                <div id="userGroupMembersList" class="border rounded p-2" style="max-height: 300px; overflow-y: auto;">
+                    <!-- Chargé dynamiquement -->
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Annuler</button>
+                <button type="button" class="btn btn-primary" data-action="handleSaveUserGroupMembers">
+                    <i class="bi bi-check-lg me-1"></i><span id="userGroupMembersSaveLabel">Enregistrer · 0 membre</span>
+                </button>
             </div>
         </div>
     </div>
@@ -4913,53 +5042,54 @@
 
     <script src="/vendor/bootstrap.bundle.min.js"></script>
     <script src="/vendor/echarts.min.js"></script>
-    <script src="js/api.js?v=3.108.2"></script>
-    <script src="js/modules/utils.js?v=3.108.2"></script>
-    <script src="js/modules/resilient-download.js?v=3.108.2"></script>
-    <script src="js/modules/hub-events.js?v=3.108.2"></script>
-    <script src="js/modules/app-state.js?v=3.108.2"></script>
-    <script src="js/modules/sse.js?v=3.108.2"></script>
-    <script src="js/modules/slo-purge.js?v=3.108.2"></script>
-    <script src="js/modules/auth-navigation.js?v=3.108.2"></script>
-    <script src="js/modules/cert-download.js?v=3.108.2"></script>
-    <script src="js/modules/dashboard.js?v=3.108.2"></script>
-    <script src="js/modules/admin-apps.js?v=3.108.2"></script>
-    <script src="js/modules/admin-app-groups.js?v=3.108.2"></script>
-    <script src="js/modules/admin-app-form.js?v=3.108.2"></script>
-    <script src="js/modules/admin-app-detail.js?v=3.108.2"></script>
-    <script src="js/modules/admin-users.js?v=3.108.2"></script>
-    <script src="js/modules/toasts-modals.js?v=3.108.2"></script>
-    <script src="js/modules/admin-app-approval.js?v=3.108.2"></script>
-    <script src="js/modules/admin-service-accounts.js?v=3.108.2"></script>
-    <script src="js/modules/admin-oidc-clients.js?v=3.108.2"></script>
-    <script src="js/modules/audit.js?v=3.108.2"></script>
-    <script src="js/modules/audit-charts.js?v=3.108.2"></script>
-    <script src="js/modules/admin-docker-scanner.js?v=3.108.2"></script>
-    <script src="js/modules/admin-atelier.js?v=3.108.2"></script>
-    <script src="js/modules/audit-page.js?v=3.108.2"></script>
-    <script src="js/modules/admin-users-profiles.js?v=3.108.2"></script>
-    <script src="js/modules/admin-user-tags.js?v=3.108.2"></script>
-    <script src="js/modules/user-tags.js?v=3.108.2"></script>
-    <script src="js/modules/audit-errors.js?v=3.108.2"></script>
-    <script src="js/modules/apps-health.js?v=3.108.2"></script>
-    <script src="js/modules/system-update.js?v=3.108.2"></script>
-    <script src="js/modules/workshop-ui.js?v=3.108.2"></script>
-    <script src="js/modules/admin-routing.js?v=3.108.2"></script>
-    <script src="js/modules/backup-import.js?v=3.108.2"></script>
-    <script src="js/modules/app-backups.js?v=3.108.2"></script>
-    <script src="js/modules/admin-snapshots.js?v=3.108.2"></script>
-    <script src="js/modules/admin-vault.js?v=3.108.2"></script>
-    <script src="js/modules/bulk-users-csv.js?v=3.108.2"></script>
-    <script src="js/modules/notifications.js?v=3.108.2"></script>
-    <script src="js/modules/messages-compose.js?v=3.108.2"></script>
-    <script src="js/modules/account-requests.js?v=3.108.2"></script>
-    <script src="js/modules/admin-apps-github.js?v=3.108.2"></script>
-    <script src="js/modules/admin-app-deploy.js?v=3.108.2"></script>
-    <script src="js/modules/admin-app-dependencies.js?v=3.108.2"></script>
-    <script src="js/modules/admin-hub.js?v=3.108.2"></script>
-    <script src="js/modules/cockpit.js?v=3.108.2"></script>
-    <script src="js/app.js?v=3.108.2"></script>
-    <script src="js/modules/init.js?v=3.108.2"></script>
-    <script src="js/modules/admin-vpn.js?v=3.108.2"></script>
+    <script src="js/api.js?v=3.109.0"></script>
+    <script src="js/modules/utils.js?v=3.109.0"></script>
+    <script src="js/modules/resilient-download.js?v=3.109.0"></script>
+    <script src="js/modules/hub-events.js?v=3.109.0"></script>
+    <script src="js/modules/app-state.js?v=3.109.0"></script>
+    <script src="js/modules/sse.js?v=3.109.0"></script>
+    <script src="js/modules/slo-purge.js?v=3.109.0"></script>
+    <script src="js/modules/auth-navigation.js?v=3.109.0"></script>
+    <script src="js/modules/cert-download.js?v=3.109.0"></script>
+    <script src="js/modules/dashboard.js?v=3.109.0"></script>
+    <script src="js/modules/admin-apps.js?v=3.109.0"></script>
+    <script src="js/modules/admin-app-groups.js?v=3.109.0"></script>
+    <script src="js/modules/admin-app-form.js?v=3.109.0"></script>
+    <script src="js/modules/admin-app-detail.js?v=3.109.0"></script>
+    <script src="js/modules/admin-users.js?v=3.109.0"></script>
+    <script src="js/modules/toasts-modals.js?v=3.109.0"></script>
+    <script src="js/modules/admin-app-approval.js?v=3.109.0"></script>
+    <script src="js/modules/admin-service-accounts.js?v=3.109.0"></script>
+    <script src="js/modules/admin-oidc-clients.js?v=3.109.0"></script>
+    <script src="js/modules/audit.js?v=3.109.0"></script>
+    <script src="js/modules/audit-charts.js?v=3.109.0"></script>
+    <script src="js/modules/admin-docker-scanner.js?v=3.109.0"></script>
+    <script src="js/modules/admin-atelier.js?v=3.109.0"></script>
+    <script src="js/modules/audit-page.js?v=3.109.0"></script>
+    <script src="js/modules/admin-users-profiles.js?v=3.109.0"></script>
+    <script src="js/modules/admin-user-tags.js?v=3.109.0"></script>
+    <script src="js/modules/admin-user-groups.js?v=3.109.0"></script>
+    <script src="js/modules/user-tags.js?v=3.109.0"></script>
+    <script src="js/modules/audit-errors.js?v=3.109.0"></script>
+    <script src="js/modules/apps-health.js?v=3.109.0"></script>
+    <script src="js/modules/system-update.js?v=3.109.0"></script>
+    <script src="js/modules/workshop-ui.js?v=3.109.0"></script>
+    <script src="js/modules/admin-routing.js?v=3.109.0"></script>
+    <script src="js/modules/backup-import.js?v=3.109.0"></script>
+    <script src="js/modules/app-backups.js?v=3.109.0"></script>
+    <script src="js/modules/admin-snapshots.js?v=3.109.0"></script>
+    <script src="js/modules/admin-vault.js?v=3.109.0"></script>
+    <script src="js/modules/bulk-users-csv.js?v=3.109.0"></script>
+    <script src="js/modules/notifications.js?v=3.109.0"></script>
+    <script src="js/modules/messages-compose.js?v=3.109.0"></script>
+    <script src="js/modules/account-requests.js?v=3.109.0"></script>
+    <script src="js/modules/admin-apps-github.js?v=3.109.0"></script>
+    <script src="js/modules/admin-app-deploy.js?v=3.109.0"></script>
+    <script src="js/modules/admin-app-dependencies.js?v=3.109.0"></script>
+    <script src="js/modules/admin-hub.js?v=3.109.0"></script>
+    <script src="js/modules/cockpit.js?v=3.109.0"></script>
+    <script src="js/app.js?v=3.109.0"></script>
+    <script src="js/modules/init.js?v=3.109.0"></script>
+    <script src="js/modules/admin-vpn.js?v=3.109.0"></script>
 </body>
 </html>

@@ -16,6 +16,7 @@ import logging
 from app.database import get_db
 from app.models import User, AuditLog, ServiceAccount, UserAppRole, UserSession, Application, UserTag, PasswordResetCode, utcnow, get_apps_with_roles_and_workshops, workshop_role_for_app, ApprovalStatus
 from app.m2m_scope import sa_apps_claim, sa_claim_is_workshop
+from app.rights import build_token_tags
 from app.schemas import (
     Token, LoginRequest, TokenIntrospection, RefreshTokenRequest, LogoutRequest,
     PasswordChangeRequest, AppLaunchResponse,
@@ -257,8 +258,7 @@ async def login_for_token(
             apps = await get_apps_with_roles_and_workshops(user, db)  # + ateliers autorisés
             sub = user.username
             beacon_token = generate_beacon_token(user.id)
-            tags = user.get_tags()
-            tags_primary = user.get_tags_primary()
+            claims = await build_token_tags(db, user)
             uid = str(user.uuid) if user.uuid else None
             prenom = user.prenom
             nom = user.nom
@@ -287,16 +287,15 @@ async def login_for_token(
             # AN-2 : claim filtré (apps actives + approuvées uniquement)
             apps = sa_apps_claim(sa)
             sub = sa.client_id
-            tags = None  # Service accounts n'ont pas de tags utilisateur
-            tags_primary = None  # ni de secteur principal
+            claims = {"tags": None, "tags_primary": None}  # SA : pas de tags utilisateur ni de secteur principal
             uid = prenom = nom = None
 
         token, expire, jti = create_access_token(
             username=sub,
             apps=apps,
             is_service_account=refresh_obj.service_account_id is not None,
-            tags=tags,
-            tags_primary=tags_primary,
+            tags=claims["tags"],
+            tags_primary=claims["tags_primary"],
             uid=uid,
             prenom=prenom,
             nom=nom,
@@ -443,8 +442,7 @@ async def login_for_token(
     token, expire, jti = create_access_token(
         username=user.username,
         apps=apps,
-        tags=user.get_tags(),
-        tags_primary=user.get_tags_primary(),
+        **await build_token_tags(db, user),
         uid=str(user.uuid) if user.uuid else None,
         prenom=user.prenom,
         nom=user.nom,
@@ -582,8 +580,7 @@ async def login_with_redirect(
     token, expire, jti = create_access_token(
         username=user.username,
         apps=apps,
-        tags=user.get_tags(),
-        tags_primary=user.get_tags_primary(),
+        **await build_token_tags(db, user),
         uid=str(user.uuid) if user.uuid else None,
         prenom=user.prenom,
         nom=user.nom,
@@ -1149,8 +1146,7 @@ async def refresh_access_token(
         sub = user.username
         is_sa = False
         beacon_token = generate_beacon_token(user.id)
-        tags = user.get_tags()
-        tags_primary = user.get_tags_primary()
+        claims = await build_token_tags(db, user)
         uid = str(user.uuid) if user.uuid else None
         prenom = user.prenom
         nom = user.nom
@@ -1166,16 +1162,15 @@ async def refresh_access_token(
         apps = sa_apps_claim(sa)
         sub = sa.client_id
         is_sa = True
-        tags = None  # Service accounts n'ont pas de tags utilisateur
-        tags_primary = None  # ni de secteur principal
+        claims = {"tags": None, "tags_primary": None}  # SA : pas de tags utilisateur ni de secteur principal
         uid = prenom = nom = None
 
     token, expire, jti = create_access_token(
         username=sub,
         apps=apps,
         is_service_account=is_sa,
-        tags=tags,
-        tags_primary=tags_primary,
+        tags=claims["tags"],
+        tags_primary=claims["tags_primary"],
         uid=uid,
         prenom=prenom,
         nom=nom,
@@ -1249,8 +1244,7 @@ async def create_app_launch_token(
     token, expire, jti = create_access_token(
         username=current_username,
         apps=apps,
-        tags=current_user.get_tags(),
-        tags_primary=current_user.get_tags_primary(),
+        **await build_token_tags(db, current_user),
         uid=str(current_user.uuid) if current_user.uuid else None,
         prenom=current_user.prenom,
         nom=current_user.nom,
@@ -1372,8 +1366,7 @@ async def sso_login(
     token, expire, jti = create_access_token(
         username=user.username,
         apps=apps,
-        tags=user.get_tags(),
-        tags_primary=user.get_tags_primary(),
+        **await build_token_tags(db, user),
         uid=str(user.uuid) if user.uuid else None,
         prenom=user.prenom,
         nom=user.nom,

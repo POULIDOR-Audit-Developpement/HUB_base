@@ -2315,6 +2315,10 @@ class TagCategoryCreate(BaseModel):
     values: list[str] = Field(default_factory=list)
     # Refonte préférences (068) : autorise le choix d'un secteur principal
     primary_enabled: bool = Field(default=False)
+    # Groupes & droits (071) : "user" (préférence libre) | "admin" (droit métier)
+    assignment: str = Field(default='user', pattern=r'^(user|admin)$')
+    # « Applications concernées » (renseignement, pas un filtre du jeton)
+    app_ids: list[int] = Field(default_factory=list)
 
     @model_validator(mode='after')
     def validate_source_app(self):
@@ -2332,6 +2336,23 @@ class TagCategoryUpdate(BaseModel):
     source: Optional[str] = Field(None, pattern=r'^(csv|m2m)$')
     source_app_id: Optional[int] = None
     primary_enabled: Optional[bool] = None
+    # Groupes & droits (071) : bascule Libre <-> Droit (409 si la catégorie sert)
+    assignment: Optional[str] = Field(None, pattern=r'^(user|admin)$')
+    # Remplacement complet des « Applications concernées » si fourni
+    app_ids: Optional[list[int]] = None
+
+
+class TagCategoryAppRef(BaseModel):
+    """Application concernée par un droit (renseignement)."""
+    id: int
+    slug: str
+    name: str
+
+
+class TagCategoryUsage(BaseModel):
+    """État d'usage d'une catégorie : lignes user_tags et groupes distincts."""
+    users: int = 0
+    groups: int = 0
 
 
 class TagCategoryResponse(BaseModel):
@@ -2347,6 +2368,12 @@ class TagCategoryResponse(BaseModel):
     primary_enabled: bool = False
     created_at: datetime
     updated_at: datetime
+    # Groupes & droits (071) : "user" (préférence libre) | "admin" (droit métier)
+    assignment: str = 'user'
+    # « Applications concernées » et état d'usage — peuplés par les routes de
+    # lecture/écriture (_category_extras) ; vides par défaut (rétro-compatible).
+    apps: list[TagCategoryAppRef] = Field(default_factory=list)
+    in_use: TagCategoryUsage = Field(default_factory=TagCategoryUsage)
     # Fraîcheur des valeurs affichées ("live" | "cache" | "csv") — champ
     # calculé par la route (résolveur live) ; nom distinct de la colonne
     # `source` (csv|m2m) pour éviter toute collision.
@@ -2369,6 +2396,11 @@ class UserTagsResponse(BaseModel):
     ignored: dict[str, list[str]] = Field(default_factory=dict)
     onboarding_reason: Optional[str] = None
     seen_categories: list[str] = Field(default_factory=list)
+    # Fiche utilisateur (tâche 6) : groupes et droits — peuplés par
+    # GET /api/tags/user/{username} pour un admin ou un compte de service.
+    groups: list[str] = Field(default_factory=list)
+    inherited: dict[str, list[str]] = Field(default_factory=dict)
+    effective: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class UserTagsUpdate(BaseModel):
@@ -2376,6 +2408,9 @@ class UserTagsUpdate(BaseModel):
     # {slug: value} pour poser la primaire, {slug: None} pour la retirer ;
     # absent = primaires inchangées.
     primary: Optional[dict[str, Optional[str]]] = None
+    # Fiche utilisateur (tâche 6) : fourni = remplacement complet des
+    # appartenances aux groupes. Ignoré par PUT /my (aucune route user→groupe).
+    groups: Optional[list[str]] = None
 
 
 class UserTagsAcknowledge(BaseModel):
@@ -2384,3 +2419,54 @@ class UserTagsAcknowledge(BaseModel):
 
 class UserTagsAcknowledgeResponse(BaseModel):
     acknowledged: list[str]
+
+
+# ─── Groupes d'utilisateurs (071) ──────────────────────────────────
+
+class UserGroupCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    slug: str = Field(..., min_length=1, max_length=80, pattern=r'^[a-z0-9_-]+$')
+    description: Optional[str] = None
+    # {slug de droit: [valeurs]} — validé côté serveur (catégories assignment='admin')
+    rights: dict[str, list[str]] = Field(default_factory=dict)
+
+
+class UserGroupUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=100)
+    description: Optional[str] = None
+    # Fourni = remplacement complet des droits du groupe
+    rights: Optional[dict[str, list[str]]] = None
+
+
+class UserGroupResponse(BaseModel):
+    id: int
+    slug: str
+    name: str
+    description: Optional[str] = None
+    member_count: int = 0
+    # Droits tels qu'enregistrés (valeurs obsolètes comprises, spec §10.2)
+    rights: dict[str, list[str]] = Field(default_factory=dict)
+    # Applications liées aux droits accordés (distinctes, tri par nom)
+    apps: list[TagCategoryAppRef] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+class UserGroupMemberRef(BaseModel):
+    user_id: int
+    username: str
+    full_name: Optional[str] = None
+
+
+class UserGroupDetail(UserGroupResponse):
+    members: list[UserGroupMemberRef] = Field(default_factory=list)
+
+
+class UserGroupMembersUpdate(BaseModel):
+    user_ids: list[int]
+
+
+class UserGroupMembersResult(BaseModel):
+    member_count: int
+    added: list[int]
+    removed: list[int]

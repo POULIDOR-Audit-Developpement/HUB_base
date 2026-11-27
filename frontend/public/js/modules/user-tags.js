@@ -58,11 +58,18 @@ function escapeAttr(text) {
     return escapeHtml(text).replace(/"/g, '&quot;');
 }
 
-/** Zone chips sélectionnées d'un sélecteur (HTML interne, sans le compteur). */
-function _prefSelectedChipsHTML(slug, values) {
+/** Libellés par valeur des champs construits avec valueLabels (slug → {valeur: libellé}).
+ *  Permet à prefSelectRefresh de ré-afficher les libellés des chips retenues. */
+const _prefValueLabels = {};
+
+/** Zone chips sélectionnées d'un sélecteur (HTML interne, sans le compteur).
+ *  valueLabels : {valeur: libellé} optionnel (sinon registre du champ, sinon valeur brute). */
+function _prefSelectedChipsHTML(slug, values, valueLabels = null) {
+    const labels = valueLabels || _prefValueLabels[slug] || null;
+    const labelOf = val => (labels && labels[val]) || val;
     if (!values.length) return '<span class="pref-select-hint">Aucune sélection</span>';
-    return values.map(val => `<span class="pref-chip-sm">${escapeHtml(val)}
-        <button type="button" class="pref-chip-x" aria-label="Retirer ${escapeAttr(val)}"
+    return values.map(val => `<span class="pref-chip-sm">${escapeHtml(labelOf(val))}
+        <button type="button" class="pref-chip-x" aria-label="Retirer ${escapeAttr(labelOf(val))}"
                 data-action="prefSelectRemove" data-arg1="$el" data-arg2="${slug}" data-arg3="${escapeAttr(val)}"><i class="bi bi-x-lg" aria-hidden="true"></i></button>
     </span>`).join('');
 }
@@ -71,19 +78,24 @@ function _prefSelectedChipsHTML(slug, values) {
  * Construit le HTML du champ de sélection d'une catégorie.
  * - ≤ PREF_SELECT_THRESHOLD valeurs → chips cliquables (inputs natifs masqués)
  * - > PREF_SELECT_THRESHOLD valeurs → sélecteur avec recherche
+ * @param {Object} [valueLabels] - optionnel : {valeur: libellé} affiché à la
+ *        place de la valeur (ex. noms de groupes pour le sélecteur hub:groupes).
+ *        Rétro-compatible : les appels à 3 arguments affichent la valeur.
  */
-function buildPrefFieldHTML(cat, selected, idPrefix) {
+function buildPrefFieldHTML(cat, selected, idPrefix, valueLabels = null) {
     const sel = Array.isArray(selected) ? selected : [];
     const inputType = cat.is_multiple ? 'checkbox' : 'radio';
     const name = idPrefix + '_' + cat.slug;
     const values = cat.values || [];
+    if (valueLabels) _prefValueLabels[cat.slug] = valueLabels;
+    const labelOf = val => (valueLabels && valueLabels[val]) || val;
 
     if (values.length <= PREF_SELECT_THRESHOLD) {
         const chips = values.map(val => {
             const checked = sel.includes(val) ? ' checked' : '';
             return `<label class="pref-chip">
                 <input type="${inputType}" name="${name}" value="${escapeAttr(val)}" data-category="${cat.slug}"${checked}>
-                <i class="bi bi-check-lg pref-chip-check" aria-hidden="true"></i><span>${escapeHtml(val)}</span>
+                <i class="bi bi-check-lg pref-chip-check" aria-hidden="true"></i><span>${escapeHtml(labelOf(val))}</span>
             </label>`;
         }).join('');
         return `<div class="pref-chips" role="group" aria-label="${escapeAttr(cat.label)}">${chips}</div>`;
@@ -93,7 +105,7 @@ function buildPrefFieldHTML(cat, selected, idPrefix) {
         const checked = sel.includes(val) ? ' checked' : '';
         return `<label class="pref-select-option">
             <input type="${inputType}" name="${name}" value="${escapeAttr(val)}" data-category="${cat.slug}"${checked}>
-            <span>${escapeHtml(val)}</span>
+            <span>${escapeHtml(labelOf(val))}</span>
         </label>`;
     }).join('');
 
