@@ -2656,6 +2656,18 @@
                 <!-- ② Comportement -->
                 <div class="pref-section-title">② Comportement</div>
                 <div class="mb-3">
+                    <label class="form-label d-block">Attribution</label>
+                    <!-- État porté par l'input caché #tagFormAssignment ("user" | "admin") -->
+                    <input type="hidden" id="tagFormAssignment" value="user">
+                    <div class="pref-seg" role="group" aria-label="Attribution">
+                        <button type="button" class="pref-seg-btn" id="tagSegLibre"
+                                data-action="setTagFormAssignment" data-arg1="user" aria-pressed="true">Libre</button>
+                        <button type="button" class="pref-seg-btn" id="tagSegDroit"
+                                data-action="setTagFormAssignment" data-arg1="admin" aria-pressed="false"><i class="bi bi-lock me-1" aria-hidden="true"></i>Droit (admin)</button>
+                    </div>
+                    <div class="form-text" id="tagFormAttributionHint">Chacun choisit ses valeurs dans « Mes préférences ».</div>
+                </div>
+                <div class="mb-3" id="tagFormMultipleGroup">
                     <label class="form-label d-block">Type de choix</label>
                     <!-- État porté par la checkbox cachée #tagFormIsMultiple (logique de sauvegarde inchangée) -->
                     <input type="checkbox" id="tagFormIsMultiple" class="d-none">
@@ -2667,12 +2679,22 @@
                     </div>
                     <div class="form-text">Unique = un seul choix possible · Multiples = plusieurs sélectionnables.</div>
                 </div>
-                <div class="mb-3">
+                <div class="mb-3" id="tagFormPrimaryGroup">
                     <div class="form-check form-switch">
                         <input class="form-check-input" type="checkbox" role="switch" id="tagFormPrimaryEnabled">
                         <label class="form-check-label" for="tagFormPrimaryEnabled">Autoriser un secteur principal ★</label>
                     </div>
                     <div class="form-text">Favori unique parmi les choix — exposé aux apps.</div>
+                </div>
+                <div class="mb-3 d-none" id="tagFormDroitGroup">
+                    <label class="form-label d-block">Applications concernées</label>
+                    <div id="tagFormApps" class="mb-2"></div>
+                    <select class="form-select form-select-sm w-auto" id="tagFormAppPicker"
+                            aria-label="Lier une application" data-action="addTagFormApp">
+                        <option value="">Lier une application…</option>
+                    </select>
+                    <div class="form-text">Indique quelles applications utilisent ce droit. Il est envoyé à toutes les applications dans le jeton, comme les autres préférences.</div>
+                    <div class="form-text">Un droit est toujours cumulable : pas de choix unique, pas de ★ principal.</div>
                 </div>
 
                 <!-- ③ Valeurs -->

@@ -16,6 +16,8 @@
 let _adminCategories = [];        // dernières catégories chargées
 let _adminCatSearchTerm = '';     // filtre client courant (label/slug)
 let _adminCatSearchTimer = null;  // debounce ~200 ms
+let _tagFormAppIds = [];          // « Applications concernées » de la modale (ids)
+let _tagFormAppOptions = [];      // cache {id, name, slug} pour libeller les chips
 
 // Onglet Utilisateurs
 const _adminUsersState = {
@@ -110,7 +112,104 @@ function _syncTagFormMultipleUI() {
     if (multipleBtn) multipleBtn.setAttribute('aria-pressed', String(multiple));
 }
 
+// ─── Contrôle segmenté Libre | Droit (admin) ──────────────────────
+// L'état est porté par l'input caché #tagFormAssignment ("user" | "admin") :
+// même principe que #tagFormIsMultiple pour le type de choix. En « Droit »,
+// type de choix et ★ disparaissent au profit des « Applications concernées ».
+
+function setTagFormAssignment(el, val) {
+    const state = document.getElementById('tagFormAssignment');
+    if (state) state.value = (val === 'admin') ? 'admin' : 'user';
+    _syncTagFormAssignmentUI();
+}
+
+function _syncTagFormAssignmentUI() {
+    const state = document.getElementById('tagFormAssignment');
+    const admin = !!(state && state.value === 'admin');
+    const libreBtn = document.getElementById('tagSegLibre');
+    const droitBtn = document.getElementById('tagSegDroit');
+    if (libreBtn) libreBtn.setAttribute('aria-pressed', String(!admin));
+    if (droitBtn) droitBtn.setAttribute('aria-pressed', String(admin));
+    const multipleGroup = document.getElementById('tagFormMultipleGroup');
+    const primaryGroup = document.getElementById('tagFormPrimaryGroup');
+    const droitGroup = document.getElementById('tagFormDroitGroup');
+    if (multipleGroup) multipleGroup.classList.toggle('d-none', admin);
+    if (primaryGroup) primaryGroup.classList.toggle('d-none', admin);
+    if (droitGroup) droitGroup.classList.toggle('d-none', !admin);
+    // Aide figée quand la catégorie est utilisée (posé par showTagCategoryModal).
+    const hint = document.getElementById('tagFormAttributionHint');
+    if (hint && !hint.dataset.locked) {
+        hint.textContent = admin
+            ? 'Attribué par un admin seulement — via un groupe ou la fiche d\'un utilisateur. Jamais affiché dans « Mes préférences » ni dans la popup d\'onboarding.'
+            : 'Chacun choisit ses valeurs dans « Mes préférences ».';
+    }
+}
+
+/** Verrou du segmenté Attribution : figé dès que la catégorie sert (R3). */
+function _setTagFormSegDisabled(locked) {
+    ['tagSegLibre', 'tagSegDroit'].forEach(id => {
+        const btn = document.getElementById(id);
+        if (btn) btn.disabled = locked;
+    });
+}
+
+/** Select « Lier une application » (change) : ajoute l'app aux chips. */
+function addTagFormApp(el) {
+    const id = parseInt(el && el.value, 10);
+    if (!Number.isFinite(id)) return;
+    if (!_tagFormAppIds.some(x => String(x) === String(id))) {
+        _tagFormAppIds.push(id);
+        renderTagFormApps();
+    }
+    el.value = '';
+}
+
+/** Croix d'une chip d'application : retire l'app des chips. */
+function removeTagFormApp(el, appId) {
+    _tagFormAppIds = _tagFormAppIds.filter(x => String(x) !== String(appId));
+    renderTagFormApps();
+}
+
+/** Chips retirables des applications concernées (bouton ➕ du select inchangé). */
+function renderTagFormApps() {
+    const container = document.getElementById('tagFormApps');
+    if (!container) return;
+    if (!_tagFormAppIds.length) {
+        container.innerHTML = '<span class="pref-cat-none">Aucune application liée — droit envoyé à toutes</span>';
+        return;
+    }
+    container.innerHTML = _tagFormAppIds.map(id => {
+        const app = _tagFormAppOptions.find(a => String(a.id) === String(id));
+        const name = app ? app.name : ('app #' + id);
+        return '<span class="badge bg-white border pref-grp-app">' + escapeHtml(name)
+            + '<button type="button" class="btn btn-link p-0 ms-1 align-baseline" data-action="removeTagFormApp" data-arg1="$el" data-arg2="' + escapeAttr(String(id)) + '" title="Retirer cette application" aria-label="Retirer l\'application ' + escapeAttr(name) + '"><i class="bi bi-x-lg" aria-hidden="true"></i></button></span>';
+    }).join('');
+}
+
 // ─── Rendu table Catégories (dense, filtre client) ────────────────
+
+/** Badge « Attribution » (pur) : Libre, ou Droit · app / N apps / toutes. */
+function tagAttributionBadgeHtml(cat) {
+    const assignment = (cat && cat.assignment) === 'admin' ? 'admin' : 'user';
+    if (assignment !== 'admin') {
+        return '<span class="pref-badge pref-badge-unique">Libre</span>';
+    }
+    const apps = (cat && Array.isArray(cat.apps)) ? cat.apps : [];
+    const names = apps.map(a => String((a && (a.name || a.slug)) || '?'));
+    const label = apps.length === 0
+        ? 'Droit · toutes'
+        : apps.length === 1
+            ? 'Droit · ' + names[0]
+            : 'Droit · ' + apps.length + ' apps';
+    const title = apps.length === 0
+        ? 'Droit (admin) — envoyé à toutes les applications'
+        : 'Droit (admin) — applications concernées : ' + names.join(', ');
+    // Title d'attribut : sémantique escapeHtml (liste lisible, < neutralisé)
+    // + neutralisation des guillemets pour rester dans l'attribut.
+    const titleAttr = escapeHtml(title).replace(/"/g, '&quot;');
+    return '<span class="pref-badge pref-badge-dark" title="' + titleAttr + '">'
+        + '<i class="bi bi-lock me-1" aria-hidden="true"></i>' + escapeHtml(label) + '</span>';
+}
 
 function renderTagCategoriesTable(categories) {
     const container = document.getElementById('adminUserTagsTable');
@@ -153,6 +252,7 @@ function renderTagCategoriesTable(categories) {
             <td>${cat.is_active
                 ? '<span class="pref-badge pref-badge-on">Actif</span>'
                 : '<span class="pref-badge pref-badge-off">Inactif</span>'}</td>
+            <td>${tagAttributionBadgeHtml(cat)}</td>
             <td class="text-nowrap">
                 ${syncBtn}
                 <button class="btn btn-sm btn-outline-secondary me-1" data-action="showTagCategoryModal" data-arg1="${escapeAttr(cat.slug)}" title="Modifier"><i class="bi bi-pencil"></i></button>
@@ -162,7 +262,7 @@ function renderTagCategoriesTable(categories) {
     `}).join('');
     container.innerHTML = `
         <table class="table table-striped table-hover align-middle mb-0 pref-table">
-            <thead><tr><th scope="col">Préférence</th><th scope="col">Type</th><th scope="col">★ Principal</th><th scope="col">Source</th><th scope="col">Choix</th><th scope="col">Statut</th><th scope="col">Actions</th></tr></thead>
+            <thead><tr><th scope="col">Préférence</th><th scope="col">Type</th><th scope="col">★ Principal</th><th scope="col">Source</th><th scope="col">Choix</th><th scope="col">Statut</th><th scope="col">Attribution</th><th scope="col">Actions</th></tr></thead>
             <tbody>${rows}</tbody>
         </table>`;
 }
@@ -198,8 +298,17 @@ async function showTagCategoryModal(slug) {
     document.getElementById('tagFormM2mColumn').innerHTML = '<option value="">-- Choisir --</option>';
     document.getElementById('tagFormTableColGroup').classList.add('d-none');
     document.getElementById('tagFormValues').value = '';
+    // Attribution : Libre par défaut, apps vidées, segmenté réactivé.
+    const assignmentState = document.getElementById('tagFormAssignment');
+    if (assignmentState) assignmentState.value = 'user';
+    _tagFormAppIds = [];
+    const attrHint = document.getElementById('tagFormAttributionHint');
+    if (attrHint) delete attrHint.dataset.locked;
+    _setTagFormSegDisabled(false);
+    renderTagFormApps();
     updateTagFormSlug();
     _syncTagFormMultipleUI();
+    _syncTagFormAssignmentUI();
 
     await loadSourceAppsDropdown();
 
@@ -219,8 +328,29 @@ async function showTagCategoryModal(slug) {
                     document.getElementById('tagFormSourceApp').value = cat.source_app_id || '';
                 }
                 document.getElementById('tagFormValues').value = (cat.values || []).join('\n');
+                // Attribution : segmenté sur cat.assignment, chips des apps liées ;
+                // figé si la catégorie est utilisée (R3 — 409 serveur sinon).
+                const editAssignment = document.getElementById('tagFormAssignment');
+                if (editAssignment) editAssignment.value = (cat.assignment === 'admin') ? 'admin' : 'user';
+                _tagFormAppIds = (cat.apps || []).map(a => a.id);
+                (cat.apps || []).forEach(a => {
+                    if (!_tagFormAppOptions.some(o => String(o.id) === String(a.id))) _tagFormAppOptions.push(a);
+                });
+                const inUse = !!(cat.in_use && ((cat.in_use.users || 0) > 0 || (cat.in_use.groups || 0) > 0));
+                _setTagFormSegDisabled(inUse);
+                const editHint = document.getElementById('tagFormAttributionHint');
+                if (editHint) {
+                    if (inUse) {
+                        editHint.dataset.locked = '1';
+                        editHint.textContent = 'Attribution non modifiable : cette catégorie est utilisée.';
+                    } else {
+                        delete editHint.dataset.locked;
+                    }
+                }
+                renderTagFormApps();
                 updateTagFormSlug();
                 _syncTagFormMultipleUI();
+                _syncTagFormAssignmentUI();
                 toggleTagSource();
             }
         } catch (e) {
@@ -243,11 +373,21 @@ async function showTagCategoryModal(slug) {
 async function loadSourceAppsDropdown() {
     try {
         const apps = await api.getAllApps();
+        _tagFormAppOptions = Array.isArray(apps) ? apps : [];
         const select = document.getElementById('tagFormSourceApp');
         select.innerHTML = '<option value="">-- Sélectionner une app --</option>';
-        (Array.isArray(apps) ? apps : []).forEach(app => {
+        _tagFormAppOptions.forEach(app => {
             select.innerHTML += `<option value="${app.id}">${escapeHtml(app.name)} (${escapeHtml(app.slug)})</option>`;
         });
+        // Sélecteur « Applications concernées » d'un droit (cf. #tagFormDroitGroup).
+        const picker = document.getElementById('tagFormAppPicker');
+        if (picker) {
+            picker.innerHTML = '<option value="">Lier une application…</option>';
+            _tagFormAppOptions.forEach(app => {
+                picker.innerHTML += `<option value="${app.id}">${escapeHtml(app.name)}</option>`;
+            });
+        }
+        renderTagFormApps();
     } catch (e) {
         console.warn('Impossible de charger les apps:', e);
     }
@@ -315,6 +455,8 @@ async function handleSaveTagCategory() {
         : (source === 'm2m' ? '/api/hub/data/values' : null);
     const valuesRaw = document.getElementById('tagFormValues').value.trim();
     const values = valuesRaw ? valuesRaw.split('\n').map(v => v.trim()).filter(v => v) : [];
+    const assignmentState = document.getElementById('tagFormAssignment');
+    const assignment = (assignmentState && assignmentState.value === 'admin') ? 'admin' : 'user';
 
     if (!label) { showToast('Le nom de la préférence est obligatoire', 'danger'); return; }
 
@@ -326,13 +468,19 @@ async function handleSaveTagCategory() {
         if (existing) {
             const updateData = { label, is_multiple: isMultiple, values, is_active: existing.is_active, primary_enabled: primaryEnabled };
             if (source === 'm2m') updateData.m2m_endpoint = m2mEndpoint;
+            // Attribution et applications concernées : envoyées seulement si
+            // changées (toute présence est auditee et remplacee côté serveur).
+            if (assignment !== (existing.assignment || 'user')) updateData.assignment = assignment;
+            const currentIds = (existing.apps || []).map(a => a.id).slice().sort((a, b) => a - b);
+            const wantedIds = _tagFormAppIds.slice().sort((a, b) => a - b);
+            if (JSON.stringify(currentIds) !== JSON.stringify(wantedIds)) updateData.app_ids = _tagFormAppIds;
             await api.updateTagCategory(slug, updateData);
             showToast('Préférence mise à jour', 'success');
         } else {
             if (!slug) { showToast('Le nom ne permet pas de générer un identifiant valide', 'danger'); return; }
             // m2m_endpoint: str non-Optional côté backend (default '/api/tags/export')
             // — ne pas envoyer la clé quand elle est nulle (source csv), sinon 422.
-            const payload = { slug, label, is_multiple: isMultiple, source, source_app_id: sourceAppId, values, primary_enabled: primaryEnabled };
+            const payload = { slug, label, is_multiple: isMultiple, source, source_app_id: sourceAppId, values, primary_enabled: primaryEnabled, assignment, app_ids: _tagFormAppIds };
             if (m2mEndpoint) payload.m2m_endpoint = m2mEndpoint;
             await api.createTagCategory(payload);
             showToast('Préférence créée', 'success');
@@ -345,7 +493,14 @@ async function handleSaveTagCategory() {
 }
 
 async function deleteTagCategory(slug) {
-    if (!confirm('Supprimer cette préférence ? Les choix des utilisateurs seront perdus.')) return;
+    // Groupes qui accordent ce droit : leurs droits hérités disparaîtraient.
+    const cat = _adminCategories.find(c => c.slug === slug);
+    const groupsCount = (cat && cat.in_use && cat.in_use.groups) || 0;
+    const warn = groupsCount > 0
+        ? ' Utilisée par ' + groupsCount + (groupsCount > 1 ? ' groupes' : ' groupe')
+          + ' : leurs droits hérités seront retirés.'
+        : '';
+    if (!confirm('Supprimer cette préférence ? Les choix des utilisateurs seront perdus.' + warn)) return;
     try {
         await api.deleteTagCategory(slug);
         showToast('Préférence supprimée', 'success');

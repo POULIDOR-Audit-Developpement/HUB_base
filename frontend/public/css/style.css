@@ -2763,6 +2763,7 @@ body {
 .pref-badge-m2m { background: #e0e7ff; color: #3730a3; }
 .pref-badge-on { background: var(--bs-success-bg-subtle); color: var(--bs-success-text-emphasis); }
 .pref-badge-off { background: var(--bs-danger-bg-subtle); color: var(--bs-danger-text-emphasis); }
+.pref-badge-dark { background: var(--bs-dark); color: #fff; }
 .pref-badge-primary, .pref-badge-none {
     border-radius: 999px;
     padding: 1px 8px;
