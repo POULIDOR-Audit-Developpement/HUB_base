@@ -75,15 +75,15 @@ def test_cli_init_then_cert(certs, monkeypatch, capsys):
 
 
 def test_create_server_cert_custom_cn_san(certs):
-    """Cert PhiliaNG : CN et SAN surchargés (proxy.example.lan).
+    """Cert avec CN et SAN surchargés (demo.example.lan).
 
-    Le proxy transparent SNI proxy.example.lan a besoin d'un cert dont le CN et le
-    SAN portent ce domaine précis — sans fuiter les domaines hub (localhost,
-    hub.local…) qui n'ont rien à faire dans un cert PhiliaNG.
+    Un service tiers routé par nom a besoin d'un cert dont le CN et le
+    SAN portent son domaine précis — sans fuiter les domaines hub (localhost,
+    hub.local…) qui n'ont rien à faire dans un cert de service tiers.
     """
     pki.init_ca()
-    pki.create_server_cert("philia-ng", cn="proxy.example.lan", san=["proxy.example.lan"])
-    srv_crt = certs / "server" / "philia-ng" / "server.crt"
+    pki.create_server_cert("service-demo", cn="demo.example.lan", san=["demo.example.lan"])
+    srv_crt = certs / "server" / "service-demo" / "server.crt"
     assert srv_crt.exists()
 
     ca = x509.load_pem_x509_certificate((certs / "ca" / "ca.crt").read_bytes())
@@ -93,24 +93,24 @@ def test_create_server_cert_custom_cn_san(certs):
         srv.signature, srv.tbs_certificate_bytes,
         padding.PKCS1v15(), srv.signature_hash_algorithm,
     )
-    # CN = proxy.example.lan
+    # CN = demo.example.lan
     cn = srv.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)[0].value
-    assert cn == "proxy.example.lan"
-    # SAN = proxy.example.lan uniquement (pas de fuite des domaines hub)
+    assert cn == "demo.example.lan"
+    # SAN = demo.example.lan uniquement (pas de fuite des domaines hub)
     san = srv.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     dns = san.get_values_for_type(x509.DNSName)
-    assert "proxy.example.lan" in dns
+    assert "demo.example.lan" in dns
     assert "localhost" not in dns
     assert "hub.local" not in dns
 
 
 def test_cli_cert_with_cn_san(certs):
-    """CLI : `pki.py cert create philia-ng --cn ... --san ...`."""
+    """CLI : `pki.py cert create service-demo --cn ... --san ...`."""
     pki.main(["init"])
-    pki.main(["cert", "create", "philia-ng", "--cn", "proxy.example.lan", "--san", "proxy.example.lan"])
-    srv_crt = certs / "server" / "philia-ng" / "server.crt"
+    pki.main(["cert", "create", "service-demo", "--cn", "demo.example.lan", "--san", "demo.example.lan"])
+    srv_crt = certs / "server" / "service-demo" / "server.crt"
     assert srv_crt.exists()
     srv = x509.load_pem_x509_certificate(srv_crt.read_bytes())
     cn = srv.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)[0].value
-    assert cn == "proxy.example.lan"
+    assert cn == "demo.example.lan"
 

@@ -1353,13 +1353,13 @@ class UserWorkshopAccess(Base):
 
 
 class RoutedService(Base):
-    """Chantier B — service tiers routé par nom (ex. PhiliaNG).
+    """Chantier B — service tiers (hors parc) routé par nom.
 
     dns_name est un FQDN libre : s'il termine par la zone DNS du hub
     (<hub_dns_zone>) il est aussi publié en enregistrement A (vers hub_host) ;
     sinon seul le vhost SNI est généré (nom déjà résoluble publiquement).
-    Rend visible dans la vue admin « Accès & routage » ce qui était jusqu'ici
-    un vhost nginx caché (nginx-philia-ng.conf).
+    Rend visible dans la vue admin « Accès & routage » les services tiers
+    routés par nom ; remplace les vhosts nginx codés en dur historiques.
     """
     __tablename__ = "routed_service"
 

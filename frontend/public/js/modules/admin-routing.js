@@ -244,7 +244,7 @@ function renderRoutingServices() {
     const s = routingState;
     return `
         <div class="d-flex justify-content-between align-items-center mb-2">
-            <span class="text-muted small">Flux externes routés par nom (ex. PhiliaNG) — hors parc, exposés via le hub.</span>
+            <span class="text-muted small">Flux externes routés par nom — services tiers, hors parc, exposés via le hub.</span>
             <button class="btn btn-sm btn-outline-primary" data-action="routingAddService">
                 <i class="bi bi-plus-lg me-1"></i>Publier un service tiers
             </button>
