@@ -242,14 +242,15 @@ def thresholds_from_settings() -> dict:
 # ---------------------------------------------------------------------------
 
 async def collect_metrics() -> dict:
-    """Collecte légère : 2 comptes error_logs + compteurs mémoire + santé apps."""
+    """Collecte légère : 2 comptes + 3 GROUP BY brute-force (fenêtre 60 s)
+    + compteurs mémoire + santé apps."""
     from datetime import timedelta
 
     from sqlalchemy import func, select
 
     from app.database import async_session_maker
     from app.health_checker import get_all_health_statuses
-    from app.models import ErrorLog, utcnow
+    from app.models import AuditLog, ErrorLog, utcnow
     from app.routes.events import (
         _connected_clients,
         db_write_errors_last_hour,
@@ -271,6 +272,49 @@ async def collect_metrics() -> dict:
                 )
             )
         ).scalar() or 0
+
+        # Bruteforce par identité : GROUP BY fenêtre glissante courte
+        # (design 27/11/2026). Dimension IP limitée au login utilisateur :
+        # les mints M2M de toutes les apps sortent de la même IP gateway
+        # (incident 09/11/2026) — le martelage M2M a sa propre dimension.
+        bf_cutoff = utcnow() - timedelta(seconds=get_settings().alert_bf_window_s)
+        login_groups = (
+            await db.execute(
+                select(
+                    AuditLog.target,
+                    func.count().label("cnt"),
+                    func.count(func.distinct(AuditLog.ip_address)).label("ips"),
+                )
+                .where(AuditLog.action == "login_failed",
+                       AuditLog.created_at > bf_cutoff)
+                .group_by(AuditLog.target)
+                .order_by(func.count().desc())
+                .limit(20)
+            )
+        ).all()
+        ip_groups = (
+            await db.execute(
+                select(ErrorLog.ip_address, func.count())
+                .where(ErrorLog.created_at > bf_cutoff,
+                       ErrorLog.request_path == "/api/auth/login",
+                       ErrorLog.error_code.in_([401, 429]))
+                .group_by(ErrorLog.ip_address)
+                .order_by(func.count().desc())
+                .limit(20)
+            )
+        ).all()
+        m2m_groups = (
+            await db.execute(
+                select(ErrorLog.attempted_client_id, func.count())
+                .where(ErrorLog.created_at > bf_cutoff,
+                       ErrorLog.request_path == "/api/auth/token",
+                       ErrorLog.attempted_client_id.is_not(None),
+                       ErrorLog.error_code.in_([401, 403, 429]))
+                .group_by(ErrorLog.attempted_client_id)
+                .order_by(func.count().desc())
+                .limit(20)
+            )
+        ).all()
 
     now = time.time()
     # Seuls les 'unhealthy' (conteneur actif mais injoignable) arment le
@@ -295,6 +339,11 @@ async def collect_metrics() -> dict:
         "sse_clients": len(_connected_clients),
         "db_write_errors_1h": db_write_errors_last_hour(),
         "apps_offline_min": apps_offline_min,
+        "brute_force": {
+            "login": {t: {"count": int(c), "ips": int(i)} for t, c, i in login_groups},
+            "ip": {ip: int(c) for ip, c in ip_groups},
+            "m2m": {cid: int(c) for cid, c in m2m_groups},
+        },
     }
 
 

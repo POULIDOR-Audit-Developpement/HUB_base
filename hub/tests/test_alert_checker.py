@@ -482,3 +482,48 @@ def test_bruteforce_cooldown_per_culprit():
     # autre coupable pendant ce cooldown : alerte
     m2 = _metrics(brute_force={"login": {"marie": {"count": 12, "ips": 1}}, "ip": {}, "m2m": {}})
     assert _keys(evaluate_alerts(m2, THRESHOLDS, state, NOW + 60)) == ["brute_force:login:marie"]
+
+
+# =============================================================================
+# COLLECTE BRUTE-FORCE — collect_metrics (GROUP BY fenêtre glissante)
+# =============================================================================
+
+@pytest.mark.asyncio
+async def test_collect_metrics_brute_force_grouping(async_session):
+    """Fenêtre glissante + GROUP BY par identité ; le M2M ne compte PAS dans
+    la dimension IP (mints derrière l'IP gateway — incident 09/11/2026)."""
+    from datetime import timedelta
+    from app.models import AuditLog, ErrorLog, utcnow
+
+    now = utcnow()
+    async_session.add_all(
+        [AuditLog(action="login_failed", target="jdupont",
+                  ip_address=ip, created_at=now)
+         for ip in ("203.0.113.9", "203.0.113.10") for _ in range(6)]       # 12, 2 IP
+        + [AuditLog(action="login_failed", target="marie",
+                    ip_address="198.51.100.1", created_at=now) for _ in range(3)]
+        + [AuditLog(action="login_failed", target="jdupont",
+                    ip_address="203.0.113.9", created_at=now - timedelta(seconds=120))]  # hors fenêtre
+        + [ErrorLog(error_code=c, request_path="/api/auth/login",
+                    ip_address="203.0.113.9", created_at=now)
+           for c in [401] * 6 + [429] * 4]                                   # 10 même IP
+        + [ErrorLog(error_code=429, request_path="/api/auth/token",
+                    ip_address="10.42.0.1", created_at=now) for _ in range(3)]          # JAMAIS dim IP
+        + [ErrorLog(error_code=c, request_path="/api/auth/token",
+                    ip_address="10.42.0.1", attempted_client_id="client-x",
+                    created_at=now)
+           for c in [401] * 8 + [403] * 4 + [429] * 6]                       # 18 client-x
+        + [ErrorLog(error_code=401, request_path="/api/auth/token",
+                    ip_address="203.0.113.9", created_at=now)]                # sans client_id : ignoré
+        + [ErrorLog(error_code=500, request_path="/api/other",
+                    ip_address="203.0.113.9", created_at=now)]                # bruit
+    )
+    await async_session.commit()
+
+    import app.alert_checker as alert_checker
+    metrics = await alert_checker.collect_metrics()
+    bf = metrics["brute_force"]
+    assert bf["login"]["jdupont"] == {"count": 12, "ips": 2}   # hors fenêtre exclu
+    assert bf["login"]["marie"] == {"count": 3, "ips": 1}
+    assert bf["ip"] == {"203.0.113.9": 10}                     # 10.42.0.1 (token) absent
+    assert bf["m2m"] == {"client-x": 18}
