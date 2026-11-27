@@ -195,10 +195,6 @@ services:
       - MAX_UPLOAD_BODY_SIZE_MB=${MAX_UPLOAD_BODY_SIZE_MB:-512}
       - HUB_HTTPS_ENABLED=${HUB_HTTPS_ENABLED:-true}
       - HUB_HTTPS_PORT=${HUB_HTTPS_PORT:-443}
-      # Domaine du proxy transparent PhiliaNG : pilote le certificat auto-généré
-      # par pki.py ET le server_name du vhost (même variable passée à
-      # hub-frontend, qui la rend au démarrage depuis nginx-philia-ng.conf).
-      - PHILIA_NG_DOMAIN=${PHILIA_NG_DOMAIN:-proxy.example.lan}
       - FORCE_REPLACE_APP=${FORCE_REPLACE_APP:-false}
       - LEGACY_COMPAT_ENABLED=${LEGACY_COMPAT_ENABLED:-false}
       - PKI_CA_COMMON_NAME=${PKI_CA_COMMON_NAME:-Hub Local CA}
@@ -309,16 +305,12 @@ services:
       # Port publié du HTTPS (docker-entrypoint.sh : URL de redirection du
       # bloc 80 — nginx interne écoute 443, le mapping peut différer).
       - HUB_HTTPS_PORT=${HUB_HTTPS_PORT:-443}
-      # Domaine du vhost PhiliaNG : docker-entrypoint.sh le substitue au jeton
-      # __PHILIA_NG_DOMAIN__ de nginx-philia-ng.conf au démarrage. Même
-      # expression que hub-api : le certificat est émis pour ce nom.
-      - PHILIA_NG_DOMAIN=${PHILIA_NG_DOMAIN:-proxy.example.lan}
     volumes:
       - ./certs:/etc/nginx/ssl:ro
       # Vhosts SNI générés par hub-api (chantier B — routage par noms)
       - ./gateway:/etc/nginx/vhosts.d:ro
-    # Permet au conteneur nginx de joindre l'hôte Docker (pour le SNI PhiliaNG
-    # qui proxy_pass vers host.docker.internal:4443 — port HTTPS de Philia Proxy).
+    # Permet au conteneur nginx de joindre l'hôte Docker (utile aux vhosts SNI
+    # des services tiers routés par nom qui proxy_pass vers host.docker.internal).
     # Indépendant de l'IP du serveur : fonctionne sur n'importe quel déploiement.
     extra_hosts:
       - "host.docker.internal:host-gateway"
