@@ -30,6 +30,7 @@ from app.models import (
     user_profiles, utcnow, get_apps_with_roles_and_workshops,
 )
 from app.auth import get_password_hash, get_current_admin, generate_oidc_sub
+from app.rights import build_token_tags
 from app.schemas import (
     AccountRequestCreate, AccountRequestResponse,
     AccountRequestStatusResponse, AccountRequestReview,
@@ -225,8 +226,7 @@ async def auto_login_with_token(
     token, expire, jti = create_access_token(
         username=user.username,
         apps=apps,
-        tags=user.get_tags(),
-        tags_primary=user.get_tags_primary(),
+        **await build_token_tags(db, user),
         uid=str(user.uuid) if user.uuid else None,
         prenom=user.prenom,
         nom=user.nom,
