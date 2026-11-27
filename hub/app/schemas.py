@@ -2396,6 +2396,11 @@ class UserTagsResponse(BaseModel):
     ignored: dict[str, list[str]] = Field(default_factory=dict)
     onboarding_reason: Optional[str] = None
     seen_categories: list[str] = Field(default_factory=list)
+    # Fiche utilisateur (tâche 6) : groupes et droits — peuplés par
+    # GET /api/tags/user/{username} pour un admin ou un compte de service.
+    groups: list[str] = Field(default_factory=list)
+    inherited: dict[str, list[str]] = Field(default_factory=dict)
+    effective: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class UserTagsUpdate(BaseModel):
@@ -2403,6 +2408,9 @@ class UserTagsUpdate(BaseModel):
     # {slug: value} pour poser la primaire, {slug: None} pour la retirer ;
     # absent = primaires inchangées.
     primary: Optional[dict[str, Optional[str]]] = None
+    # Fiche utilisateur (tâche 6) : fourni = remplacement complet des
+    # appartenances aux groupes. Ignoré par PUT /my (aucune route user→groupe).
+    groups: Optional[list[str]] = None
 
 
 class UserTagsAcknowledge(BaseModel):

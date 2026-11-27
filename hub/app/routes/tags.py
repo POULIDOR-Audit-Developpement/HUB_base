@@ -5,6 +5,7 @@
 Routes pour la gestion des tags utilisateur globaux.
 """
 
+from typing import Union
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, func
@@ -17,14 +18,17 @@ from app.database import get_db
 from app.auth import get_current_admin, get_current_user, get_current_entity, create_access_token
 from app.models import (
     User,
+    ServiceAccount,
     Application,
     TagCategory,
     TagCategoryApp,
     UserTag,
     UserTagSeen,
     UserGroup,
+    UserGroupMember,
     UserGroupRight,
 )
+from app.rights import get_user_group_slugs, get_user_inherited_rights, build_token_tags
 from app.schemas import (
     TagCategoryCreate,
     TagCategoryUpdate,
@@ -1006,22 +1010,91 @@ async def acknowledge_my_tags(
 async def get_user_tags_m2m(
     username: str,
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(get_current_entity),
+    entity: Union[User, ServiceAccount] = Depends(get_current_entity),
 ):
+    """Fiche préférences d'un utilisateur (spec §10.1).
+
+    Accès durci : soi-même, admin du Hub ou compte de service — sinon 403.
+    Un non-admin qui se lit ne voit ni ses droits ni ses groupes :
+    `tags` sans les catégories admin, `groups`/`inherited`/`effective` vides.
+    """
     result = await db.execute(
-        select(User).where(User.username == username)
+        select(User)
+        .options(selectinload(User.tags).selectinload(UserTag.category))
+        .where(User.username == username)
     )
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail=f"Utilisateur '{username}' introuvable")
 
-    tags = await _get_user_tags(db, user.id)
+    is_service_account = isinstance(entity, ServiceAccount)
+    is_admin = not is_service_account and entity.is_admin
+    is_self = not is_service_account and entity.username == username
+    if not (is_admin or is_self or is_service_account):
+        raise HTTPException(
+            status_code=403,
+            detail="Accès réservé : soi-même, admin du Hub ou compte de service",
+        )
+
     primary = await _get_user_primary(db, user.id)
 
-    return UserTagsResponse(tags=tags, primary=primary)
+    if is_self and not (is_admin or is_service_account):
+        # Un non-admin se lit : préférences libres uniquement, pas de fiche complète.
+        tags = await _get_user_tags(db, user.id)
+        return UserTagsResponse(tags=tags, primary=primary)
+
+    # Admin ou compte de service : fiche complète (ce que porte le jeton inclus).
+    tags = await _get_user_tags(db, user.id, include_admin=True)
+    groups = await get_user_group_slugs(db, user.id)
+    inherited = await get_user_inherited_rights(db, user.id)
+    effective = (await build_token_tags(db, user))["tags"]
+    return UserTagsResponse(
+        tags=tags, primary=primary, groups=groups, inherited=inherited, effective=effective
+    )
 
 
 # ─── Admin : gestion des préférences par utilisateur ──────────────
+
+
+async def _split_user_tag_rows(
+    db: AsyncSession, user_id: int
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """État des tags stockés d'un utilisateur, scindé en deux ensembles :
+    (catégories libres, droits directs — catégories assignment='admin'),
+    actifs uniquement. Sert au diff d'audit avant/après écriture."""
+    result = await db.execute(
+        select(UserTag)
+        .options(selectinload(UserTag.category))
+        .where(UserTag.user_id == user_id)
+    )
+    libre: dict[str, set[str]] = {}
+    droits: dict[str, set[str]] = {}
+    for ut in result.scalars():
+        if not ut.category.is_active:
+            continue
+        target = droits if ut.category.assignment == "admin" else libre
+        target.setdefault(ut.category.slug, set()).add(ut.value)
+    return libre, droits
+
+
+def _format_tag_diff(
+    before: dict[str, set[str]], after: dict[str, set[str]]
+) -> str | None:
+    """Diff lisible pour l'audit : « slug: +v1, -v2 » par catégorie modifiée."""
+    parts: list[str] = []
+    for slug in sorted(set(before) | set(after)):
+        old, new = before.get(slug, set()), after.get(slug, set())
+        if old == new:
+            continue
+        changes: list[str] = []
+        added = sorted(new - old)
+        removed = sorted(old - new)
+        if added:
+            changes.append(f"+ {', '.join(added)}")
+        if removed:
+            changes.append(f"- {', '.join(removed)}")
+        parts.append(f"{slug} : {' ; '.join(changes)}")
+    return " | ".join(parts) if parts else None
 
 
 @router.get("/users")
@@ -1052,17 +1125,30 @@ async def list_users_with_tags(
     for user_id, slug, value in primary_rows.all():
         primary_by_user.setdefault(user_id, {})[slug] = value
 
+    # Groupes de TOUS les users en une seule requête (pas de N+1).
+    group_rows = await db.execute(
+        select(UserGroupMember.user_id, UserGroup.slug)
+        .join(UserGroup, UserGroup.id == UserGroupMember.group_id)
+        .order_by(UserGroup.slug)
+    )
+    groups_by_user: dict[int, list[str]] = {}
+    for user_id, group_slug in group_rows.all():
+        groups_by_user.setdefault(user_id, []).append(group_slug)
+
     out = []
     for u in users:
         tags: dict[str, list[str]] = {}
         for ut in u.tags:
             if ut.category.is_active:
                 tags.setdefault(ut.category.slug, []).append(ut.value)
+        full_name = " ".join(part for part in (u.prenom, u.nom) if part) or None
         out.append({
             "id": u.id,
             "username": u.username,
+            "full_name": full_name,
             "tags": tags,
             "primary": primary_by_user.get(u.id, {}),
+            "groups": groups_by_user.get(u.id, []),
         })
     return out
 
@@ -1071,6 +1157,7 @@ async def list_users_with_tags(
 async def set_user_tags(
     username: str,
     data: UserTagsUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     admin: User = Depends(get_current_admin),
 ):
@@ -1114,6 +1201,42 @@ async def set_user_tags(
                     )
                 )
 
+    # Groupes : fourni = remplacement complet des appartenances (400 si slug inconnu).
+    groups_added: list[str] = []
+    groups_removed: list[str] = []
+    if data.groups is not None:
+        before_groups = set(await get_user_group_slugs(db, user.id))
+        wanted = list(dict.fromkeys(data.groups))
+        known_groups = (
+            (await db.execute(select(UserGroup).where(UserGroup.slug.in_(wanted)))).scalars().all()
+            if wanted else []
+        )
+        by_slug = {g.slug: g for g in known_groups}
+        unknown = [s for s in wanted if s not in by_slug]
+        if unknown:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Groupes inconnus : {', '.join(unknown)}",
+            )
+        current_members = (
+            (await db.execute(
+                select(UserGroupMember).where(UserGroupMember.user_id == user.id)
+            )).scalars().all()
+        )
+        current_by_gid = {m.group_id: m for m in current_members}
+        wanted_gids = {by_slug[s].id for s in wanted}
+        for gid, member in current_by_gid.items():
+            if gid not in wanted_gids:
+                await db.delete(member)
+        for gid in wanted_gids - set(current_by_gid):
+            db.add(UserGroupMember(group_id=gid, user_id=user.id))
+        wanted_slugs = set(wanted)
+        groups_added = sorted(wanted_slugs - before_groups)
+        groups_removed = sorted(before_groups - wanted_slugs)
+
+    # État avant écriture (diff d'audit : préférences libres vs droits directs).
+    before_libre, before_droits = await _split_user_tag_rows(db, user.id)
+
     # Remplacement complet côté admin : les catégories actives connues absentes
     # du payload sont vidées (les lignes sur catégories inactives ou inconnues
     # restent préservées, comme pour PUT /my).
@@ -1132,6 +1255,33 @@ async def set_user_tags(
     stored, ignored = await _apply_user_tags(
         db, user.id, data.tags, valid_categories, data.primary
     )
+
+    # État après écriture, puis audit — une ligne par volet réellement modifié,
+    # avant le commit (la route est responsable du commit).
+    after_libre, after_droits = await _split_user_tag_rows(db, user.id)
+    libre_diff = _format_tag_diff(before_libre, after_libre)
+    if libre_diff:
+        await log_action(
+            db, admin.id, "user_tags",
+            target=str(user.id), details=libre_diff, request=request,
+        )
+    droits_diff = _format_tag_diff(before_droits, after_droits)
+    if droits_diff:
+        await log_action(
+            db, admin.id, "user_rights",
+            target=str(user.id), details=droits_diff, request=request,
+        )
+    if groups_added or groups_removed:
+        changes = []
+        if groups_added:
+            changes.append(f"+ {', '.join(groups_added)}")
+        if groups_removed:
+            changes.append(f"- {', '.join(groups_removed)}")
+        await log_action(
+            db, admin.id, "user_groups",
+            target=str(user.id), details=" ; ".join(changes), request=request,
+        )
+
     await db.commit()
 
     tags = await _get_user_tags(db, user.id)
