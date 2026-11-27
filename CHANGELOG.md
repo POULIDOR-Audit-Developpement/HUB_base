@@ -5,6 +5,37 @@
 
 ---
 
+## [3.110.0] - 27 novembre 2026
+
+### Routage par noms : cert TLS dédié hors zone — retrait du vhost PhiliaNG codé en dur
+
+- **Cert dédié hors zone** : un `RoutedService` dont le `dns_name` est un FQDN
+  hors de `hub_dns_zone` reçoit désormais un certificat serveur dédié
+  (CN = SAN = fqdn exact, signé par la CA interne), émis de façon idempotente
+  à la publication (`pki.ensure_server_cert` ; nom de dossier dérivé du fqdn :
+  points → tirets, ex. `services.exemple.org` → `services-exemple-org`).
+  Les vhosts générés pointent ce cert au lieu du wildcard `*.<zone>`, qui ne
+  couvre pas un nom hors zone. Les entrées in zone restent au wildcard et ne
+  déclenchent aucune émission dédiée. Un fqdn hors zone invalide ne produit
+  ni vhost ni cert (warning, discipline du refus `proxy_pass`) ; tout échec
+  d'émission suit le chemin de rollback existant (fichiers + re-reload +
+  `routing_last_error`).
+- **Retrait du bloc PhiliaNG** (zéro code app-spécifique dans le Hub) :
+  suppression de la variable `PHILIA_NG_DOMAIN`, du vhost nginx
+  `frontend/nginx-philia-ng.conf`, du script `render-philia-conf.sh`, du
+  bootstrap du cert `philia-ng` dans `hub/entrypoint.sh` et des tests dédiés
+  (~600 lignes). Le routage du domaine public d'un service externe passe par
+  la vue admin **Routage** (création d'un service routé : `dns_name` libre
+  hors zone, `target_url` vers le port HTTPS publié du proxy) — le cert dédié
+  est émis automatiquement. Migration d'un déploiement existant : voir
+  `docs/ops/mise-a-jour.md` (étape 4). La variable, si encore présente dans
+  un `.env`, devient simplement sans effet.
+- **Neutralisations** : docstrings (`RoutedService`, `pki.create_server_cert`)
+  et libellé de la vue admin Routage reformulés en générique ; `test_pki`
+  utilise un nom d'exemple neutre (`service-demo`).
+
+---
+
 ## [3.109.0] - 27 novembre 2026
 
 ### 👥 Groupes d'utilisateurs et droits métiers dans le jeton de login
