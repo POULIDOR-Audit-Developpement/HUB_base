@@ -219,7 +219,7 @@ async def test_publish_emits_dedicated_cert_only_for_out_of_zone_entries(
     await _seed(async_session)
     emitted: list[str] = []
 
-    async def fake_ensure(fqdn, *a, **k):
+    def fake_ensure(fqdn, *a, **k):  # contrat réel : fonction synchrone (to_thread)
         emitted.append(fqdn)
         return {"cn": fqdn}
 
@@ -286,7 +286,7 @@ async def test_publish_skips_out_of_zone_entry_with_invalid_fqdn(
     await async_session.commit()
     emitted: list[str] = []
 
-    async def fake_ensure(fqdn, *a, **k):
+    def fake_ensure(fqdn, *a, **k):  # contrat réel : fonction synchrone (to_thread)
         emitted.append(fqdn)
         return {"cn": fqdn}
 

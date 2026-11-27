@@ -5,6 +5,7 @@
 import argparse
 import datetime
 import ipaddress
+import re
 import sys
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from app.config import get_settings
+from app.host_validation import validate_host
 
 settings = get_settings()
 
@@ -22,8 +24,8 @@ def _certs_dir() -> Path:
     return Path(settings.certs_dir)
 
 
-def _ca_paths() -> tuple[Path, Path]:
-    d = _certs_dir() / "ca"
+def _ca_paths(certs_root: Path | None = None) -> tuple[Path, Path]:
+    d = (certs_root if certs_root is not None else _certs_dir()) / "ca"
     return d / "ca.crt", d / "ca.key"
 
 
@@ -75,8 +77,9 @@ def init_ca(force: bool = False) -> None:
     _write_cert(ca_crt, cert)
 
 
-def _server_paths(name: str = "hub") -> tuple[Path, Path]:
-    d = _certs_dir() / "server" / name
+def _server_paths(name: str = "hub",
+                  certs_root: Path | None = None) -> tuple[Path, Path]:
+    d = (certs_root if certs_root is not None else _certs_dir()) / "server" / name
     return d / "server.crt", d / "server.key"
 
 
@@ -122,6 +125,7 @@ def create_server_cert(
     force: bool = False,
     cn: str | None = None,
     san: list[str] | None = None,
+    certs_root: Path | str | None = None,
 ) -> None:
     """Crée un certificat serveur signé par la CA.
 
@@ -132,11 +136,15 @@ def create_server_cert(
         san: SAN explicite (liste de DNS/IP). Par défaut PKI_CERT_DOMAINS + hub_host.
             Permet de générer un cert pour un domaine précis (ex. un domaine public externe) sans
             fuiter les domaines hub.
+        certs_root: racine alternée de l'arbre de certs (CA et server/ inclus).
+            Par défaut settings.certs_dir ; utilisée par ensure_server_cert
+            (tests, racines isolées).
     """
-    ca_crt_path, ca_key_path = _ca_paths()
+    root = Path(certs_root) if certs_root is not None else None
+    ca_crt_path, ca_key_path = _ca_paths(root)
     if not ca_crt_path.exists() or not ca_key_path.exists():
         raise FileNotFoundError("CA absente — lancez d'abord `pki.py init`")
-    srv_crt, srv_key = _server_paths(name)
+    srv_crt, srv_key = _server_paths(name, root)
     if srv_crt.exists() and not force:
         raise FileExistsError(f"Cert serveur déjà présent: {srv_crt} (utilisez --force)")
 
@@ -165,6 +173,18 @@ def create_server_cert(
     _write_cert(srv_crt, cert)
 
 
+def _cert_info(path: Path) -> dict:
+    """Métadonnées lisibles d'un cert PEM : {cn, issued_at, expires_at} (UTC)."""
+    cert = x509.load_pem_x509_certificate(path.read_bytes())
+    nb = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before
+    na = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after
+    return {
+        "cn": cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value,
+        "issued_at": nb,
+        "expires_at": na,
+    }
+
+
 def ensure_wildcard_cert(zone: str) -> dict:
     """Chantier B — garantit un cert wildcard *.<zone> signé par la CA interne.
 
@@ -175,16 +195,6 @@ def ensure_wildcard_cert(zone: str) -> dict:
     crt_path, key_path = _server_paths("hub-dns-wildcard")
     wanted = [f"*.{zone}", zone]
 
-    def _info(path: Path) -> dict:
-        cert = x509.load_pem_x509_certificate(path.read_bytes())
-        nb = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before
-        na = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after
-        return {
-            "cn": cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value,
-            "issued_at": nb,
-            "expires_at": na,
-        }
-
     if crt_path.exists():
         cert = x509.load_pem_x509_certificate(crt_path.read_bytes())
         san = cert.extensions.get_extension_for_oid(
@@ -192,14 +202,76 @@ def ensure_wildcard_cert(zone: str) -> dict:
         ).value
         names = set(san.get_values_for_type(x509.DNSName))
         if set(wanted) <= names:
-            return _info(crt_path)
+            return _cert_info(crt_path)
 
     hub_ip = settings.get_hub_host()
     create_server_cert(
         name="hub-dns-wildcard", force=True, cn=f"*.{zone}",
         san=([*wanted, hub_ip] if hub_ip else wanted),
     )
-    return _info(crt_path)
+    return _cert_info(crt_path)
+
+
+# Label DNS : le nom de dossier dérivé d'un fqdn doit rester un composant de
+# chemin sans surprise (aucun séparateur, pas de traversée de dossier).
+_CERT_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def cert_name_for_fqdn(fqdn: str) -> str:
+    """Routage par noms — nom de dossier du cert dédié dérivé d'un FQDN.
+
+    Les points deviennent des tirets (ex. services.exemple.org → services-exemple-org) ;
+    le résultat doit rester un label DNS sûr (minuscules/chiffres/tirets, pas
+    de tiret en tête/queue, 63 caractères max). Le fqdn est normalisé (blancs,
+    casse, point final) puis validé avec les mêmes règles que
+    host_validation.validate_host. ValueError si le fqdn ou le nom dérivé est
+    invalide — on n'émet jamais un cert pour un nom douteux. Le message ne
+    reprend JAMAIS la valeur : contrôlée par l'appelant, elle peut contenir
+    des retours à la ligne.
+    """
+    host = (fqdn or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("FQDN requis (nom pleinement qualifié) : valeur vide.")
+    try:
+        validate_host(host)
+    except ValueError:
+        raise ValueError(
+            "FQDN invalide : labels minuscules/chiffres/tirets attendus "
+            "(une IP est acceptée, pas d'IPv6 ni de séparateur)."
+        ) from None
+    name = host.replace(".", "-")
+    if not _CERT_NAME_RE.match(name):
+        raise ValueError(
+            "Nom de dossier de cert dérivé invalide : label DNS de 63 "
+            "caractères max (minuscules/chiffres/tirets, pas de tiret en "
+            "tête/queue)."
+        )
+    return name
+
+
+def ensure_server_cert(fqdn: str, certs_root: Path | str | None = None) -> dict:
+    """Routage par noms — garantit un cert dédié (CN=SAN=fqdn) signé par la CA interne.
+
+    Pour une entrée routée dont le FQDN est HORS zone hub : le wildcard
+    *.<zone> ne couvre pas ce nom (ex. domaine public externe) et les clients
+    verraient un mismatch TLS. Le cert est rangé sous
+    <certs_root>/server/<fqdn aux points remplacés par des tirets>/ (ex.
+    services.exemple.org → services-exemple-org) — visible côté nginx via le montage
+    ./certs → /etc/nginx/ssl. Idempotent : un cert déjà généré est conservé
+    (même sémantique que les autres certs serveur). ValueError si le fqdn est
+    invalide ou si le nom de dossier dérivé ne l'est pas (cf.
+    cert_name_for_fqdn). Aucune fuite des domaines hub : le SAN porte
+    exactement le fqdn demandé. Retourne {cn, issued_at, expires_at}
+    (datetimes UTC, lecture du cert).
+    """
+    name = cert_name_for_fqdn(fqdn)
+    host = (fqdn or "").strip().lower().rstrip(".")
+    root = Path(certs_root) if certs_root is not None else None
+    crt_path, _ = _server_paths(name, root)
+    if crt_path.exists():
+        return _cert_info(crt_path)
+    create_server_cert(name=name, cn=host, san=[host], certs_root=root)
+    return _cert_info(crt_path)
 
 
 def info() -> None:
