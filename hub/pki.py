@@ -130,7 +130,7 @@ def create_server_cert(
         force: régénère même si le cert existe déjà.
         cn: Common Name explicite. Par défaut le 1er domaine de PKI_CERT_DOMAINS.
         san: SAN explicite (liste de DNS/IP). Par défaut PKI_CERT_DOMAINS + hub_host.
-            Permet de générer un cert pour un domaine précis (ex: PhiliaNG) sans
+            Permet de générer un cert pour un domaine précis (ex. un domaine public externe) sans
             fuiter les domaines hub.
     """
     ca_crt_path, ca_key_path = _ca_paths()
