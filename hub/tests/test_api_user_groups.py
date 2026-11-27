@@ -153,6 +153,28 @@ class TestUserGroups:
         assert any(s[1] == "groups_updated" for s in sent)
 
 
+    @pytest.mark.asyncio
+    async def test_rights_change_and_delete_notify_members(self, client, async_session, admin_user, test_user, monkeypatch):
+        """Spec §13 : droits hérités modifiés ou groupe supprimé → un événement
+        user_tags_changed par membre (rafraîchissement immédiat du jeton)."""
+        from app.routes import user_groups as module
+        other = await _second_user(async_session)
+        sent = []
+        monkeypatch.setattr(module, "notify_event",
+                            lambda kind, payload=None: sent.append((kind, (payload or {}).get("action"), (payload or {}).get("user_id"))))
+        headers = _make_admin_headers(admin_user)
+        await _droit(client, admin_user)
+        await client.post("/api/user-groups", json={
+            "name": "G", "slug": "g", "rights": {"role-exemple": ["saisie"]}}, headers=headers)
+        await client.put("/api/user-groups/g/members", json={"user_ids": [test_user.id, other.id]}, headers=headers)
+        sent.clear()
+        await client.patch("/api/user-groups/g", json={"rights": {}}, headers=headers)
+        assert sorted(s[2] for s in sent if s[1] == "user_tags_changed") == sorted([test_user.id, other.id])
+        sent.clear()
+        await client.delete("/api/user-groups/g", headers=headers)
+        assert sorted(s[2] for s in sent if s[1] == "user_tags_changed") == sorted([test_user.id, other.id])
+
+
 async def _second_user(async_session):
     from app.auth import get_password_hash
     from app.models import User

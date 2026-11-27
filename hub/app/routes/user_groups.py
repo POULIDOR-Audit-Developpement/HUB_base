@@ -95,6 +95,28 @@ async def _member_count(db: AsyncSession, group_id: int) -> int:
     return int(result.scalar_one())
 
 
+async def _member_users(db: AsyncSession, group_id: int) -> list[tuple[int, str]]:
+    """Membres d'un groupe : [(user_id, username)], tri par identifiant."""
+    result = await db.execute(
+        select(UserGroupMember.user_id, User.username)
+        .join(User, User.id == UserGroupMember.user_id)
+        .where(UserGroupMember.group_id == group_id)
+        .order_by(UserGroupMember.user_id)
+    )
+    return [(row[0], row[1]) for row in result.all()]
+
+
+def _notify_members(members: list[tuple[int, str]]) -> None:
+    """Un événement par membre : son jeton porte les droits hérités, il doit
+    le rafraîchir (spec §13)."""
+    for user_id, username in members:
+        notify_event("tags_updated", {
+            "action": "user_tags_changed",
+            "user_id": user_id,
+            "username": username,
+        })
+
+
 async def _build_response(db: AsyncSession, group: UserGroup) -> UserGroupResponse:
     return UserGroupResponse(
         id=group.id,
@@ -344,6 +366,10 @@ async def update_user_group(
         added, removed = await _replace_rights(db, group, validated)
         changed.append("droits")
 
+    # Les droits hérités des membres viennent de changer : leur jeton doit être
+    # rafraîchi (un événement par membre, spec §13).
+    members_touched = await _member_users(db, group.id) if (added or removed) else []
+
     details = f"Champs modifiés : {', '.join(changed) or 'aucun'}"
     if added or removed:
         parts = []
@@ -357,6 +383,7 @@ async def update_user_group(
     await db.refresh(group)
 
     notify_event("tags_updated", {"action": "groups_updated", "slug": group.slug})
+    _notify_members(members_touched)
 
     return await _build_response(db, group)
 
@@ -369,17 +396,18 @@ async def delete_user_group(
     admin: User = Depends(get_current_admin),
 ):
     group = await _get_group_or_404(db, slug)
-    members = await _member_count(db, group.id)
+    members = await _member_users(db, group.id)
 
     # Audit avant la suppression (les cascades partent avec le groupe).
     await log_action(
         db, admin.id, "group_delete", target=group.slug,
-        details=f"{members} membre(s) perdent les droits hérités", request=request,
+        details=f"{len(members)} membre(s) perdent les droits hérités", request=request,
     )
     await db.delete(group)
     await db.commit()
 
     notify_event("tags_updated", {"action": "groups_updated", "slug": slug})
+    _notify_members(members)
 
 
 @router.put("/{slug}/members", response_model=UserGroupMembersResult)
