@@ -328,10 +328,16 @@ function _stateBannerHTML(slug) {
     return '<div id="state-banner-' + slug + '">' + inner + '</div>';
 }
 
-// Re-rend le bandeau d'état d'une carte (slot #state-banner-<slug>).
+// Re-rend le bandeau d'état d'une carte (slot #state-banner-<slug>) et
+// resynchronise la version du footer : le bandeau MAJ arrive ASYNC (vague
+// checkAllUpdates après le rendu) — sans cette synchro, la version resterait
+// visible en doublon avec les versions du bandeau. Un slot réservé caché
+// (placeholder v0.0.0, sans data-real) ne doit jamais devenir visible.
 function renderStateBanner(slug) {
     var slot = document.getElementById('state-banner-' + slug);
     if (slot) slot.outerHTML = _stateBannerHTML(slug);
+    var ver = document.getElementById('appver-' + slug);
+    if (ver) ver.style.visibility = (_updateBySlug[slug] || !ver.getAttribute('data-real')) ? 'hidden' : '';
 }
 
 function renderAppCard(app) {
@@ -372,7 +378,7 @@ function renderAppCard(app) {
     var versionSpan = _updateBySlug[slug]
         ? '<span id="appver-' + slug + '" style="visibility:hidden;">v0.0.0·</span>'
         : (version
-            ? '<span id="appver-' + slug + '" title="Version déployée">v' + escapeHtml(version) + '</span><span style="color:#cbd5e1;">·</span>'
+            ? '<span id="appver-' + slug + '" data-real="1" title="Version déployée">v' + escapeHtml(version) + '</span><span style="color:#cbd5e1;">·</span>'
             : '<span id="appver-' + slug + '" style="visibility:hidden;">v0.0.0·</span>');
 
     // Bandeau d'état (activité > MAJ > vide) — rendu depuis les caches module,
