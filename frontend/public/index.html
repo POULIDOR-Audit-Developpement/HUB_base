@@ -4038,6 +4038,12 @@
                 </div><!-- /cpw-pane-pwd -->
                 <div class="tab-pane fade" id="cpw-pane-totp" role="tabpanel">
                     <div class="cpw-body">
+                        <div class="alert alert-info py-2 small mb-3">
+                            L'authentification par token lie votre compte à une application
+                            d'authentification. Une fois activée, votre code d'authentificateur
+                            vous suffira pour réinitialiser votre mot de passe en cas d'oubli,
+                            sans passer par un administrateur.
+                        </div>
                         <div id="totpError" class="alert alert-danger d-none"></div>
                         <div id="totpEnabledBox" class="d-none">
                             <p class="text-success"><i class="bi bi-shield-check me-1"></i>
@@ -4055,6 +4061,8 @@
                             <p class="text-muted">Scannez ce QR code avec votre application
                                 d'authentification (Google Authenticator, FreeOTP, Authy…),
                                 puis saisissez le code à 6 chiffres pour activer.</p>
+                            <div class="form-text">Sans token, la récupération de mot de passe passe
+                                par un code de reset remis par un administrateur.</div>
                             <button type="button" class="btn btn-primary mb-3"
                                     data-action="handleTotpSetup">Activer</button>
                             <div id="totpSetupArea" class="d-none text-center">
