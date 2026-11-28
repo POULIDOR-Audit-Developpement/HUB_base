@@ -217,6 +217,9 @@ var WORKSHOP_LABELS = {
 };
 var _workshopPollTimer = null;
 var _workshopPollErrors = 0;
+// Slug de l'opération atelier suivie — closeWorkshopModal lève l'activité
+// App Santé correspondante même si le timer a déjà été arrêté (succès/échec).
+var _workshopPollSlug = null;
 
 function _renderWorkshopSteps(steps, current, status) {
     var idx = -1;
@@ -255,6 +258,12 @@ function _renderWorkshopBody(slug, operation, payload) {
 
 function closeWorkshopModal() {
     if (_workshopPollTimer) { clearInterval(_workshopPollTimer); _workshopPollTimer = null; }
+    // Fermer le modal est un chemin de sortie de l'opération : lève le bandeau
+    // d'activité de la vignette (apps-health.js) quoi qu'il arrive.
+    if (_workshopPollSlug && typeof window.AppHealthActivity === 'object') {
+        window.AppHealthActivity.clear(_workshopPollSlug);
+        _workshopPollSlug = null;
+    }
     var m = document.getElementById('appsHealthModal');
     if (m) m.remove();
 }
@@ -265,10 +274,15 @@ function openWorkshopModal(slug, operation, operationId) {
     var startedAt = Date.now();
     if (_workshopPollTimer) clearInterval(_workshopPollTimer);
     _workshopPollErrors = 0;
+    // Suivi du slug pour closeWorkshopModal (levée du bandeau App Santé).
+    _workshopPollSlug = slug;
     _workshopPollTimer = setInterval(async function() {
         if (!document.getElementById('appsHealthModal')) {
             clearInterval(_workshopPollTimer);
             _workshopPollTimer = null;
+            // Modal disparu (fermé autrement) : la vignette ne doit pas
+            // garder un bandeau d'activité orphelin.
+            if (typeof window.AppHealthActivity === 'object') window.AppHealthActivity.clear(slug);
             return;
         }
         try {
@@ -280,15 +294,40 @@ function openWorkshopModal(slug, operation, operationId) {
             if (bodyEl) bodyEl.innerHTML = body + '<button class="btn btn-sm btn-secondary" data-action="closeWorkshopModal">Fermer</button>';
             if (cur && (cur.status === 'success' || cur.status === 'failed')) {
                 clearInterval(_workshopPollTimer); _workshopPollTimer = null;
+                // Fin de l'opération : lève le bandeau d'activité de la vignette.
+                if (typeof window.AppHealthActivity === 'object') window.AppHealthActivity.clear(slug);
                 if (typeof loadAppsHealth === 'function') loadAppsHealth();
                 if (cur.status === 'success') {
                     showToast('Atelier', WORKSHOP_LABELS[operation] + ' : succès', 'success');
                 } else {
                     showToast('Atelier', WORKSHOP_LABELS[operation] + ' : échec', 'danger');
                 }
+            } else if (cur) {
+                // Opération en cours : le bandeau d'activité de la vignette App
+                // Santé suit la même progression que le modal (étape courante →
+                // « n/total » + barre ; étape inconnue → sans step/total).
+                if (typeof window.AppHealthActivity === 'object') {
+                    var steps = WORKSHOP_STEPS[operation] || [];
+                    var idx = -1;
+                    for (var i = 0; i < steps.length; i++) {
+                        if (steps[i].key === cur.current_step) { idx = i; break; }
+                    }
+                    var act = { label: (WORKSHOP_LABELS[operation] || 'Atelier') + '…' };
+                    if (idx >= 0) {
+                        act.detail = steps[idx].label;
+                        act.step = idx + 1;
+                        act.total = steps.length;
+                    } else if (cur.current_step) {
+                        act.detail = cur.current_step;
+                    }
+                    window.AppHealthActivity.set(slug, act);
+                }
             }
             if (Date.now() - startedAt > WORKSHOP_MAX_WAIT_MS) {
                 clearInterval(_workshopPollTimer); _workshopPollTimer = null;
+                // Suivi abandonné : lève le bandeau (l'opération continue côté
+                // backend mais n'est plus suivie ici).
+                if (typeof window.AppHealthActivity === 'object') window.AppHealthActivity.clear(slug);
                 showToast('Atelier', 'Suivi interrompu après 20 min — vérifiez le statut manuellement.', 'warning');
             }
         } catch (e) {
@@ -296,6 +335,8 @@ function openWorkshopModal(slug, operation, operationId) {
             if (_workshopPollErrors >= WORKSHOP_POLL_MAX_ERRORS) {
                 clearInterval(_workshopPollTimer);
                 _workshopPollTimer = null;
+                // Suivi arrêté faute de réponses : lève le bandeau.
+                if (typeof window.AppHealthActivity === 'object') window.AppHealthActivity.clear(slug);
                 showToast('Atelier', 'Erreur de suivi : ' + e.message, 'danger');
             }
         }

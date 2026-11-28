@@ -100,6 +100,35 @@ function renderAppsHealthPending(apps) {
 // ciblées SSE (updateAppsHealthCard) sans re-sonder l'API.
 var _healthBySlug = {};
 
+// Caches des bandeaux d'état par carte — le contenu du bandeau est une
+// fonction PURE de ces caches (_stateBannerHTML) : le re-render SSE d'une
+// carte (updateAppsHealthCard) ou le re-sondage complet les restaure donc
+// sans capture DOM fragile.
+var _updateBySlug = {};   // slug -> payload update-check (uniquement si MAJ dispo)
+var _activityBySlug = {}; // slug -> { label, detail?, step?, total? }
+
+// Helper global : l'activité est posée/levée par les fonctions déclencheuses
+// (runAppAction, updateApp/pollDeployStatus, deployBranch) et par le polling
+// du modal atelier (workshop-ui.js, chargé APRÈS ce fichier). Chaque écriture
+// re-rend le bandeau de la carte concernée.
+window.AppHealthActivity = {
+    // Pose l'activité d'un slug (act = {label, detail?, step?, total?}).
+    set: function (slug, act) {
+        _activityBySlug[slug] = act || {};
+        renderStateBanner(slug);
+    },
+    // Lève l'activité d'un slug — tout chemin de sortie d'une opération
+    // doit passer ici (jamais de bandeau bloqué).
+    clear: function (slug) {
+        delete _activityBySlug[slug];
+        renderStateBanner(slug);
+    },
+    // Activité en cours pour un slug (ou null) — garde anti double-clic.
+    get: function (slug) {
+        return _activityBySlug[slug] || null;
+    },
+};
+
 async function renderAppsHealth(data) {
     const summary = data.summary;
     const sumEl = document.getElementById('appsHealthSummary');
@@ -245,6 +274,72 @@ function _cardDot(app) {
         + 'background:' + dot.bg + ';box-shadow:0 0 0 3px ' + dot.halo + ';"></span>';
 }
 
+// Bandeau d'état d'une carte — zone UNIQUE entre corps et panneaux, calculée
+// par priorité depuis les caches : activité en cours > MAJ dispo > rien.
+// Vide : slot caché (display:none) — zéro impact layout, le footer ne wrappe
+// jamais différemment entre le premier rendu et le remplissage des caches.
+function _stateBannerHTML(slug) {
+    var act = _activityBySlug[slug];
+    var up = _updateBySlug[slug];
+    if (!act && !up) {
+        return '<div id="state-banner-' + slug + '" style="display:none;"></div>';
+    }
+    var inner;
+    if (act) {
+        // Bandeau d'activité (bleu) : spinner + libellé + détail optionnel
+        // + progression « n/total » + barre statique (step/total présents seulement).
+        var bar = '';
+        if (act.step != null && act.total) {
+            var pct = Math.round((act.step / act.total) * 100);
+            bar = '<div style="display:flex;align-items:center;gap:6px;margin-top:3px;">'
+                + '<div style="flex:1;height:4px;background:#bfdbfe;border-radius:2px;overflow:hidden;">'
+                + '<div style="width:' + escapeHtml(String(pct)) + '%;height:100%;background:#2563eb;"></div></div>'
+                + '<span style="flex:none;font-size:9px;font-weight:700;color:#1d4ed8;font-variant-numeric:tabular-nums;">'
+                + escapeHtml(String(act.step)) + '/' + escapeHtml(String(act.total)) + '</span></div>';
+        }
+        inner = '<div style="margin:0 9px 6px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:6px 8px;">'
+            + '<div style="display:flex;align-items:center;gap:7px;">'
+            + '<span class="ahc2-spinner" style="flex:none;"></span>'
+            + '<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10.5px;font-weight:700;color:#1d4ed8;">'
+            + escapeHtml(act.label || '') + '</span></div>'
+            + (act.detail
+                ? '<div style="padding-left:19px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:9.5px;color:#3b82f6;">'
+                  + escapeHtml(act.detail) + '</div>'
+                : '')
+            + bar
+            + '</div>';
+    } else {
+        // Bandeau MAJ (ambré) : label + versions (le slot footer version passe
+        // en visibility:hidden) + bouton « Mettre à jour » + lien changelog.
+        inner = '<div style="margin:0 9px 6px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:6px 8px;">'
+            + '<div style="display:flex;align-items:baseline;gap:5px;flex-wrap:wrap;">'
+            + '<span style="font-size:9px;font-weight:700;color:#92400e;text-transform:uppercase;letter-spacing:.4px;">⬆ MAJ DISPONIBLE</span>'
+            + '<span style="font-size:9.5px;font-weight:600;color:#a16207;font-variant-numeric:tabular-nums;">v'
+            + escapeHtml(up.current_version || '?') + ' → v' + escapeHtml(up.latest_version || '?') + '</span></div>'
+            + '<div style="display:flex;align-items:center;gap:8px;margin-top:4px;">'
+            + '<button data-action="updateApp" data-arg1="' + slug + '" '
+            + 'title="Mise à jour : ' + escapeHtml(up.current_version || '?') + ' → ' + escapeHtml(up.latest_version || '?') + '" '
+            + 'style="background:#d97706;color:#fff;border:0;border-radius:6px;padding:3px 10px;font-size:10px;'
+            + 'font-weight:700;cursor:pointer;white-space:nowrap;">Mettre à jour</button>'
+            + '<span data-action="showChangelog" data-arg1="' + slug + '" data-arg2="' + escapeHtml(up.current_version || '') + '" '
+            + 'title="Voir le changelog" style="font-size:9.5px;color:#a16207;text-decoration:underline;cursor:pointer;">changelog</span>'
+            + '</div></div>';
+    }
+    return '<div id="state-banner-' + slug + '">' + inner + '</div>';
+}
+
+// Re-rend le bandeau d'état d'une carte (slot #state-banner-<slug>) et
+// resynchronise la version du footer : le bandeau MAJ arrive ASYNC (vague
+// checkAllUpdates après le rendu) — sans cette synchro, la version resterait
+// visible en doublon avec les versions du bandeau. Un slot réservé caché
+// (placeholder v0.0.0, sans data-real) ne doit jamais devenir visible.
+function renderStateBanner(slug) {
+    var slot = document.getElementById('state-banner-' + slug);
+    if (slot) slot.outerHTML = _stateBannerHTML(slug);
+    var ver = document.getElementById('appver-' + slug);
+    if (ver) ver.style.visibility = (_updateBySlug[slug] || !ver.getAttribute('data-real')) ? 'hidden' : '';
+}
+
 function renderAppCard(app) {
     _injectHealthCardStyles();
     var isSystemApp = app.is_system_app === true || app.slug === 'hub';
@@ -277,12 +372,18 @@ function renderAppCard(app) {
 
     // Version courante — slot réservé si inconnue au premier rendu (vague
     // /apps/all) : largeur fixe cachée, la vraie version arrive avec /health.
-    var versionSpan = version
-        ? '<span id="appver-' + slug + '" title="Version déployée">v' + escapeHtml(version) + '</span><span style="color:#cbd5e1;">·</span>'
-        : '<span id="appver-' + slug + '" style="visibility:hidden;">v0.0.0·</span>';
+    // Bandeau MAJ affiché : les versions vivent dans le bandeau, le slot
+    // footer reste réservé (visibility:hidden — PAS display:none) pour ne
+    // jamais changer la composition du footer.
+    var versionSpan = _updateBySlug[slug]
+        ? '<span id="appver-' + slug + '" style="visibility:hidden;">v0.0.0·</span>'
+        : (version
+            ? '<span id="appver-' + slug + '" data-real="1" title="Version déployée">v' + escapeHtml(version) + '</span><span style="color:#cbd5e1;">·</span>'
+            : '<span id="appver-' + slug + '" style="visibility:hidden;">v0.0.0·</span>');
 
-    // Chip « MàJ » compact — conteneur rempli par renderUpdateBadge (check async)
-    var updateBadge = '<span id="update-badge-' + slug + '" style="display:none;"></span>';
+    // Bandeau d'état (activité > MAJ > vide) — rendu depuis les caches module,
+    // inséré entre le corps et les panneaux (voir _stateBannerHTML).
+    var stateBanner = _stateBannerHTML(slug);
 
     // Compteur de conteneurs — slot RÉSERVÉ (placeholder caché de largeur max)
     // tant que le backend ne le fournit pas : la composition du footer est
@@ -351,12 +452,12 @@ function renderAppCard(app) {
             '<div class="ahc2-body" id="appbody-' + slug + '" style="padding:6px 9px 7px;">' +
                 _cardBodyLines(app) +
             '</div>' +
+            stateBanner +
             wsPanel +
             branchPanel +
             '<div class="ahc2-foot" style="margin-top:auto;padding:5px 34px 7px 9px;display:flex;align-items:center;flex-wrap:wrap;font-size:9.5px;color:#94a3b8;gap:4px;">' +
                 systemChip +
                 versionSpan +
-                updateBadge +
                 '<span title="Intégration Hub">' + hubLabel + '</span>' +
                 contSpan +
                 wsChip +
@@ -444,13 +545,20 @@ async function deployBranch(slug) {
     }
     var operation = st.exists ? 'update' : 'create';
     try {
+        // Bandeau d'activité dès le lancement (la création/màj d'atelier peut
+        // prendre plusieurs secondes avant l'ouverture du modal de suivi).
+        AppHealthActivity.set(slug, { label: 'Déploiement de la branche…' });
         var result = (operation === 'update')
             ? await api.updateWorkshop(slug, ref)
             : await api.createWorkshop(slug, ref);
         var panel = document.getElementById('branch-panel-' + slug);
         if (panel) panel.style.display = 'none';
+        // Le polling du modal atelier prend le relais de l'activité
+        // (workshop-ui.js) — on lève la nôtre AVANT l'ouverture du modal.
+        AppHealthActivity.clear(slug);
         openWorkshopModal(slug, operation, result.operation_id);
     } catch (e) {
+        AppHealthActivity.clear(slug);
         showToast('Atelier', e.message, 'danger');
     }
 }
@@ -467,6 +575,9 @@ var STEP_LABELS = {
     health: 'Vérification santé',
     done: 'Terminé'
 };
+// Ordre fixe du pipeline deploy — alimente la progression « n/total » + la
+// barre du bandeau d'activité (étape hors ordre → pas de step/total).
+var _DEPLOY_STEP_ORDER = ['clone', 'env', 'build', 'up', 'health'];
 
 function pollDeployStatus(slug, deploymentId) {
     return new Promise(function (resolve) {
@@ -492,7 +603,19 @@ function pollDeployStatus(slug, deploymentId) {
             if (!cur || cur.id !== deploymentId) return;
             if (cur.current_step && cur.current_step !== lastStep) {
                 lastStep = cur.current_step;
-                showToast('Mise à jour', slug + ' — ' + (STEP_LABELS[cur.current_step] || cur.current_step), 'info');
+                var stepLabel = STEP_LABELS[cur.current_step] || cur.current_step;
+                showToast('Mise à jour', slug + ' — ' + stepLabel, 'info');
+                // Le bandeau suit l'étape courante : progression « n/5 » + barre
+                // seulement pour une étape connue du pipeline (idx < 0 → sans
+                // step/total). PAS de clear ici : le finally de updateApp est
+                // la source unique de nettoyage (succès, échec, timeout).
+                var act = { label: 'Mise à jour — ' + stepLabel };
+                var idx = _DEPLOY_STEP_ORDER.indexOf(cur.current_step);
+                if (idx >= 0) {
+                    act.step = idx + 1;
+                    act.total = _DEPLOY_STEP_ORDER.length;
+                }
+                AppHealthActivity.set(slug, act);
             }
             if (cur.status === 'success') {
                 clearInterval(timer);
@@ -510,13 +633,16 @@ function pollDeployStatus(slug, deploymentId) {
 }
 
 async function updateApp(slug) {
-    var btn = document.getElementById('updateBtn_' + slug);
-    if (btn && btn.disabled) return; // anti double-clic
+    // Anti double-clic : une activité déjà posée sur ce slug (action ou MAJ en
+    // cours) suffit — l'ancien bouton « Mettre à jour » n'est plus rendu.
+    if (AppHealthActivity.get(slug)) return;
     if (!confirm('Mettre à jour ' + slug + " ? L'application va être mise à jour, reconstruite puis redémarrée.")) return;
-    if (btn) btn.disabled = true;
     try {
         var res = await api.deployApp(slug); // 201 ; 400/409/422 → throw (message = detail)
         showToast('Mise à jour', 'Déploiement #' + res.deployment_id + ' lancé pour ' + slug, 'info');
+        // Bandeau d'activité posé après le lancement ; pollDeployStatus le met
+        // à jour à chaque changement d'étape (libellé + progression « n/5 »).
+        AppHealthActivity.set(slug, { label: 'Mise à jour…' });
         await pollDeployStatus(slug, res.deployment_id);
     } catch (e) {
         // api.request jette sur tout non-2xx sans exposer le statut ni le body.
@@ -537,9 +663,9 @@ async function updateApp(slug) {
         }
         showToast('Mise à jour', msg, 'danger');
     } finally {
-        // En succès la vue est re-rendue (boutons neufs) ; en échec on réactive l'existant.
-        var b = document.getElementById('updateBtn_' + slug);
-        if (b) b.disabled = false;
+        // Source UNIQUE de nettoyage du bandeau : pollDeployStatus ne clear
+        // jamais lui-même — succès, échec ou timeout, il disparaît ici.
+        AppHealthActivity.clear(slug);
     }
 }
 
@@ -605,7 +731,7 @@ async function socleCheck(slug) {
 
 // ─── Actions runtime unifiées (start / stop / restart) ─────────────────
 // Un seul point d'entrée runAppAction(slug, action) : confirmations, état
-// « occupé » (spinner sur ⋯ + carte atténuée + ligne « Action… »), toast
+// « occupé » (spinner sur ⋯ + carte atténuée + bandeau d'activité), toast
 // résultat PAR CONTENEUR (contrat containers: [{name, ok, state}]), puis
 // re-sonde immédiate + confirmation à +5 s. L'anti-course _healthRenderSeq
 // de loadAppsHealth fait foi sur les re-rendus concurrents.
@@ -631,20 +757,6 @@ var _RUN_ACTIONS = {
 function _cssEscape(s) {
     if (window.CSS && CSS.escape) return CSS.escape(s);
     return String(s).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-}
-
-// Ligne « Action… » temporaire dans le corps de la carte (tant que le statut
-// n'a pas basculé — le re-rendu du sondage la fait disparaître).
-function _setCardActionLine(slug, text) {
-    var body = document.getElementById('appbody-' + slug);
-    if (!body) return null;
-    var line = document.createElement('div');
-    line.id = 'action-line-' + slug;
-    line.style.cssText = 'display:flex;justify-content:space-between;gap:6px;font-size:10.5px;color:#475569;padding:1.5px 0;';
-    line.innerHTML = '<span style="color:#94a3b8;flex:none;">Action</span>'
-        + '<span style="font-weight:600;color:#d97706;font-variant-numeric:tabular-nums;">' + escapeHtml(text) + '</span>';
-    body.appendChild(line);
-    return line;
 }
 
 // Toast de résultat : PAR CONTENEUR si la réponse porte `containers`,
@@ -677,14 +789,17 @@ async function runAppAction(slug, action) {
     var btn = document.getElementById('moreBtn_' + slug);
     if (btn && btn.classList.contains('loading')) return; // anti double-clic
     if (spec.confirm && !spec.confirm(slug)) return;
+    // Bandeau d'activité sur la carte : visible immédiatement après confirm,
+    // avant même le premier retour réseau (remplace l'ancienne ligne « Action… »).
+    AppHealthActivity.set(slug, { label: spec.label + '…' });
     _closeAllHealthMenus();
 
     // État « occupé » : spinner sur le bouton ⋯ (rotation seule — indicateur
-    // fonctionnel), carte légèrement atténuée, ligne « Action… » dans le corps.
+    // fonctionnel), carte légèrement atténuée ; le bandeau d'activité est
+    // déjà posé ci-dessus (re-rendu par les caches, survit aux re-rendus SSE).
     var col = document.querySelector('#appsHealthGrid > [data-slug="' + _cssEscape(slug) + '"]');
     if (btn) { btn.classList.add('loading'); btn.innerHTML = '<span class="ahc2-spinner"></span>'; btn.title = 'Action en cours'; }
     if (col) col.style.opacity = '.75';
-    var line = _setCardActionLine(slug, spec.label + '…');
 
     try {
         var result = await api[spec.api](slug);
@@ -699,11 +814,13 @@ async function runAppAction(slug, action) {
         // Erreur réseau / refus API : toast danger avec le message renvoyé.
         showToast('Erreur', (error && error.message) || 'Erreur inconnue', 'danger');
     } finally {
+        // Bandeau levé EN PREMIER : tout chemin de sortie doit le faire
+        // disparaître, avant la restauration du bouton.
+        AppHealthActivity.clear(slug);
         // En succès le re-sonde re-rend la grille (carte neuve) ; en échec on
         // restaure le bouton pour ne pas laisser la carte bloquée « occupée ».
         if (btn) { btn.classList.remove('loading'); btn.innerHTML = '⋯'; btn.title = 'Actions'; }
         if (col) col.style.opacity = '';
-        if (line) line.remove();
     }
 }
 
@@ -722,34 +839,32 @@ async function showLogs(slug) {
 
 // ─── Update check + Changelog ─────────────────────────────────────────
 
+// Check des mises à jour — pool de concurrence 5 (séquentiel, le badge
+// n'apparaissait que très tard sur un parc complet). MAJ dispo + repo
+// configuré → cache ; sinon purge du cache (une MAJ disparue ne doit pas
+// laisser de bandeau fantôme). Silencieux sur erreur : cache inchangé
+// (le check reste non-bloquant), le bandeau n'est pas re-rendu.
 async function checkAllUpdates(apps) {
-    for (var i = 0; i < apps.length; i++) {
-        try {
-            var update = await api.checkUpdate(apps[i].slug);
-            if (update.update_available && update.repo_configured) {
-                renderUpdateBadge(apps[i].slug, update);
+    var next = 0;
+    async function worker() {
+        while (next < apps.length) {
+            var app = apps[next++];
+            try {
+                var update = await api.checkUpdate(app.slug);
+                if (update.update_available && update.repo_configured) {
+                    _updateBySlug[app.slug] = update;
+                } else {
+                    delete _updateBySlug[app.slug];
+                }
+                renderStateBanner(app.slug);
+            } catch (e) {
+                // Silencieux — le check de mise a jour est non-bloquant
             }
-        } catch (e) {
-            // Silencieux — le check de mise a jour est non-bloquant
         }
     }
-}
-
-function renderUpdateBadge(slug, update) {
-    var badge = document.getElementById('update-badge-' + slug);
-    if (!badge) return;
-    // Chip compact cliquable (changelog) — remplace la version courante dans le
-    // footer (l'info « d'où l'on part » est dans le title et le modal changelog).
-    var ver = document.getElementById('appver-' + slug);
-    if (ver) ver.style.display = 'none';
-    badge.style.display = '';
-    badge.innerHTML =
-        '<button data-action="showChangelog" data-arg1="' + slug + '" data-arg2="' + escapeHtml(update.current_version || '') + '" '
-        + 'title="Mise à jour disponible : ' + escapeHtml(update.current_version || '?') + ' → ' + escapeHtml(update.latest_version || '?') + ' — voir le changelog" '
-        + 'style="display:inline-block;font-size:8.5px;font-weight:700;color:#92400e;background:#fef3c7;border:0;'
-        + 'border-radius:4px;padding:1px 5px;cursor:pointer;">'
-        + 'MàJ ' + escapeHtml(update.current_version || '?') + '→' + escapeHtml(update.latest_version || '?')
-        + '</button>';
+    var workers = [];
+    for (var w = 0; w < 5 && w < apps.length; w++) workers.push(worker());
+    await Promise.all(workers);
 }
 
 async function showChangelog(slug, currentVersion) {
@@ -1073,7 +1188,9 @@ function updateAppsHealthCard(slug, healthItem) {
     }
 
     // États à préserver (le re-render d'une carte les recrée fermés/vides) :
-    // panneaux branch/atelier, chip MàJ, version masquée par le chip, data-ws.
+    // panneaux branch/atelier, chip atelier, data-ws. Le bandeau d'état
+    // (MAJ/activité) n'a PAS besoin de capture : renderAppCard le recrée
+    // depuis les caches _updateBySlug/_activityBySlug.
     // visibility fait partie de l'état : les slots réservés (placeholders
     // cachés) sont différenciés des chips réellement remplis.
     function _capture(id) {
@@ -1082,7 +1199,6 @@ function updateAppsHealthCard(slug, healthItem) {
     }
     var branchState = _capture('branch-panel-' + slug);
     var wsState = _capture('workshop-panel-' + slug);
-    var badgeState = _capture('update-badge-' + slug);
     var wsChipState = _capture('ws-chip-' + slug);
     var wsAttr = col.getAttribute('data-ws');
 
@@ -1100,11 +1216,6 @@ function updateAppsHealthCard(slug, healthItem) {
     }
     _restore('branch-panel-' + slug, branchState);
     _restore('workshop-panel-' + slug, wsState);
-    if (badgeState && badgeState.html) {
-        _restore('update-badge-' + slug, badgeState);
-        var ver = document.getElementById('appver-' + slug);
-        if (ver) ver.style.display = 'none';
-    }
     _restore('ws-chip-' + slug, wsChipState);
     newCol.setAttribute('data-ws', wsAttr || '0');
 
