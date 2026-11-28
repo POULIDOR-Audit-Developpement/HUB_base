@@ -894,6 +894,15 @@ async def _op_ship(op_id: int, slug: str) -> None:
             "atelier conservé pour diagnostic."
         ) from None
 
+    # Auto-tag sémantique (spec 2026-11-28) : vX.Y.Z sur le commit déployé
+    # (app_dir est sur main @ ws_commit, VERSION lue = version déployée) —
+    # AVANT le cleanup atelier, try/except log-only, jamais d'impact sur l'op.
+    try:
+        from app.version_tag_service import tag_deployed_app
+        await tag_deployed_app(slug, app_dir, await _github_token())
+    except Exception as e:
+        logger.warning(f"[ship:{slug}] auto-tag échoué (non bloquant) : {e}")
+
     # Succès : suppression atelier (seul down -v légitime du cycle)
     await _step(op_id, "cleanup", f"Suppression atelier « {ws_slug} »")
     compose_env = _ws_compose_env(slug)

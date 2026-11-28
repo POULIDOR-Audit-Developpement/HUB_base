@@ -431,6 +431,14 @@ async def _run_deployment(deployment_id: int, slug: str, session_factory=None) -
                 await _regenerate_routing()
             except Exception:
                 pass
+            # Auto-tag sémantique (spec 2026-11-28) : vX.Y.Z posé + poussé sur
+            # le commit déployé — try/except log-only, jamais d'impact sur le
+            # succès déjà journalisé (pattern du bloc routing ci-dessus).
+            try:
+                from app.version_tag_service import tag_deployed_app
+                await tag_deployed_app(slug, app_dir, token)
+            except Exception as e:
+                logger.warning(f"[deploy:{slug}] auto-tag échoué (non bloquant) : {e}")
         except asyncio.CancelledError:
             await _update_deployment(deployment_id, factory, status="failed",
                                      current_step="annulé", finished_at=_now(),
