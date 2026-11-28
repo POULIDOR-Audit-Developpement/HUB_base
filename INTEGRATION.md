@@ -1,6 +1,6 @@
 # Guide d'Intégration - Hub d'Authentification
 
-> **Version** : 3.113.1
+> **Version** : 3.114.0
 > **Dernière mise à jour** : 28 novembre 2026
 > **Auteur** : Équipe Hub
 

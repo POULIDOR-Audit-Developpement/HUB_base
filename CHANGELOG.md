@@ -5,6 +5,35 @@
 
 ---
 
+## [3.114.0] - 28 novembre 2026
+
+### 📣 Pour les utilisateurs
+- **Amélioré** : la fenêtre « Récupération du mot de passe » s'ouvre désormais directement sur l'onglet **Code de reset** (le code remis par un administrateur), qui est la voie qui fonctionne pour tout le monde.
+- **Clarifié** : l'onglet TOTP est renommé **« Code TOTP (si activé) »** avec une aide explicite — ce code n'existe que si vous avez activé l'authentification par token ; sinon, utilisez le code de reset.
+- **Ajouté** : une aide contextuelle rappelle, y compris en cas d'erreur de saisie, comment obtenir un code de reset auprès d'un administrateur.
+- **Ajouté** : l'onglet « Authentification par token » (modale « Changer le mot de passe ») explique désormais **à quoi sert l'activation** : réinitialiser soi-même son mot de passe en cas d'oubli, sans passer par un administrateur — et ce que l'on fait sans token.
+
+### ⚡ Clarification de l'auth par token dans la récupération de mot de passe
+- **Récupération (`#recoverModal`)** : ouverture par défaut sur l'onglet « Code de reset »
+  (`showRecoverModal()` → `switchRecoverTab('code')` au lieu de `'totp'` ; classes
+  initiales des onglets **et des panes** alignées — `d-none`/`required` inversés pour un
+  markup auto-cohérent même sans JS). Onglet renommé « Code TOTP (si activé) ».
+- **Aides contextuelles (frontend seul, texte statique — anti-énumération inchangée)** :
+  aide « Réservé aux utilisateurs ayant activé… » sous le champ TOTP, complément
+  « C'est la voie à suivre si vous n'avez jamais activé… » sous le champ code de reset,
+  aide actionnable permanente dans `#recoverVerifyForm` (masquée avec le formulaire à
+  l'étape 2 « Nouveau mot de passe »).
+- **Modale « Changer le mot de passe » (`#cpw-pane-totp`)** : encart `alert-info`
+  statique (hors `#totpEnabledBox`/`#totpDisabledBox`, visible dans les deux états)
+  expliquant le rôle du token, + complément « Sans token, la récupération passe par un
+  code de reset remis par un administrateur » à l'état non activé.
+- **Périmètre** : `frontend/public/index.html` + `auth-navigation.js` uniquement —
+  aucun changement backend, aucune révélation d'état TOTP par identifiant avant
+  vérification. Suite hôte : 2242 passed, 1 skipped ; parcours navigateur des deux
+  modales vérifié (défaut d'onglet, bascule, aides, erreur, étape 2).
+
+---
+
 ## [3.113.1] - 28 novembre 2026
 
 ### ⚡ Suite de test verte en conteneur (4 échecs d'environnement corrigés)
