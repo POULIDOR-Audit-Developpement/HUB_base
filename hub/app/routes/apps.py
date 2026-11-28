@@ -1712,6 +1712,16 @@ async def register_app(
                 old_value = existing_app.version
                 existing_app.version = app_data.version
                 updated_fields.append(f"version: {old_value} → {app_data.version}")
+
+            # Backfill opportuniste de git_repo_url depuis le clone local
+            # (hubctl install/update) — ne JAMAIS écraser une URL saisie
+            # manuellement.
+            if not existing_app.git_repo_url:
+                from app.workshop_service import local_repo_origin_url
+                origin = await local_repo_origin_url(app_data.slug)
+                if origin:
+                    existing_app.git_repo_url = origin
+                    updated_fields.append("git_repo_url détectée depuis le dépôt local")
             
             # Mettre à jour la spec OpenAPI si fournie
             if app_data.api_endpoints:
@@ -1993,7 +2003,15 @@ async def register_app(
         approved_by_id=None,  # Système (auto-approbation workshop DEV)
         is_workshop=is_workshop
     )
-    
+
+    # Backfill opportuniste de git_repo_url depuis le clone local
+    if not app.git_repo_url:
+        from app.workshop_service import local_repo_origin_url
+        origin = await local_repo_origin_url(app_data.slug)
+        if origin:
+            app.git_repo_url = origin
+            logger.info(f"🔗 git_repo_url détectée depuis le dépôt local pour '{app_data.slug}'")
+
     # Stocker la spec OpenAPI si fournie (avec filtrage automatique)
     if app_data.api_endpoints:
         filtered_spec, total_ep, filtered_ep = filter_openapi_spec(app_data.api_endpoints)
@@ -3615,6 +3633,34 @@ async def update_app(
         pass
 
     return app
+
+
+@router.post("/sync-git-urls")
+async def sync_git_repo_urls(
+    db: AsyncSession = Depends(get_db),
+    _admin: User = Depends(get_current_admin),
+):
+    """Backfill git_repo_url des apps SANS URL, depuis leur clone local.
+
+    Complément de l'auto-détection au register/déploiement : remplit le parc
+    existant d'un coup. Jamais d'écrasement : seules les apps sans
+    git_repo_url sont traitées.
+    """
+    from app.workshop_service import local_repo_origin_url
+
+    result = await db.execute(
+        select(Application).where(Application.git_repo_url.is_(None))
+    )
+    apps = result.scalars().all()
+    filled: list[str] = []
+    for app_row in apps:
+        origin = await local_repo_origin_url(app_row.slug)
+        if origin:
+            app_row.git_repo_url = origin
+            filled.append(app_row.slug)
+    if filled:
+        await db.commit()
+    return {"checked": len(apps), "filled": len(filled), "slugs": filled}
 
 
 @router.delete("/{app_id}", status_code=status.HTTP_204_NO_CONTENT)

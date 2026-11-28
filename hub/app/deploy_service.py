@@ -307,6 +307,18 @@ async def _run_deployment(deployment_id: int, slug: str, session_factory=None) -
                     select(Application).where(Application.slug == slug)
                 )
                 app = result.scalar_one()
+                # Backfill opportuniste : URL absente en DB mais clone local
+                # connu (hubctl). Import local : cycle deploy→workshop interdit.
+                if not app.git_repo_url:
+                    from app.workshop_service import local_repo_origin_url
+                    origin = await local_repo_origin_url(slug)
+                    if origin:
+                        app.git_repo_url = origin
+                        try:
+                            await db.commit()
+                        except Exception:
+                            await db.rollback()
+                        logger.info(f"🔗 git_repo_url détectée depuis le dépôt local pour '{slug}'")
                 # Normalisation SSH→HTTPS (défense) : des apps plus anciennes
                 # peuvent avoir une URL scp-like en DB — le clone tourne sans
                 # binaire ssh (bug 2026-10-03).

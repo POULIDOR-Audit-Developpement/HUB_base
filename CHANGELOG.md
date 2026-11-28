@@ -5,6 +5,45 @@
 
 ---
 
+## [3.113.0] - 28 novembre 2026
+
+### 📣 Pour les utilisateurs
+- **Ajouté** : les infos de mise à jour et le changelog d'une application s'affichent maintenant **automatiquement** — quand l'app a été installée via `hubctl`, le Hub déduit tout seul l'adresse de son dépôt depuis le clone local : plus besoin de la saisir à la main pour voir les bandeaux « MAJ DISPONIBLE » et lire le changelog.
+- **Ajouté** : une action admin de **synchronisation en masse** (`POST /api/apps/sync-git-urls`) pour activer d'un coup les infos de mise à jour de toutes les applications déjà installées qui n'avaient pas d'adresse de dépôt renseignée.
+- **Amélioré** : le **déploiement d'une app depuis l'interface** fonctionne même si l'adresse du dépôt n'a jamais été saisie, dès que l'app existe en local.
+- Rassurez-vous : une adresse de dépôt saisie manuellement n'est **jamais** écrasée par la détection automatique.
+
+### ⚡ Backfill automatique de git_repo_url (update-check/changelog sans saisie)
+
+- **Helper `local_repo_origin_url(slug)`** (`workshop_service.py`, après `_git_state`) :
+  lit `git remote get-url origin` du clone local (résolution slug→dossier via
+  `_app_dir`/`.env APP_SLUG`), normalise SSH scp-like / `ssh://` → HTTPS via
+  `normalize_github_url` ; retourne `None` silencieusement si pas de repo, pas
+  de remote ou binaire git absent (jamais d'erreur bloquante).
+- **Backfill opportuniste au register** (`routes/apps.py`) : branche « app
+  existante » (après le bloc version, champ ajouté à `updated_fields` → audit)
+  et branche « création » (avant `db.add`) ; gardes `if not …git_repo_url` —
+  une URL saisie manuellement est **jamais écrasée**.
+- **Backfill au déploiement** (`deploy_service.py`, avant
+  `repo_url = normalize_github_url(...)`) : un premier déploiement UI fonctionne
+  sans saisie préalable quand le clone local existe ; import local (cycle
+  deploy→workshop interdit au niveau module).
+- **Route admin `POST /api/apps/sync-git-urls`** : backfill en masse des apps
+  SANS URL → `{"checked", "filled", "slugs"}` ; commit uniquement si remplissages ;
+  dép `get_current_admin`.
+- **Tests** : `hub/tests/test_git_repo_backfill.py` (10 tests) — helper
+  (HTTPS, scp-like→HTTPS, non-GitHub conservé tel quel, pas de repo, résolution
+  `.env APP_SLUG`) + API (backfill création, préservation URL manuelle via
+  re-register idempotent SA propriétaire, no-op sans clone, bulk
+  fills-missing-only et sans clones). Suite complète en conteneur : **2166
+  passed** ; les 4 échecs restants sont pré-existants sur `main` (prouvé :
+  nginx guard ×2, TOTP, workshop overrides — racine user/env de test).
+- **Inchangé** : update-check/changelog/releases/diff restent servis par l'API
+  GitHub (PAT AppSetting `github_token`), `hubctl update` inchangé, aucune
+  migration BDD, frontend inchangé.
+
+---
+
 ## [3.112.0] - 28 novembre 2026
 
 ### 📣 Pour les utilisateurs
