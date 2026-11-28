@@ -6,6 +6,7 @@ Apps Health Dashboard — monitoring et actions admin sur les apps enregistrees.
 """
 import time
 import logging
+import re
 import anyio
 from typing import Optional, List
 
@@ -118,6 +119,12 @@ class UpdateCheckResponse(BaseModel):
     release_url: Optional[str] = None
     published_at: Optional[str] = None
     repo_configured: bool = False
+    # Provenance de latest_version : "release" (releases/latest), "tag"
+    # (retombée sur le dernier tag semver du repo) ou None (aucun des deux).
+    source: Optional[str] = None
+    # Instance atelier : pas une candidate MAJ (elle suit la branche du
+    # parent via updateWorkshop) — réponse immédiate, aucun appel GitHub.
+    is_workshop: bool = False
 
 
 class ChangelogResponse(BaseModel):
@@ -636,6 +643,35 @@ async def get_app_logs(
 
 # ─── GitHub update check + changelog ──────────────────────────────────
 
+_SEMVER_TAG_RE = re.compile(r"^\d+\.\d+\.\d+([\-+.].*)?$")
+
+
+def latest_semver_tag(tag_names: List[str]) -> Optional[str]:
+    """Dernier tag semver d'une liste de noms de tags GitHub (pur, sans I/O).
+
+    Les repos du parc publient des TAGS, pas des releases — parfois non
+    semantiques (ex. backup/pre-rollback-mcp-20261025). Filtre apres strip
+    du prefixe « v » par ^\\d+\\.\\d+\\.\\d+([\\-+.].*)?$, maximum par
+    packaging.version.parse. Un tag matchant la regex mais non parseable
+    (ex. 1.2.3+) est ecarte : jamais propose comme latest_version.
+    Retourne None si aucun tag semver exploitable.
+    """
+    from packaging.version import parse as vparse
+
+    candidates = []
+    for name in tag_names:
+        tag = (name or "").lstrip("v")
+        if not tag or not _SEMVER_TAG_RE.match(tag):
+            continue
+        try:
+            candidates.append((vparse(tag), tag))
+        except Exception:
+            continue
+    if not candidates:
+        return None
+    return max(candidates, key=lambda pair: pair[0])[1]
+
+
 @router.get("/{slug}/update-check", response_model=UpdateCheckResponse)
 async def check_update(
     slug: str,
@@ -643,6 +679,17 @@ async def check_update(
     db: AsyncSession = Depends(get_db),
 ):
     app = await _get_app_or_404(db, slug)
+
+    # Atelier : pas une candidate MAJ (elle suit la branche du parent via
+    # updateWorkshop, pas les versions GitHub) -> reponse immediate, aucun
+    # appel GitHub (ni probe).
+    if app.is_workshop:
+        return UpdateCheckResponse(
+            update_available=False,
+            repo_configured=False,
+            is_workshop=True,
+        )
+
     parsed = parse_github_url(app.git_repo_url)
     if not parsed:
         return UpdateCheckResponse(update_available=False, repo_configured=False)
@@ -652,19 +699,28 @@ async def check_update(
     # Recuperer la version actuelle via un probe rapide
     current_version = await _quick_probe_version(app)
 
-    # Interroger la derniere release GitHub
+    release_url: Optional[str] = None
+    published_at: Optional[str] = None
     release, _ = await fetch_github_json(
         f"https://api.github.com/repos/{owner}/{repo}/releases/latest", db
     )
-    if not release:
-        return UpdateCheckResponse(
-            update_available=False,
-            current_version=current_version,
-            repo_configured=True,
+    if release:
+        latest_version = (release.get("tag_name") or "").lstrip("v") \
+            or release.get("name", "").lstrip("v") or None
+        source = "release"
+        release_url = release.get("html_url")
+        published_at = release.get("published_at")
+    else:
+        # Pas de release GitHub (cas du parc : les repos publient des tags).
+        # Retombee sur le dernier tag semver du repo. Un 403 rate-limit ou
+        # une erreur reseau ne sont PAS traites comme « repo non configure » :
+        # repo_configured reste True, latest_version/source a None.
+        data, _ = await fetch_github_json(
+            f"https://api.github.com/repos/{owner}/{repo}/tags?per_page=100", db
         )
-
-    latest_tag = (release.get("tag_name") or "").lstrip("v")
-    latest_version = latest_tag or release.get("name", "").lstrip("v")
+        tag_names = [t.get("name", "") for t in data] if isinstance(data, list) else []
+        latest_version = latest_semver_tag(tag_names)
+        source = "tag" if latest_version else None
 
     update_available = False
     if current_version and latest_version:
@@ -677,10 +733,11 @@ async def check_update(
     return UpdateCheckResponse(
         update_available=update_available,
         current_version=current_version,
-        latest_version=latest_version or None,
-        release_url=release.get("html_url"),
-        published_at=release.get("published_at"),
+        latest_version=latest_version,
+        release_url=release_url,
+        published_at=published_at,
         repo_configured=True,
+        source=source,
     )
 
 

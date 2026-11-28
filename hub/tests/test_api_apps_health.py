@@ -763,3 +763,154 @@ async def test_diff_no_repo_configured(client, admin_token, test_app):
     )
     data = resp.json()
     assert data["ok"] is False
+
+
+# ─── Tests update-check (GitHub API : fallback tags + ateliers) ────────
+
+async def test_update_check_gh_tags_fallback_latest_semver(client, admin_token, async_session):
+    """Pas de release GitHub (cas du parc) : retombe sur le dernier tag semver."""
+    from unittest.mock import AsyncMock
+    await _create_github_app(async_session)
+
+    mock_tags = [
+        {"name": "backup/x"},   # non semantique : jamais propose
+        {"name": "v1.4.0"},
+        {"name": "v1.2.0"},
+    ]
+
+    async def fake_fetch(url, db=None):
+        if url.endswith("/releases/latest"):
+            return None, 404  # aucun repo du parc n'a de release
+        if "/tags?" in url:
+            return mock_tags, 200
+        return None, 0
+
+    with patch.object(apps_health, "fetch_github_json", AsyncMock(side_effect=fake_fetch)), \
+         patch.object(apps_health, "_quick_probe_version", AsyncMock(return_value="1.2.0")):
+        resp = await client.get(
+            "/api/apps/gh-app/update-check",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+    data = resp.json()
+    assert data["repo_configured"] is True
+    assert data["latest_version"] == "1.4.0"
+    assert data["source"] == "tag"
+    assert data["update_available"] is True   # 1.4.0 > 1.2.0 (probe mocke)
+    assert data["release_url"] is None
+    assert data["published_at"] is None
+
+
+async def test_update_check_gh_tags_no_semver_returns_none(client, admin_token, async_session):
+    """Aucun tag semver (backup/*, nightly) : latest_version=None, source=None."""
+    from unittest.mock import AsyncMock
+    await _create_github_app(async_session)
+
+    mock_tags = [
+        {"name": "backup/pre-rollback-mcp-20261025"},
+        {"name": "nightly"},
+    ]
+
+    async def fake_fetch(url, db=None):
+        if url.endswith("/releases/latest"):
+            return None, 404
+        if "/tags?" in url:
+            return mock_tags, 200
+        return None, 0
+
+    with patch.object(apps_health, "fetch_github_json", AsyncMock(side_effect=fake_fetch)), \
+         patch.object(apps_health, "_quick_probe_version", AsyncMock(return_value="1.2.0")):
+        resp = await client.get(
+            "/api/apps/gh-app/update-check",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+    data = resp.json()
+    assert data["repo_configured"] is True   # repo configure, mais rien de comparable
+    assert data["latest_version"] is None
+    assert data["source"] is None
+    assert data["update_available"] is False
+
+
+async def test_update_check_gh_tags_release_200_source_release(client, admin_token, async_session):
+    """Release 200 : source='release', comportement historique inchange."""
+    from unittest.mock import AsyncMock
+    await _create_github_app(async_session)
+
+    mock_release = {
+        "tag_name": "v2.0.0",
+        "name": "Release 2.0",
+        "published_at": "2026-11-01T10:00:00Z",
+        "html_url": "https://github.com/test-org/test-repo/releases/tag/v2.0.0",
+    }
+
+    async def fake_fetch(url, db=None):
+        if url.endswith("/releases/latest"):
+            return mock_release, 200
+        return None, 0  # /tags ne doit pas etre appele
+
+    with patch.object(apps_health, "fetch_github_json", AsyncMock(side_effect=fake_fetch)), \
+         patch.object(apps_health, "_quick_probe_version", AsyncMock(return_value="1.9.0")):
+        resp = await client.get(
+            "/api/apps/gh-app/update-check",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+    data = resp.json()
+    assert data["source"] == "release"
+    assert data["latest_version"] == "2.0.0"
+    assert data["update_available"] is True
+    assert data["release_url"] == mock_release["html_url"]
+    assert data["published_at"] == mock_release["published_at"]
+
+
+async def test_update_check_workshop_no_github_call(client, admin_token, async_session):
+    """App atelier (is_workshop=True) : reponse immediate, aucun appel GitHub."""
+    from unittest.mock import AsyncMock
+    from app.models import Application
+    ws_app = Application(
+        name="Workshop App", slug="ws-app",
+        api_url="http://localhost:9998",
+        git_repo_url="https://github.com/test-org/test-repo.git",
+        is_active=True, requires_auth=True,
+        is_workshop=True,
+    )
+    async_session.add(ws_app)
+    await async_session.commit()
+
+    fetch_mock = AsyncMock()
+    probe_mock = AsyncMock(return_value="1.0.0")
+    with patch.object(apps_health, "fetch_github_json", fetch_mock), \
+         patch.object(apps_health, "_quick_probe_version", probe_mock):
+        resp = await client.get(
+            "/api/apps/ws-app/update-check",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+    data = resp.json()
+    assert data["update_available"] is False
+    assert data["repo_configured"] is False
+    assert data["is_workshop"] is True
+    fetch_mock.assert_not_awaited()   # aucun appel GitHub
+    probe_mock.assert_not_awaited()   # reponse immediate (pas de probe)
+
+
+# ─── Tests helper latest_semver_tag (pur, sans I/O) ────────────────────
+
+def test_latest_semver_tag_picks_max_semver():
+    """Compare semver (1.10.0 > 1.9.0) et ignore les tags non semantiques."""
+    assert apps_health.latest_semver_tag(["v1.9.0", "v1.10.0", "backup/x"]) == "1.10.0"
+
+
+def test_latest_semver_tag_none_without_semver():
+    assert apps_health.latest_semver_tag(["backup/pre-rollback-mcp-20261025", "nightly"]) is None
+    assert apps_health.latest_semver_tag([]) is None
+
+
+def test_latest_semver_tag_keeps_prerelease_suffix():
+    assert apps_health.latest_semver_tag(["v2.0.0-rc.1", "v1.9.9"]) == "2.0.0-rc.1"
+
+
+def test_latest_semver_tag_drops_malformed_semverish():
+    """Matche la regex mais pas parseable (1.2.3+) : jamais propose."""
+    assert apps_health.latest_semver_tag(["1.2.3+", "1.2.4"]) == "1.2.4"

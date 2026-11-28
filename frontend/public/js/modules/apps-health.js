@@ -104,7 +104,7 @@ var _healthBySlug = {};
 // fonction PURE de ces caches (_stateBannerHTML) : le re-render SSE d'une
 // carte (updateAppsHealthCard) ou le re-sondage complet les restaure donc
 // sans capture DOM fragile.
-var _updateBySlug = {};   // slug -> payload update-check (uniquement si MAJ dispo)
+var _updateBySlug = {};   // slug -> payload update-check COMPLET (toute réponse valide : avec ou sans MAJ, y compris atelier / repo non configuré)
 var _activityBySlug = {}; // slug -> { label, detail?, step?, total? }
 
 // Helper global : l'activité est posée/levée par les fonctions déclencheuses
@@ -281,7 +281,11 @@ function _cardDot(app) {
 function _stateBannerHTML(slug) {
     var act = _activityBySlug[slug];
     var up = _updateBySlug[slug];
-    if (!act && !up) {
+    // Le cache stocke désormais TOUTE réponse du check (chip GH) : le bandeau
+    // MAJ ne se déclenche que sur update_available — une réponse sans MAJ, un
+    // atelier ou un repo non configuré n'affichent rien.
+    var hasUpd = !!(up && up.update_available);
+    if (!act && !hasUpd) {
         return '<div id="state-banner-' + slug + '" style="display:none;"></div>';
     }
     var inner;
@@ -333,11 +337,62 @@ function _stateBannerHTML(slug) {
 // checkAllUpdates après le rendu) — sans cette synchro, la version resterait
 // visible en doublon avec les versions du bandeau. Un slot réservé caché
 // (placeholder v0.0.0, sans data-real) ne doit jamais devenir visible.
+// Resynchronise aussi le chip GH du footer (même vague async, cf.
+// _ghChipHTML) — le slot bandeau ET le slot chip vivent dans le même cache.
 function renderStateBanner(slug) {
     var slot = document.getElementById('state-banner-' + slug);
     if (slot) slot.outerHTML = _stateBannerHTML(slug);
+    var up = _updateBySlug[slug];
+    var hasUpd = !!(up && up.update_available);
     var ver = document.getElementById('appver-' + slug);
-    if (ver) ver.style.visibility = (_updateBySlug[slug] || !ver.getAttribute('data-real')) ? 'hidden' : '';
+    if (ver) ver.style.visibility = (hasUpd || !ver.getAttribute('data-real')) ? 'hidden' : '';
+    var chip = document.getElementById('gh-chip-' + slug);
+    if (chip) chip.outerHTML = _ghChipHTML(slug);
+}
+
+// Chip « GH … » du footer — version GitHub (release ou dernier tag sémantique,
+// cf. contrat check_update : source "release"|"tag"|null) affichée à côté de
+// la version du parc. Fonction PURE du cache _updateBySlug : rendue par
+// renderAppCard (le chip survit au re-render SSE updateAppsHealthCard) et
+// resynchronisée par renderStateBanner quand le check async complète.
+// 5 états, dans l'ordre :
+//   1. pas de réponse encore       → slot réservé caché « GH v9.9.9 » (zéro
+//                                    saut de layout au premier check) ;
+//   2. atelier (is_workshop)       → slot réservé caché aussi — PAS de chip GH
+//                                    sur une instance atelier (elle suit une
+//                                    branche du parent, pas les versions GitHub) ;
+//   3. repo non configuré          → gris « GH ? » (dépôt git absent — action admin) ;
+//   4. MAJ dispo + version connue  → ambre « GH vX » (le détail vit dans le
+//                                    bandeau ambré, jamais l'un sans l'autre) ;
+//   5. version GitHub connue à jour → vert « GH = » ;
+//      sinon (aucun tag sémantique) → gris « GH ? ».
+function _ghChipHTML(slug) {
+    var u = _updateBySlug[slug];
+    if (!u || u.is_workshop) {
+        return '<span id="gh-chip-' + slug + '" style="visibility:hidden;display:inline-block;">GH v9.9.9</span>';
+    }
+    var fg, bg, text, title;
+    if (!u.repo_configured) {
+        fg = '#64748b'; bg = '#f1f5f9';
+        text = 'GH ?';
+        title = 'Dépôt git non configuré (admin) — détection impossible';
+    } else if (u.update_available && u.latest_version) {
+        fg = '#92400e'; bg = '#fef3c7';
+        text = 'GH v' + escapeHtml(u.latest_version);
+        title = 'GitHub v' + u.latest_version + ' disponible — voir le bandeau ambré';
+    } else if (u.latest_version) {
+        fg = '#166534'; bg = '#dcfce7';
+        text = 'GH =';
+        title = 'À jour : GitHub v' + u.latest_version;
+    } else {
+        fg = '#64748b'; bg = '#f1f5f9';
+        text = 'GH ?';
+        title = 'Aucun tag sémantique trouvé sur le dépôt';
+    }
+    return '<span id="gh-chip-' + slug + '" title="' + escapeHtml(title) + '" '
+        + 'style="display:inline-block;font-size:8.5px;font-weight:700;color:' + fg + ';'
+        + 'background:' + bg + ';border-radius:4px;padding:1px 5px;border:0;cursor:default;">'
+        + text + '</span>';
 }
 
 function renderAppCard(app) {
@@ -375,11 +430,18 @@ function renderAppCard(app) {
     // Bandeau MAJ affiché : les versions vivent dans le bandeau, le slot
     // footer reste réservé (visibility:hidden — PAS display:none) pour ne
     // jamais changer la composition du footer.
-    var versionSpan = _updateBySlug[slug]
+    var hasUpd = !!(_updateBySlug[slug] && _updateBySlug[slug].update_available);
+    var versionSpan = hasUpd
         ? '<span id="appver-' + slug + '" style="visibility:hidden;">v0.0.0·</span>'
         : (version
             ? '<span id="appver-' + slug + '" data-real="1" title="Version déployée">v' + escapeHtml(version) + '</span><span style="color:#cbd5e1;">·</span>'
             : '<span id="appver-' + slug + '" style="visibility:hidden;">v0.0.0·</span>');
+
+    // Chip GH (version GitHub : release ou dernier tag sémantique) — fonction
+    // pure du cache (slot réservé caché avant le premier check), inséré après
+    // la version du parc et avant le label Hub. Survit au re-render SSE :
+    // rendu depuis le cache, jamais capturé depuis le DOM.
+    var ghChip = _ghChipHTML(slug);
 
     // Bandeau d'état (activité > MAJ > vide) — rendu depuis les caches module,
     // inséré entre le corps et les panneaux (voir _stateBannerHTML).
@@ -458,6 +520,7 @@ function renderAppCard(app) {
             '<div class="ahc2-foot" style="margin-top:auto;padding:5px 34px 7px 9px;display:flex;align-items:center;flex-wrap:wrap;font-size:9.5px;color:#94a3b8;gap:4px;">' +
                 systemChip +
                 versionSpan +
+                ghChip +
                 '<span title="Intégration Hub">' + hubLabel + '</span>' +
                 contSpan +
                 wsChip +
@@ -840,10 +903,13 @@ async function showLogs(slug) {
 // ─── Update check + Changelog ─────────────────────────────────────────
 
 // Check des mises à jour — pool de concurrence 5 (séquentiel, le badge
-// n'apparaissait que très tard sur un parc complet). MAJ dispo + repo
-// configuré → cache ; sinon purge du cache (une MAJ disparue ne doit pas
-// laisser de bandeau fantôme). Silencieux sur erreur : cache inchangé
-// (le check reste non-bloquant), le bandeau n'est pas re-rendu.
+// n'apparaissait que très tard sur un parc complet). Toute réponse VALIDE
+// remplace le cache (désormais TOUTE réponse est stockée : avec ou sans MAJ,
+// y compris atelier / repo non configuré — cf. contrat check_update) : le
+// chip GH et le bandeau se rendent depuis ce dernier état connu, et une MAJ
+// disparue n'a plus de fantôme (la nouvelle réponse la remplace, le bandeau
+// repasse à display:none). Erreur réseau/HTTP → cache INCHANGÉ (dernier
+// état connu conservé) et pas de re-rendu — le check reste non-bloquant.
 async function checkAllUpdates(apps) {
     var next = 0;
     async function worker() {
@@ -851,14 +917,14 @@ async function checkAllUpdates(apps) {
             var app = apps[next++];
             try {
                 var update = await api.checkUpdate(app.slug);
-                if (update.update_available && update.repo_configured) {
+                if (update && typeof update === 'object') {
                     _updateBySlug[app.slug] = update;
-                } else {
-                    delete _updateBySlug[app.slug];
+                    renderStateBanner(app.slug);
                 }
-                renderStateBanner(app.slug);
+                // Réponse malformée (null/absente) → dernier état connu conservé.
             } catch (e) {
-                // Silencieux — le check de mise a jour est non-bloquant
+                // Silencieux — le check de mise a jour est non-bloquant,
+                // le cache garde le dernier état connu.
             }
         }
     }
