@@ -4231,11 +4231,11 @@
                         </div>
                         <ul class="nav nav-tabs mb-3" id="recoverTabs">
                             <li class="nav-item">
-                                <button type="button" class="nav-link active" data-recover-tab="totp"
-                                        data-action="switchRecoverTab" data-arg1="totp">Code TOTP</button>
+                                <button type="button" class="nav-link" data-recover-tab="totp"
+                                        data-action="switchRecoverTab" data-arg1="totp">Code TOTP (si activé)</button>
                             </li>
                             <li class="nav-item">
-                                <button type="button" class="nav-link" data-recover-tab="code"
+                                <button type="button" class="nav-link active" data-recover-tab="code"
                                         data-action="switchRecoverTab" data-arg1="code">Code de reset</button>
                             </li>
                         </ul>
@@ -4243,13 +4243,22 @@
                             <label for="recoverCode" class="form-label">Code de l'authentificateur</label>
                             <input type="text" class="form-control" id="recoverCode" inputmode="numeric"
                                    maxlength="8" autocomplete="one-time-code" required>
+                            <div class="form-text">Réservé aux utilisateurs ayant activé l'authentification
+                                par token (via « Changer le mot de passe » → onglet « Authentification par
+                                token »). Si vous ne l'avez jamais activée, utilisez l'onglet
+                                « Code de reset ».</div>
                         </div>
                         <div class="mb-3 d-none" data-recover-pane="code">
                             <label for="recoverResetCodeInput" class="form-label">Code de réinitialisation</label>
                             <input type="text" class="form-control" id="recoverResetCodeInput"
                                    placeholder="XXXX-XXXX" maxlength="16">
                             <div class="form-text">Code à 8 caractères remis par un administrateur.</div>
+                            <div class="form-text">C'est la voie à suivre si vous n'avez jamais activé
+                                l'authentification par token.</div>
                         </div>
+                        <div class="form-text mb-2">Vous n'avez jamais activé l'authentification par
+                            token ? Utilisez l'onglet « Code de reset » : un administrateur peut vous
+                            générer un code.</div>
                         <button type="submit" class="btn btn-primary w-100">Vérifier le code</button>
                     </form>
 
