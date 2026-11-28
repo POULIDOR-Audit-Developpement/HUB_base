@@ -85,6 +85,11 @@ test-docker: ## Tests dans la stack de test isolée (pouly-test, tests copiés v
 	# du repo) — copié sous /code/scripts (docker cp ne crée pas le parent).
 	$(COMPOSE_TEST) exec -T hub-api mkdir -p /code/scripts
 	$(COMPOSE_TEST) cp scripts/purge_orphan_backups.py hub-api:/code/scripts/purge_orphan_backups.py
+	# test_direct_entry_guard lit frontend/nginx{,-ssl}.conf (racine du repo,
+	# hors contexte image ./hub) — copiés sous /code/frontend.
+	$(COMPOSE_TEST) exec -T hub-api mkdir -p /code/frontend
+	$(COMPOSE_TEST) cp frontend/nginx.conf hub-api:/code/frontend/nginx.conf
+	$(COMPOSE_TEST) cp frontend/nginx-ssl.conf hub-api:/code/frontend/nginx-ssl.conf
 	$(COMPOSE_TEST) exec -T hub-api sh -c "cd /code && python -m pytest tests -n $(XDIST_WORKERS_DOCKER)"
 
 # ── OBSERVABILITÉ DB ─────────────────────────────────────────────────────────

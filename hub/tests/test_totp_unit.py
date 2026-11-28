@@ -22,7 +22,12 @@ def test_generate_secret_is_base32():
 
 
 def test_provisioning_uri_contains_issuer_and_account():
-    uri = build_provisioning_uri("JBSWY3DPEHPK3PXP", "alice", "HUB")
+    # Secret base32 de 32 caractères (160 bits) : pyotp >= 2.9 refuse les
+    # secrets < 112 bits après décodage (RFC 4226) — l'image runtime embarque
+    # pyotp 2.12 et l'exemple court historique « JBSWY3DPEHPK3PXP » (80 bits)
+    # y levait ValueError. generate_totp_secret() produit bien 32 caractères :
+    # seule la donnée de test était trop faible.
+    uri = build_provisioning_uri("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", "alice", "HUB")
     assert uri.startswith("otpauth://totp/")
     assert "issuer=HUB" in uri
     assert "alice" in uri

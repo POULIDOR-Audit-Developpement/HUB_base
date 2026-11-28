@@ -69,6 +69,11 @@ async def test_without_marker_the_route_reaches_its_own_guard(client):
 
 
 FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"
+if not FRONTEND_DIR.exists():
+    # Stack de test Docker (`make test-docker`) : contexte de build = ./hub,
+    # les confs frontend n'existent pas dans l'image — le Makefile les copie
+    # vers /code/frontend/ à côté des tests (pattern sync_version.py).
+    FRONTEND_DIR = Path("/code/frontend")
 
 
 @pytest.mark.parametrize("conf", ["nginx.conf", "nginx-ssl.conf"])

@@ -19,7 +19,6 @@ Patterns subprocess/fixtures : cf. test_workshop_service.py (importés).
 """
 import asyncio
 import logging
-import os
 from pathlib import Path
 
 import pytest
@@ -168,16 +167,25 @@ def _warning_msgs(caplog):
 
 def test_overrides_unreadable_warning_and_noop(tmp_path, monkeypatch, caplog):
     """Overrides illisibles (OSError → PermissionError) : warning + {} —
-    jamais de crash, le compose part sans overrides."""
+    jamais de crash, le compose part sans overrides.
+
+    La levée est simulée par monkeypatch ciblé sur le fichier overrides :
+    chmod 000 n'empêche pas root (suite `make test-docker`, uid 0) de lire,
+    et patcher _read_env_file globalement casserait _app_dir (qui lit aussi
+    les .env)."""
     app = _mk_app(tmp_path, monkeypatch, with_ws=True)
     (app / ".workshop.overrides.env").write_text("PHILIA_NG_PORT=5290\n")
-    os.chmod(app / ".workshop.overrides.env", 0o000)
-    try:
-        with caplog.at_level(logging.WARNING, logger="hub.workshop"):
-            assert ws._ws_override_env("wstest") == {}
-        assert any("illisible" in m for m in _warning_msgs(caplog))
-    finally:
-        os.chmod(app / ".workshop.overrides.env", 0o644)  # cleanup tmp_path
+    _original_read = ws._read_env_file
+
+    def _refuse_overrides(path, *args, **kwargs):
+        if Path(path).name == ".workshop.overrides.env":
+            raise PermissionError(13, "Permission denied")
+        return _original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(ws, "_read_env_file", _refuse_overrides)
+    with caplog.at_level(logging.WARNING, logger="hub.workshop"):
+        assert ws._ws_override_env("wstest") == {}
+    assert any("illisible" in m for m in _warning_msgs(caplog))
 
 
 def test_overrides_non_utf8_warning_and_noop(tmp_path, monkeypatch, caplog):
