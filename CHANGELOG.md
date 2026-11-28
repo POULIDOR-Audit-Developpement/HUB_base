@@ -5,6 +5,53 @@
 
 ---
 
+## [3.112.0] - 28 novembre 2026
+
+### 📣 Pour les utilisateurs
+- **Ajouté** : bouton **« Mettre à jour » directement sur les vignettes** de la vue App Santé — quand une mise à jour est disponible, un bandeau ambre « ⬆ MAJ DISPONIBLE · vX → vY » s'affiche sur la carte avec le bouton de mise à jour et le lien vers le changelog ; fini de fouiller le menu ⋯.
+- **Ajouté** : **suivi en direct des actions sur les vignettes** — démarrage, arrêt, redémarrage, mise à jour (avec l'étape en cours, ex. « Build des images 3/5 ») et création/mise à jour/suppression d'atelier s'affichent maintenant sur la carte de l'app concernée, avec une barre de progression quand l'information existe.
+- **Amélioré** : la détection des mises à jour est beaucoup plus rapide (vérification simultanée de toutes les apps au lieu d'une par une).
+- **Corrigé** : plus aucune indication visuelle manquait pendant une mise à jour (l'ancien indicateur visait un bouton supprimé) ; la version affichée sur la carte disparaît proprement quand le bandeau de mise à jour la montre déjà.
+
+### ⚡ Bandeaux d'état sur les vignettes App Santé (MAJ + activité)
+
+- **Zone d'état unique par carte** (`#state-banner-<slug>`, entre corps et footer) :
+  rendu par une fonction pure `_stateBannerHTML(slug)` depuis deux caches module
+  (`_updateBySlug`, `_activityBySlug`) — priorité **activité > MAJ dispo > masqué** ;
+  le re-render SSE ciblé (`updateAppsHealthCard`) restaure les états depuis les
+  caches (suppression de la capture DOM fragile du badge `update-badge-<slug>`).
+- **Bandeau MAJ ambré** (bg `#fffbeb`/bord `#fde68a`) : label `⬆ MAJ DISPONIBLE`,
+  versions `v courant → v cible`, bouton `data-action="updateApp"` + lien
+  `data-action="showChangelog"` ; version du footer masquée en `visibility:hidden`
+  (slot réservé, pas de wrap) via `data-real="1"` + synchronisation dans
+  `renderStateBanner` (le bandeau arrive async après le rendu — fix du doublon).
+- **Bandeau d'activité bleu** (bg `#eff6ff`/bord `#bfdbfe`) : réutilise
+  `.ahc2-spinner` existant (aucune nouvelle animation, cf. PERFORMANCE) ;
+  libellé + détail d'étape + compteur `n/total` + barre statique :
+  - `runAppAction` (start/stop/restart) : pose après confirm, **clear en tête de `finally`** ;
+  - `updateApp`/`pollDeployStatus` : ordre `_DEPLOY_STEP_ORDER = ['clone','env','build','up','health']`
+    (labels `STEP_LABELS`), garde anti double-clic `AppHealthActivity.get(slug)`
+    remplaçant les refs mortes `#updateBtn_<slug>` ; clear uniquement dans le
+    `finally` de `updateApp` (source unique après `await poll`) ;
+  - `deployBranch` : pose avant l'appel, clear avant `openWorkshopModal` + catch ;
+  - atelier (`workshop-ui.js`) : activité posée à chaque tick du polling
+    (`WORKSHOP_STEPS` + `cur.current_step`), clear sur success/failed/timeout
+    20 min/5 erreurs polling/disparition modal/`closeWorkshopModal` via
+    `_workshopPollSlug` ; garde `typeof window.AppHealthActivity === 'object'`.
+- **Helper global** `window.AppHealthActivity {set, clear, get}` (apps-health.js,
+  chargé avant workshop-ui.js) — remplace l'ancienne ligne « Action… »
+  (`_setCardActionLine` supprimée).
+- **Détection MAJ parallélisée** : `checkAllUpdates` passe du séquentiel à un pool
+  de concurrence 5 ; alimente/supprime `_updateBySlug[slug]` puis `renderStateBanner`.
+- **Cache-busting** : tous les assets → `?v=3.112.0` (`sync_version.py`, 51 assets +
+  badge navbar) — critique vu `Cache-Control: max-age=604800` sur les statiques.
+- **Vérification** : 7/7 assertions node (vm) sur le module réel ; build Docker du
+  frontend depuis le worktree ; smoke navigateur 6/6 sur nginx standalone (fichiers
+  cuits réels, CSP stricte active) — bandeaux rendus, priorité, masquage version,
+  clear → `display:none`.
+
+---
+
 ## [3.111.0] - 28 novembre 2026
 
 ### 📣 Pour les utilisateurs
