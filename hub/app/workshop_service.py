@@ -34,6 +34,7 @@ from app.deploy_service import (
     apply_env_values,
     get_apps_dir,
 )
+from app.github_client import normalize_github_url
 from app.models import WorkshopOperation
 
 logger = logging.getLogger("hub.workshop")
@@ -204,6 +205,21 @@ async def _git_state(app_dir: Path) -> dict:
     _, head = await _git_try(app_dir, "rev-parse", "HEAD")
     _, branch = await _git_try(app_dir, "rev-parse", "--abbrev-ref", "HEAD")
     return {"ok": True, "branch": branch or None, "head": head or None}
+
+
+async def local_repo_origin_url(slug: str) -> str | None:
+    """URL HTTPS normalisée du remote origin du clone local de l'app, ou None.
+
+    Backfill opportuniste de `git_repo_url` : le clone APPS/<slug> posé par
+    hubctl (install/update) connaît déjà l'origine — inutile de la faire
+    saisir manuellement pour update-check/changelog. Pas de repo, pas de
+    remote, binaire git absent → None (jamais d'erreur).
+    """
+    app_dir = _app_dir(slug)
+    ok, url = await _git_try(app_dir, "remote", "get-url", "origin")
+    if not ok or not url:
+        return None
+    return normalize_github_url(url)
 
 
 async def _worktree_clean(app_dir: Path) -> bool:
