@@ -5,6 +5,42 @@
 
 ---
 
+## [3.115.0] - 28 novembre 2026
+
+### ⚡ Version GitHub sur les vignettes App Santé (fallback tags) + exclusion des ateliers
+
+- **Diagnostic préalable** : aucune MAJ n'était jamais détectée car aucun repo du
+  parc ne publie de release GitHub (`releases/latest` → 404 avec token valide sur
+  les 11 repos configurés — les repos versionnent par **tags**) et 2 apps du parc
+  n'ont pas de `git_repo_url` (noms omis — garde OSS ; les concernés se
+  reconnaîtront à `GH ?` gris sur leur vignette).
+- **Backend** (`check_update`, apps_health.py) :
+  - fallback **dernier tag sémantique** (`/tags?per_page=100`) quand `releases/latest`
+    ne renvoie rien — helper pur `latest_semver_tag` (regex `^\d+\.\d+\.\d+` après
+    strip `v`, max `packaging.version.parse`, tags malformés écartés, ex.
+    `backup/pre-rollback-mcp-20261025`) ;
+  - `UpdateCheckResponse` : nouveau `source: "release"|"tag"|None` et
+    `is_workshop: bool` ; `latest_version` renseigné **même sans MAJ** (base du
+    chip « à jour ») ;
+  - garde `is_workshop` en tête de route : réponse immédiate, **zéro appel GitHub**
+    ni probe (les ateliers ne sont pas des candidates MAJ).
+- **Frontend** (apps-health.js) :
+  - **chip `GH …` à 3 états** dans le footer des vignettes, après la version du
+    parc : ambre `GH vX` si MAJ disponible (le bandeau ambré complet reste), vert
+    `GH =` si version GitHub connue et ≤ version du parc, gris `GH ?` sinon
+    (title différencié : dépôt non configuré vs aucun tag sémantique) ;
+  - `_updateBySlug` stocke désormais **toute** réponse du check (plus seulement
+    les MAJ) — le chip est rendu depuis le cache par `renderAppCard` (survit au
+    re-render SSE ciblé) et resynchronisé par `renderStateBanner` quand la vague
+    async complète ; slot réservé `visibility:hidden` avant le premier check ;
+  - portes `update_available` ajoutées sur la logique du bandeau/version (le cache
+    élargi ne doit pas déclencher le bandeau sans MAJ).
+- **Tests** : 8 nouveaux tests pytest (4 route + 4 helper, TDD rouge→vert) — suite
+  complète 2250 passed ; harnais vm 19/19 (côté JS) ; smoke navigateur 7/7 sur
+  nginx standalone (4 états de chip, bandeau, masquage version, atelier sans chip).
+
+---
+
 ## [3.114.0] - 28 novembre 2026
 
 ### 📣 Pour les utilisateurs
