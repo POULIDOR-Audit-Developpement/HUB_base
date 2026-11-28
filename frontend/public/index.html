@@ -4247,19 +4247,19 @@
                                         data-action="switchRecoverTab" data-arg1="code">Code de reset</button>
                             </li>
                         </ul>
-                        <div class="mb-3" data-recover-pane="totp">
+                        <div class="mb-3 d-none" data-recover-pane="totp">
                             <label for="recoverCode" class="form-label">Code de l'authentificateur</label>
                             <input type="text" class="form-control" id="recoverCode" inputmode="numeric"
-                                   maxlength="8" autocomplete="one-time-code" required>
+                                   maxlength="8" autocomplete="one-time-code">
                             <div class="form-text">Réservé aux utilisateurs ayant activé l'authentification
                                 par token (via « Changer le mot de passe » → onglet « Authentification par
                                 token »). Si vous ne l'avez jamais activée, utilisez l'onglet
                                 « Code de reset ».</div>
                         </div>
-                        <div class="mb-3 d-none" data-recover-pane="code">
+                        <div class="mb-3" data-recover-pane="code">
                             <label for="recoverResetCodeInput" class="form-label">Code de réinitialisation</label>
                             <input type="text" class="form-control" id="recoverResetCodeInput"
-                                   placeholder="XXXX-XXXX" maxlength="16">
+                                   placeholder="XXXX-XXXX" maxlength="16" required>
                             <div class="form-text">Code à 8 caractères remis par un administrateur.</div>
                             <div class="form-text">C'est la voie à suivre si vous n'avez jamais activé
                                 l'authentification par token.</div>
