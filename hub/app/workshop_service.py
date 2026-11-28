@@ -413,6 +413,34 @@ def _ws_compose_env(slug: str) -> dict[str, str]:
     return env
 
 
+def _ws_containers_remaining(ws_slug: str) -> bool:
+    """True si des conteneurs du projet compose ws_slug existent encore.
+
+    Anti-zombie (design 28/11 « cycle atelier sans fantôme ») : détection par
+    LABEL com.docker.compose.project — JAMAIS --filter name= (match
+    sous-chaîne : faux positifs possibles, écarté). Prudent (fail-closed) :
+    docker absent, timeout, rc≠0 ou exception → True — on ne détruit pas le
+    marqueur .workshop.env sur une détection incertaine.
+    """
+    import subprocess
+    try:
+        proc = subprocess.run(
+            ["docker", "ps", "-a",
+             "--filter", f"label=com.docker.compose.project={ws_slug}",
+             "--format", "{{.ID}}"],
+            capture_output=True, timeout=10)
+        if proc.returncode != 0:
+            logger.warning(f"détection conteneurs {ws_slug} : docker ps rc="
+                           f"{proc.returncode} — conservateur : conteneurs "
+                           "considérés présents")
+            return True
+        return bool(proc.stdout.decode(errors="replace").strip())
+    except Exception as e:
+        logger.warning(f"détection conteneurs {ws_slug} échouée ({e}) — "
+                       "conservateur : conteneurs considérés présents")
+        return True
+
+
 async def _delete_workshop_app_row(ws_slug: str) -> bool:
     """Supprime la fiche Hub de l'app atelier ({slug}-ws).
 
@@ -651,6 +679,25 @@ async def _op_create(op_id: int, slug: str, ref: str | None = None) -> None:
         raise RuntimeError(f"Source introuvable ou sans docker-compose.yml : {app_dir}")
     if _ws_env_path(slug).exists():
         raise RuntimeError(f"Atelier « {ws_slug} » déjà existant")
+
+    # Purge auto-réparatrice (design 28/11 « cycle atelier sans fantôme ») :
+    # une fiche Hub {slug}-ws survivant à un teardown raté interdirait
+    # l'inscription M2M fraîche de l'atelier recyclé (401 en boucle, incident
+    # d'une app du parc). Fail-hard (verdicts création du design §0,
+    # parité hubctl) : échec de purge → opération en échec, AUCUN up — créer
+    # un atelier sans registre propre reproduirait l'incident.
+    await _step(op_id, "allocate", "Purge fiche Hub fantôme éventuelle")
+    try:
+        await _delete_workshop_app_row(ws_slug)
+    except Exception as e:
+        from app.models import utcnow
+        logger.exception(f"purge fantôme {ws_slug} échouée — création annulée")
+        await _update_op(op_id, status="failed", current_step="purge-fantôme",
+                         logs=f"❌ Purge de la fiche Hub « {ws_slug} » échouée ({e}) — "
+                              "atelier non créé : le registre doit être propre avant le up "
+                              "(sinon l'inscription M2M de l'atelier serait refusée).\n",
+                         finished_at=utcnow())
+        return
 
     await _step(op_id, "allocate", "Ports + subnet atelier")
     ports = _alloc_ports()
@@ -911,6 +958,28 @@ async def _op_ship(op_id: int, slug: str) -> None:
                         "down", "-v"], app_dir, T_UP, env_base=compose_env)
     except Exception as e:
         logger.warning(f"down -v atelier échoué ({e}) — .workshop.env supprimé quand même")
+
+    # Anti-zombie (design 28/11, parité _op_remove / hubctl _ship_workshop) :
+    # conteneurs restants après down → 1 stop + re-check ; encore restants →
+    # échec EXPLICITE : statut déploiement ≠ statut cleanup, jamais un
+    # « ✓ Atelier supprimé » trompeur. Prod déployée ✓, atelier conservé pour
+    # diagnostic : unlink ET purge fiche sautés.
+    if _ws_containers_remaining(ws_slug):
+        await _step(op_id, "cleanup", "Conteneurs encore présents — tentative d'arrêt")
+        try:
+            await _run_cmd(["docker", "compose", "-p", ws_slug, "-f", str(compose_file),
+                            "stop"], app_dir, T_UP, env_base=compose_env)
+        except Exception as e:
+            logger.warning(f"stop atelier échoué ({e}) — re-check conteneurs")
+        if _ws_containers_remaining(ws_slug):
+            from app.models import utcnow
+            await _update_op(op_id, status="failed", current_step="cleanup",
+                             logs=f"❌ Prod « {slug} » déployée ✓ / suppression atelier "
+                                  f"incomplète — atelier « {ws_slug} » conservé pour "
+                                  "diagnostic (conteneurs résiduels après down -v + stop).\n",
+                             finished_at=utcnow())
+            return
+
     try:
         _ws_env_path(slug).unlink(missing_ok=True)
     except OSError as e:
@@ -958,6 +1027,29 @@ async def _op_remove(op_id: int, slug: str) -> None:
                         "down", "-v"], app_dir, T_UP, env_base=compose_env)
     except Exception as e:
         logger.warning(f"down -v atelier échoué ({e}) — poursuite du cleanup")
+
+    # Anti-zombie (design 28/11) : .workshop.env n'est unlinké que si zéro
+    # conteneur du projet subsiste — le marqueur reste la vérité (l'atelier
+    # reste gérable par l'UI/hubctl) tant que des conteneurs existent.
+    # Conteneurs restants → 1 stop + re-check ; encore restants → opération
+    # en échec SANS unlink NI purge fiche.
+    if _ws_containers_remaining(ws_slug):
+        await _step(op_id, "cleanup", "Conteneurs encore présents — tentative d'arrêt")
+        try:
+            await _run_cmd(["docker", "compose", "-p", ws_slug, "-f", str(compose_file),
+                            "stop"], app_dir, T_UP, env_base=compose_env)
+        except Exception as e:
+            logger.warning(f"stop atelier échoué ({e}) — re-check conteneurs")
+        if _ws_containers_remaining(ws_slug):
+            from app.models import utcnow
+            await _update_op(op_id, status="failed", current_step="cleanup",
+                             logs="❌ Conteneurs de l'atelier encore présents après "
+                                  "down -v + stop — suppression incomplète : .workshop.env "
+                                  "conservé (atelier restant gérable), fiche Hub non purgée. "
+                                  "Diagnostic : docker ps -a --filter "
+                                  f"label=com.docker.compose.project={ws_slug}\n",
+                             finished_at=utcnow())
+            return
 
     await _step(op_id, "cleanup", "Suppression .workshop.env")
     try:

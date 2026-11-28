@@ -915,3 +915,178 @@ async def test_git_connection_fail(monkeypatch, tmp_path):
     assert "Repository not found" in msg          # la cause utile est conservée
     assert "Échec (128)" not in msg               # le préfixe technique est retiré
     assert len(msg) <= 300
+
+
+# ── Parité UI purge fantôme + anti-zombie (design 28/11 « cycle atelier
+#    sans fantôme ») : _op_create purge le registre avant le up (fail-hard),
+#    _op_remove/_op_ship n'unlink le marqueur que si zéro conteneur subsiste
+#    (détection par LABEL compose, jamais name=). ──
+
+_real_ws_containers_remaining = ws._ws_containers_remaining  # réf. AVANT patch conftest
+
+
+class _RunProc:
+    def __init__(self, returncode=0, stdout=b""):
+        self.returncode = returncode
+        self.stdout = stdout
+
+
+def test_ws_containers_remaining_uses_compose_label_filter(monkeypatch):
+    """Détection zombie par LABEL com.docker.compose.project — JAMAIS
+    --filter name= (match sous-chaîne : faux positifs possibles, écarté par
+    le design §2). Timeout 10 s."""
+    captured = {}
+
+    def _fake_run(cmd, capture_output=False, timeout=None):
+        captured["cmd"] = cmd
+        captured["timeout"] = timeout
+        return _RunProc(0, b"abc123\ndef456\n")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    assert _real_ws_containers_remaining("wstest-ws") is True
+    assert captured["cmd"][:2] == ["docker", "ps"]
+    flat = " ".join(captured["cmd"])
+    assert "label=com.docker.compose.project=wstest-ws" in flat
+    assert "--filter name=" not in flat
+    assert captured["timeout"] == 10
+
+
+def test_ws_containers_remaining_empty_means_clean(monkeypatch):
+    """Aucun ID retourné → False (cleanup complet, unlink autorisé)."""
+    monkeypatch.setattr("subprocess.run", lambda *a, **k: _RunProc(0, b"\n"))
+    assert _real_ws_containers_remaining("wstest-ws") is False
+
+
+def test_ws_containers_remaining_fail_closed(monkeypatch):
+    """docker absent / timeout / rc≠0 → True (prudent : on ne détruit pas le
+    marqueur .workshop.env sur une détection incertaine)."""
+    def _boom(*a, **k):
+        raise FileNotFoundError("docker absent")
+    monkeypatch.setattr("subprocess.run", _boom)
+    assert _real_ws_containers_remaining("wstest-ws") is True
+    monkeypatch.setattr("subprocess.run", lambda *a, **k: _RunProc(1, b"err"))
+    assert _real_ws_containers_remaining("wstest-ws") is True
+
+
+async def test_op_create_purges_ghost_row_before_up(tmp_path, monkeypatch,
+                                                    async_session):
+    """Garde auto-réparatrice (design §3 bis) : une fiche {slug}-ws fantôme
+    au registre est purgée AVANT le up — l'atelier recyclé obtiendra une
+    inscription M2M fraîche (incident du 28/11/2026 : 3 270×401)."""
+    app = _mk_app(tmp_path, monkeypatch)  # sans .workshop.env
+    await _mk_ws_app_row(async_session)   # fantôme {slug}-ws préexistante
+    op = await _mk_op(async_session, op="create")
+    monkeypatch.setattr(ws, "_git_state",
+                        lambda d: asyncio.sleep(0, result={"ok": True, "branch": "main", "head": "abc000"}))
+    monkeypatch.setattr(ws, "_alloc_ports", lambda used=None: (10002, 5202))
+    monkeypatch.setattr(ws, "_alloc_subnet", lambda: "10.210.3.0/24")
+    monkeypatch.setattr(ws, "_wait_healthy",
+                        lambda p, timeout=60: asyncio.sleep(0, result=True))
+
+    events = []
+    real_purge = ws._delete_workshop_app_row
+
+    async def _spy_purge(ws_slug):
+        events.append("purge")
+        return await real_purge(ws_slug)
+
+    monkeypatch.setattr(ws, "_delete_workshop_app_row", _spy_purge)
+
+    async def _fake_exec(*cmd, cwd=None, env=None, stdout=None, stderr=None):
+        if "up" in cmd:
+            events.append("up")
+        return _FakeProc(0, b"")
+
+    monkeypatch.setattr(ds.asyncio, "create_subprocess_exec", _fake_exec)
+    await ws._run_workshop_operation(op.id, "wstest", "create")
+    done = await async_session.get(WorkshopOperation, op.id)
+    assert done.status == "success"
+    assert await _ws_row_exists(async_session) is False   # fantôme purgée en base
+    assert events == ["purge", "up"]                      # purge AVANT le up
+    assert (app / ".workshop.env").exists()               # création menée à terme
+
+
+async def test_op_create_fails_hard_when_purge_errors(tmp_path, monkeypatch,
+                                                      async_session):
+    """Purge fantôme en échec → opération failed, AUCUN up (fail-hard :
+    créer un atelier sans registre propre reproduirait l'incident — verdicts
+    création du design §0, parité hubctl)."""
+    app = _mk_app(tmp_path, monkeypatch)
+    op = await _mk_op(async_session, op="create")
+
+    async def _boom(ws_slug):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(ws, "_delete_workshop_app_row", _boom)
+    calls = _install_exec(monkeypatch, [])
+    await ws._run_workshop_operation(op.id, "wstest", "create")
+    failed = await async_session.get(WorkshopOperation, op.id)
+    assert failed.status == "failed"
+    assert calls == []                            # rien lancé : pas d'allocation, pas de up
+    assert not (app / ".workshop.env").exists()   # marqueur jamais écrit
+
+
+async def test_op_remove_keeps_env_when_containers_remain(tmp_path, monkeypatch,
+                                                          async_session):
+    """Anti-zombie (design §2) : conteneurs restants après down -v, même après
+    1 tentative stop → unlink NON exécuté (le marqueur reste la vérité :
+    l'atelier reste gérable), fiche Hub NON purgée, opération en échec."""
+    app = _mk_app(tmp_path, monkeypatch, with_ws=True)
+    await _mk_ws_app_row(async_session)
+    op = await _mk_op(async_session, op="remove")
+    calls = _install_exec(monkeypatch, [(0, b"") for _ in range(4)])
+    monkeypatch.setattr(ws, "_ws_containers_remaining", lambda slug: True)
+    await ws._run_workshop_operation(op.id, "wstest", "remove")
+    failed = await async_session.get(WorkshopOperation, op.id)
+    assert failed.status == "failed"
+    assert "conservé" in (failed.logs or "").lower()
+    assert (app / ".workshop.env").exists()             # unlink NON exécuté
+    assert await _ws_row_exists(async_session) is True  # purge NON exécutée
+    flat = [" ".join(c["cmd"]) for c in calls]
+    assert any("down" in f and "-v" in f for f in flat)   # down -v tenté quand même
+    assert any("stop" in f.split() for f in flat)         # 1 tentative d'arrêt
+
+
+async def test_op_ship_reports_cleanup_failure(tmp_path, monkeypatch,
+                                               async_session):
+    """Ship avec cleanup incomplet : prod déployée ✓ MAIS conteneurs atelier
+    résiduels → opération en échec dont le bilan distingue les deux statuts
+    (jamais un « ✓ Atelier supprimé » trompeur), atelier conservé pour
+    diagnostic (unlink + purge sautés)."""
+    app = _mk_app(tmp_path, monkeypatch, with_ws=True)
+    await _mk_ws_app_row(async_session)
+    op = await _mk_op(async_session, op="ship")
+    monkeypatch.setattr(ws, "_git_state",
+                        lambda d: asyncio.sleep(0, result={"ok": True, "branch": "main", "head": "prev123"}))
+    monkeypatch.setattr(ws, "_worktree_clean", lambda d: asyncio.sleep(0, result=True))
+    _no_github_token(monkeypatch)
+    monkeypatch.setattr(ws, "_wait_healthy",
+                        lambda p, timeout=60: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(ws, "_ws_containers_remaining", lambda slug: True)
+    calls = []
+
+    def _exec(cmd, **kw):
+        calls.append({"cmd": cmd})
+        if "origin/main" in " ".join(cmd):
+            return _FakeProc(0, b"prev123\n")  # == WS_COMMIT
+        return _FakeProc(0, b"")
+
+    async def _fake_exec(*cmd, cwd=None, env=None, stdout=None, stderr=None):
+        return _exec(cmd)
+
+    monkeypatch.setattr(ds.asyncio, "create_subprocess_exec", _fake_exec)
+    await ws._run_workshop_operation(op.id, "wstest", "ship")
+    failed = await async_session.get(WorkshopOperation, op.id)
+    assert failed.status == "failed"
+    # bilan : déploiement ✓ ET cleanup ✗, distingués
+    assert "déployée ✓" in (failed.logs or "")
+    assert "suppression atelier incomplète" in (failed.logs or "")
+    assert "conservé pour diagnostic" in (failed.logs or "")
+    assert f"✓ Atelier « wstest-ws » supprimé" not in (failed.logs or "")
+    # atelier conservé : marqueur + fiche Hub intacts
+    assert (app / ".workshop.env").exists()
+    assert await _ws_row_exists(async_session) is True
+    # la prod A bien été déployée avant l'échec de cleanup
+    flat = [" ".join(c["cmd"]) for c in calls]
+    assert any(f.startswith("make") and "build" in f for f in flat)
+    assert any("down" in f and "-v" in f for f in flat)

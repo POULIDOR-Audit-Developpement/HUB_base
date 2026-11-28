@@ -114,6 +114,21 @@ def _health_checker_docker_neutralized(monkeypatch):
     monkeypatch.setattr("app.health_checker._list_all_containers", lambda: None)
 
 
+@pytest.fixture(autouse=True)
+def _ws_containers_neutralized(monkeypatch):
+    """Par défaut, _ws_containers_remaining ne voit AUCUN conteneur (False).
+
+    Sans neutralisation, les opérations atelier (remove/ship) liraient le
+    démon Docker RÉEL de l'hôte : un conteneur résiduel d'un vrai projet
+    fausserait les assertions, et un docker CLI absent (→ True « prudent »)
+    ferait échouer tous les remove/ship nominaux. Convention conftest
+    (cf. _health_checker_docker_neutralized) : les tests anti-zombie
+    surchargent explicitement ce patch (lambda slug: True).
+    """
+    monkeypatch.setattr("app.workshop_service._ws_containers_remaining",
+                        lambda slug: False)
+
+
 # Champs Settings mutés par certains tests ; sauvegardés puis restaurés par la
 # fixture `settings`.
 _SETTINGS_FIELDS_TO_SNAPSHOT = (
