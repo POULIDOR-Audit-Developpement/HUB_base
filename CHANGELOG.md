@@ -5,6 +5,35 @@
 
 ---
 
+## [3.116.0] - 28 novembre 2026
+
+### ⚡ Auto-tag sémantique `vX.Y.Z` après déploiement réussi
+
+- **Pourquoi** : le chip `GH …` des vignettes (3.115.0) restait gris `GH ?` partout —
+  aucun repo du parc ne publie de release ni ne pose de tag sémantique. Le HUB pose
+  maintenant lui-même le tag à chaque déploiement réussi, sans changer les habitudes.
+- **Nouveau module** `hub/app/version_tag_service.py` :
+  - `resolve_semver_tag(version_text, existing_tags)` (pur) : `VERSION` de l'app
+    (strip `v`, regex `^\d+\.\d+\.\d+$`) → `vX.Y.Z` ; sinon dernier tag semver
+    connu + `0.0.1` ; sinon None (skip, la carte reste `GH ?`) ;
+  - `tag_deployed_app(slug, app_dir, token)` : lit `app_dir/VERSION`, collecte les
+    tags locaux (`git tag --list`) et distants (`git ls-remote --tags origin`),
+    **skip si le tag existe déjà** (local, distant, ou peeled `^{}`) — jamais de
+    retag ni de force-push — puis `git tag vX.Y.Z` + `git push origin
+    refs/tags/vX.Y.Z` ; PAT via `http.extraheader` (jamais en argv/disque),
+    `GIT_TERMINAL_PROMPT=0` ; `ls-remote` KO → skip prudent sans push ; ne lève
+    jamais (warnings seuls).
+- **Deux hooks non bloquants** (try/except log-only, pattern routing regenerate) :
+  update direct (`deploy_service._run_deployment`, après succès+routing) et ship
+  atelier→prod (`workshop_service._op_ship`, après santé prod, avant cleanup).
+- **Tests** : 17 nouveaux (helper pur 5 états + orchestrateur subprocess monkeypatché :
+  séquence tag→ls-remote→push vérifiée, idempotence, peeled refs, push KO, token
+  jamais en argv) — suite complète **2267 passed**.
+- Frontend inchangé : au prochain check, une app taguée passe de `GH ?` à `GH =`
+  (ou `GH vX` ambre si GitHub devance le parc).
+
+---
+
 ## [3.115.0] - 28 novembre 2026
 
 ### ⚡ Version GitHub sur les vignettes App Santé (fallback tags) + exclusion des ateliers
