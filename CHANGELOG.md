@@ -5,6 +5,35 @@
 
 ---
 
+## [3.117.1] - 28 novembre 2026
+
+### ⚡ Fix cycle atelier : purge des volumes externes `{ws_slug}-*` (parité UI remove/ship)
+
+- **Constaté en E2E le 28/11** : `docker compose down -v` ne supprime PAS les
+  volumes Docker créés hors compose (ex. clone DB d'une app du parc via
+  `docker volume create {ws_slug}-postgres-data`) → volumes résiduels après
+  suppression d'atelier (par l'UI Hub comme par hubctl).
+- Nouveau helper `workshop_service._ws_remove_leftover_volumes(ws_slug)` :
+  `docker volume ls --format {{.Name}}` (timeout 10 s), sélection par
+  **préfixe exact** `f"{ws_slug}-"` (startswith — jamais une sous-chaîne,
+  jamais `--filter name=` seul), suppression unitaire `docker volume rm`
+  (timeout 30 s). Best-effort total : docker absent/timeout/rc≠0 → rend la
+  liste de ce qui est parti, JAMAIS d'exception propagée (WARNING sur échec
+  partiel, INFO sur chaque volume supprimé).
+- Intégration (partagée remove/ship via `_op_purge_leftover_volumes`) :
+  step cleanup « Purge volumes externes restants » après l'anti-zombie/unlink,
+  AVANT la purge fiche Hub ; bilan « 🧹 N volume(s) atelier supprimé(s) »
+  quand des volumes sont partis ; échec non bloquant (l'opération reste un
+  succès). Anti-zombie en échec → purge volumes sautée (atelier conservé).
+- Tests conftest : nouvelle fixture autouse `_ws_volumes_neutralized`
+  (aucun `docker volume` réel depuis les tests, cf.
+  `_ws_containers_neutralized`) ; les tests de purge surchargent explicitement.
+- Tests : +4 (`test_workshop_service.py` : purge au remove avec bilan,
+  échec `docker volume rm` non bloquant avec WARNING, purge au ship,
+  préfixe exact — volume non préfixé jamais touché).
+
+---
+
 ## [3.117.0] - 28 novembre 2026
 
 ### 🧹 Cycle atelier sans fantôme : purge registre systématique + anti-zombie
