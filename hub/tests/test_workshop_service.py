@@ -1090,3 +1090,134 @@ async def test_op_ship_reports_cleanup_failure(tmp_path, monkeypatch,
     flat = [" ".join(c["cmd"]) for c in calls]
     assert any(f.startswith("make") and "build" in f for f in flat)
     assert any("down" in f and "-v" in f for f in flat)
+
+
+# ── Purge des volumes externes résiduels (down -v ne les retire pas) ──
+
+
+_real_ws_remove_leftover_volumes = ws._ws_remove_leftover_volumes  # réf. AVANT patch conftest
+
+
+async def test_op_remove_purges_leftover_volumes(tmp_path, monkeypatch, async_session):
+    """`docker compose down -v` ne supprime PAS les volumes externes créés
+    hors compose (ex. clone DB hubctl via `docker volume create
+    {ws_slug}-postgres-data`) : _op_remove doit les purger AVANT la purge
+    fiche Hub, bilan à l'appui (résiduels observés en E2E le 28/11/2026)."""
+    app = _mk_app(tmp_path, monkeypatch, with_ws=True)
+    await _mk_ws_app_row(async_session)
+    op = await _mk_op(async_session, op="remove")
+    events = []
+    real_purge = ws._delete_workshop_app_row
+
+    async def _spy_volumes(ws_slug):
+        events.append("volumes")
+        return ["wstest-ws-postgres-data", "wstest-ws-redis-data"]
+
+    async def _spy_purge(ws_slug):
+        events.append("purge")
+        return await real_purge(ws_slug)
+
+    monkeypatch.setattr(ws, "_ws_remove_leftover_volumes", _spy_volumes)
+    monkeypatch.setattr(ws, "_delete_workshop_app_row", _spy_purge)
+    _install_exec(monkeypatch, [(0, b"") for _ in range(4)])
+    await ws._run_workshop_operation(op.id, "wstest", "remove")
+    done = await async_session.get(WorkshopOperation, op.id)
+    assert done.status == "success"
+    assert events == ["volumes", "purge"]  # purge volumes AVANT purge fiche Hub
+    assert "🧹 2 volume(s) atelier supprimé(s)" in (done.logs or "")
+    assert not (app / ".workshop.env").exists()
+    assert await _ws_row_exists(async_session) is False
+
+
+async def test_op_remove_volume_failure_non_blocking(tmp_path, monkeypatch,
+                                                     async_session, caplog):
+    """docker volume rm en échec → WARNING, aucun volume au bilan, et
+    l'opération reste un SUCCÈS (best-effort total : la suppression
+    d'atelier ne doit jamais échouer sur un volume récalcitrant)."""
+    import logging
+
+    _mk_app(tmp_path, monkeypatch, with_ws=True)
+    await _mk_ws_app_row(async_session)
+    op = await _mk_op(async_session, op="remove")
+
+    def _fake_run(cmd, capture_output=False, timeout=None):
+        if "ls" in cmd:
+            return _RunProc(0, b"wstest-ws-postgres-data\n")
+        return _RunProc(1, b"Error response from daemon: volume in use")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    # Le helper RÉEL passe (la fixture conftest le neutralise par défaut).
+    monkeypatch.setattr(ws, "_ws_remove_leftover_volumes",
+                        _real_ws_remove_leftover_volumes)
+    _install_exec(monkeypatch, [(0, b"") for _ in range(4)])
+    with caplog.at_level(logging.WARNING, logger="hub.workshop"):
+        await ws._run_workshop_operation(op.id, "wstest", "remove")
+    done = await async_session.get(WorkshopOperation, op.id)
+    assert done.status == "success"
+    assert any("wstest-ws-postgres-data" in r.getMessage()
+               for r in caplog.records if r.levelno == logging.WARNING)
+    assert "🧹" not in (done.logs or "")                 # rien parti → pas de bilan
+    assert await _ws_row_exists(async_session) is False  # purge fiche quand même passée
+
+
+async def test_op_ship_purges_leftover_volumes(tmp_path, monkeypatch, async_session):
+    """Le ship purge aussi les volumes externes résiduels dans son bloc
+    cleanup (parité _op_remove), sans bloquer le succès du déploiement."""
+    _mk_app(tmp_path, monkeypatch, with_ws=True)
+    op = await _mk_op(async_session, op="ship")
+    seen = []
+
+    async def _spy_volumes(ws_slug):
+        seen.append(ws_slug)
+        return ["wstest-ws-postgres-data"]
+
+    monkeypatch.setattr(ws, "_ws_remove_leftover_volumes", _spy_volumes)
+    monkeypatch.setattr(ws, "_git_state",
+                        lambda d: asyncio.sleep(0, result={"ok": True, "branch": "main", "head": "prev123"}))
+    monkeypatch.setattr(ws, "_worktree_clean", lambda d: asyncio.sleep(0, result=True))
+    _no_github_token(monkeypatch)
+    monkeypatch.setattr(ws, "_wait_healthy",
+                        lambda p, timeout=60: asyncio.sleep(0, result=True))
+    calls = []
+
+    def _exec(cmd, **kw):
+        calls.append({"cmd": cmd})
+        if "origin/main" in " ".join(cmd):
+            return _FakeProc(0, b"prev123\n")  # == WS_COMMIT
+        return _FakeProc(0, b"")
+
+    async def _fake_exec(*cmd, cwd=None, env=None, stdout=None, stderr=None):
+        return _exec(cmd)
+
+    monkeypatch.setattr(ds.asyncio, "create_subprocess_exec", _fake_exec)
+    await ws._run_workshop_operation(op.id, "wstest", "ship")
+    done = await async_session.get(WorkshopOperation, op.id)
+    assert done.status == "success"
+    assert seen == ["wstest-ws"]
+    assert "🧹 1 volume(s) atelier supprimé(s)" in (done.logs or "")
+    flat = [" ".join(c["cmd"]) for c in calls]
+    assert any("down" in f and "-v" in f for f in flat)  # cleanup atelier atteint
+
+
+async def test_volumes_prefixed_only(monkeypatch):
+    """Sélection par PRÉFIXE exact f"{ws_slug}-" (startswith) — JAMAIS une
+    sous-chaîne : « autre-postgres-data » n'est jamais touché, et un volume
+    nommé exactement {ws_slug} (sans tiret final) non plus. Timeouts : ls 10 s,
+    rm 30 s."""
+    ls_timeouts, rm_calls = [], []
+
+    def _fake_run(cmd, capture_output=False, timeout=None):
+        if "ls" in cmd:
+            ls_timeouts.append(timeout)
+            return _RunProc(0, b"wstest-ws-postgres-data\nautre-postgres-data\n"
+                               b"wstest-ws\n")
+        rm_calls.append((list(cmd), timeout))
+        return _RunProc(0, b"")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    removed = await _real_ws_remove_leftover_volumes("wstest-ws")
+    assert removed == ["wstest-ws-postgres-data"]
+    assert ls_timeouts == [10]
+    assert [c[0][:3] for c in rm_calls] == [["docker", "volume", "rm"]]
+    assert [c[0][3] for c in rm_calls] == ["wstest-ws-postgres-data"]
+    assert [c[1] for c in rm_calls] == [30]

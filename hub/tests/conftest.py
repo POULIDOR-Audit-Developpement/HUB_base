@@ -129,6 +129,26 @@ def _ws_containers_neutralized(monkeypatch):
                         lambda slug: False)
 
 
+@pytest.fixture(autouse=True)
+def _ws_volumes_neutralized(monkeypatch):
+    """Par défaut, _ws_remove_leftover_volumes ne voit AUCUN volume ([]).
+
+    Sans neutralisation, les opérations atelier (remove/ship) lanceraient
+    `docker volume ls`/`volume rm` RÉELS (subprocess sync dans la loop +
+    fuite d'environnement, cf. _ws_containers_neutralized — un volume réel
+    préfixé comme un slug de test serait SUPPRIMÉ du démon hôte). Convention
+    conftest : les tests de purge surchargent explicitement ce patch (helper
+    réel via la réf. capturée _real_ws_remove_leftover_volumes, ou fake
+    listant des volumes précis).
+    """
+
+    async def _no_leftover_volumes(slug):
+        return []
+
+    monkeypatch.setattr("app.workshop_service._ws_remove_leftover_volumes",
+                        _no_leftover_volumes)
+
+
 # Champs Settings mutés par certains tests ; sauvegardés puis restaurés par la
 # fixture `settings`.
 _SETTINGS_FIELDS_TO_SNAPSHOT = (

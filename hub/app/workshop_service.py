@@ -441,6 +441,72 @@ def _ws_containers_remaining(ws_slug: str) -> bool:
         return True
 
 
+async def _ws_remove_leftover_volumes(ws_slug: str) -> list[str]:
+    """Supprime les volumes Docker externes résiduels du projet {ws_slug}-*.
+
+    `docker compose down -v` ne retire PAS les volumes créés hors compose
+    (ex. clone DB hubctl via `docker volume create {ws_slug}-postgres-data`) :
+    résiduels après suppression d'atelier (observé en E2E le 28/11/2026).
+    Sélection par PRÉFIXE exact f"{ws_slug}-" (startswith) — jamais une
+    sous-chaîne, jamais --filter name= seul. Best-effort TOTAL : docker
+    absent, timeout, rc≠0 ou exception → rend ce qui a pu partir, JAMAIS
+    d'exception propagée (la suppression d'atelier reste un succès, cf.
+    purge fiche Hub)."""
+    import subprocess
+    removed: list[str] = []
+    try:
+        proc = subprocess.run(["docker", "volume", "ls", "--format", "{{.Name}}"],
+                              capture_output=True, timeout=10)
+    except Exception as e:
+        logger.warning(f"liste volumes {ws_slug} échouée ({e}) — purge "
+                       "volumes externes sautée")
+        return removed
+    if proc.returncode != 0:
+        logger.warning(f"liste volumes {ws_slug} : docker volume ls rc="
+                       f"{proc.returncode} — purge volumes externes sautée")
+        return removed
+    candidates = sorted(n for n in proc.stdout.decode(errors="replace").split()
+                        if n.startswith(f"{ws_slug}-"))
+    failed: list[str] = []
+    for name in candidates:
+        try:
+            rm = subprocess.run(["docker", "volume", "rm", name],
+                                capture_output=True, timeout=30)
+        except Exception as e:
+            failed.append(name)
+            logger.warning(f"volume atelier « {name} » non supprimé ({e})")
+            continue
+        if rm.returncode == 0:
+            removed.append(name)
+            logger.info(f"🧹 Volume atelier externe « {name} » supprimé")
+        else:
+            failed.append(name)
+            logger.warning(f"volume atelier « {name} » non supprimé "
+                           f"(docker volume rm rc={rm.returncode})")
+    if failed:
+        logger.warning(f"volumes externes de l'atelier {ws_slug} résiduels "
+                       f"après purge : {', '.join(failed)} — down -v ne les "
+                       "gère pas, à supprimer à la main si bloquant")
+    return removed
+
+
+async def _op_purge_leftover_volumes(op_id: int, ws_slug: str) -> str:
+    """Step cleanup + purge best-effort des volumes externes (partagé
+    remove/ship). Rend la ligne de bilan (« 🧹 N volume(s) … ») ou « » si
+    rien supprimé — JAMAIS bloquant : le helper est déjà best-effort, la
+    double ceinture try/except couvre toute régression future."""
+    await _step(op_id, "cleanup", "Purge volumes externes restants")
+    try:
+        removed = await _ws_remove_leftover_volumes(ws_slug)
+    except Exception as e:
+        logger.warning(f"purge volumes externes {ws_slug} échouée ({e}) — "
+                       "non bloquant")
+        return ""
+    if not removed:
+        return ""
+    return f"🧹 {len(removed)} volume(s) atelier supprimé(s)\n"
+
+
 async def _delete_workshop_app_row(ws_slug: str) -> bool:
     """Supprime la fiche Hub de l'app atelier ({slug}-ws).
 
@@ -992,6 +1058,11 @@ async def _op_ship(op_id: int, slug: str) -> None:
                     "⚠ unlink .workshop.env échoué — fs possiblement "
                     "read-only ; purge fiche Hub poursuivie")
 
+    # Volumes externes résiduels (down -v ne retire pas les volumes créés
+    # hors compose — ex. clone DB hubctl) : parité _op_remove, best-effort,
+    # JAMAIS bloquant.
+    bilan_volumes = await _op_purge_leftover_volumes(op_id, ws_slug)
+
     # Suppression de la fiche Hub {slug}-ws (sinon ligne « fantôme » pointant
     # sur des ports réattribués). Non bloquant : l'atelier est déjà supprimé.
     await _step(op_id, "cleanup", "Suppression fiche Hub de l'atelier")
@@ -1006,7 +1077,8 @@ async def _op_ship(op_id: int, slug: str) -> None:
     new_version = new_version or "?"
     await _update_op(op_id, status="success", current_step="done",
                      logs=f"✓ Prod « {slug} » déployée : {prev_version} → {new_version} "
-                          f"(main @ {ws_commit[:8]}), atelier « {ws_slug} » supprimé\n",
+                          f"(main @ {ws_commit[:8]}), atelier « {ws_slug} » supprimé\n"
+                          f"{bilan_volumes}",
                      finished_at=utcnow())
 
 
@@ -1064,6 +1136,11 @@ async def _op_remove(op_id: int, slug: str) -> None:
                     "⚠ unlink .workshop.env échoué — fs possiblement "
                     "read-only ; purge fiche Hub poursuivie")
 
+    # Volumes externes résiduels (down -v ne retire pas les volumes créés
+    # hors compose — ex. clone DB hubctl) : best-effort, JAMAIS bloquant
+    # (la suppression d'atelier reste un succès).
+    bilan_volumes = await _op_purge_leftover_volumes(op_id, ws_slug)
+
     # Suppression de la fiche Hub {slug}-ws (sinon ligne « fantôme » pointant
     # sur des ports réattribués). Non bloquant : l'atelier est déjà supprimé.
     await _step(op_id, "cleanup", "Suppression fiche Hub de l'atelier")
@@ -1074,7 +1151,8 @@ async def _op_remove(op_id: int, slug: str) -> None:
 
     from app.models import utcnow
     await _update_op(op_id, status="success", current_step="done",
-                     logs=f"✓ Atelier « {ws_slug} » supprimé (ports + subnet + disque libérés)\n",
+                     logs=f"✓ Atelier « {ws_slug} » supprimé (ports + subnet + disque libérés)\n"
+                          f"{bilan_volumes}",
                      finished_at=utcnow())
 
 
