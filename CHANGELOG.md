@@ -5,6 +5,22 @@
 
 ---
 
+## [3.116.1] - 28 novembre 2026
+
+### ⚡ Fix auto-tag : URL HTTPS explicite au lieu du remote `origin`
+
+- **Constaté en smoke live** : les clones locaux peuvent avoir un remote `origin`
+  en SSH (`git@github.com:…`) et le conteneur hub-api n'a pas de binaire ssh →
+  `ls-remote`/`push` échouaient, l'auto-tag sautait (comportement resté non
+  bloquant, mais feature inopérante sur ces apps).
+- `tag_deployed_app` prend un paramètre `repo_url` (HTTPS) — passé par le hook
+  deploy (`normalize_github_url(git_repo_url)`) ; à défaut, résolution depuis
+  `git remote get-url origin` avec **conversion scp-like → HTTPS** (`git@host:path`
+  → `https://host/path.git`) ; ni l'un ni l'autre → skip.
+- Tests : +2 (conversion SSH→HTTPS, skip sans remote) — suite 2269 passed.
+
+---
+
 ## [3.116.0] - 28 novembre 2026
 
 ### ⚡ Auto-tag sémantique `vX.Y.Z` après déploiement réussi

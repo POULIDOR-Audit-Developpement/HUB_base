@@ -116,12 +116,14 @@ async def test_tag_deployed_app_push_ok(monkeypatch, tmp_path):
         return 0, b""  # git tag v0.8.1 / git push
 
     calls = _install_fake_exec(monkeypatch, handler)
-    tag = await tag_deployed_app("mon-app", app_dir, token="ghp_secret")
+    tag = await tag_deployed_app("mon-app", app_dir, token="ghp_secret",
+                              repo_url="https://github.com/org/mon-app.git")
     assert tag == "v0.8.1"
     assert _verbs(calls) == ["tag", "ls-remote", "tag", "push"]
     # Tag local créé (léger) puis ref exacte poussée
     assert calls[2][-2:] == ["tag", "v0.8.1"]
-    assert calls[3][-3:] == ["push", "origin", "refs/tags/v0.8.1"]
+    assert calls[3][-3:] == ["push", "https://github.com/org/mon-app.git",
+                            "refs/tags/v0.8.1"]
 
 
 @pytest.mark.asyncio
@@ -129,7 +131,8 @@ async def test_tag_deployed_app_auth_par_extraheader(monkeypatch, tmp_path):
     """Token : uniquement en http.extraheader, jamais en argv (pattern _git_auth_args)."""
     app_dir = _mk_app_dir(tmp_path, "0.8.1")
     calls = _install_fake_exec(monkeypatch, lambda cmd: (0, b""))
-    assert await tag_deployed_app("mon-app", app_dir, token="ghp_secret") == "v0.8.1"
+    assert await tag_deployed_app("mon-app", app_dir, token="ghp_secret",
+                              repo_url="https://github.com/org/mon-app.git") == "v0.8.1"
     # Le token ne transite JAMAIS en argv
     assert all("ghp_secret" not in c for c in calls)
     # extraheader Basic présent sur les appels authentifiés (ls-remote, push)
@@ -151,7 +154,8 @@ async def test_tag_deployed_app_deja_sur_origin_skip(monkeypatch, tmp_path):
         return 1, b"appel inattendu"  # le assert verbs ci-dessous doit crier
 
     calls = _install_fake_exec(monkeypatch, handler)
-    tag = await tag_deployed_app("mon-app", app_dir, token="ghp_secret")
+    tag = await tag_deployed_app("mon-app", app_dir, token="ghp_secret",
+                              repo_url="https://github.com/org/mon-app.git")
     assert tag is None
     assert _verbs(calls) == ["tag", "ls-remote"]  # pas de tag ni push
 
@@ -169,7 +173,8 @@ async def test_tag_deployed_app_deja_sur_origin_peele_ref_skip(monkeypatch, tmp_
         return 1, b"appel inattendu"
 
     calls = _install_fake_exec(monkeypatch, handler)
-    assert await tag_deployed_app("mon-app", app_dir, token=None) is None
+    assert await tag_deployed_app("mon-app", app_dir, token=None,
+                              repo_url="https://github.com/org/mon-app.git") is None
     assert _verbs(calls) == ["tag", "ls-remote"]
 
 
@@ -186,7 +191,8 @@ async def test_tag_deployed_app_tag_local_deja_present_pas_de_recree(monkeypatch
         return 1, b"appel inattendu"
 
     calls = _install_fake_exec(monkeypatch, handler)
-    assert await tag_deployed_app("mon-app", app_dir, token=None) is None
+    assert await tag_deployed_app("mon-app", app_dir, token=None,
+                              repo_url="https://github.com/org/mon-app.git") is None
     assert _verbs(calls) == ["tag", "ls-remote"]
 
 
@@ -195,7 +201,8 @@ async def test_tag_deployed_app_version_absente_ni_tag_skip(monkeypatch, tmp_pat
     """VERSION absente + aucun tag → None, seules les 2 collectes sont tentées."""
     app_dir = _mk_app_dir(tmp_path, None)
     calls = _install_fake_exec(monkeypatch, lambda cmd: (0, b""))
-    assert await tag_deployed_app("mon-app", app_dir, token=None) is None
+    assert await tag_deployed_app("mon-app", app_dir, token=None,
+                              repo_url="https://github.com/org/mon-app.git") is None
     assert _verbs(calls) == ["tag", "ls-remote"]
 
 
@@ -210,7 +217,8 @@ async def test_tag_deployed_app_ls_remote_ko_skip_prudent(monkeypatch, tmp_path)
         return 0, b""
 
     calls = _install_fake_exec(monkeypatch, handler)
-    assert await tag_deployed_app("mon-app", app_dir, token="ghp_secret") is None
+    assert await tag_deployed_app("mon-app", app_dir, token="ghp_secret",
+                              repo_url="https://github.com/org/mon-app.git") is None
     assert "push" not in _verbs(calls)
 
 
@@ -229,7 +237,8 @@ async def test_tag_deployed_app_push_ko_ne_leve_pas(monkeypatch, tmp_path):
         return 0, b""  # git tag v0.8.1
 
     calls = _install_fake_exec(monkeypatch, handler)
-    assert await tag_deployed_app("mon-app", app_dir, token="ghp_secret") is None
+    assert await tag_deployed_app("mon-app", app_dir, token="ghp_secret",
+                              repo_url="https://github.com/org/mon-app.git") is None
     assert _verbs(calls) == ["tag", "ls-remote", "tag", "push"]
 
 
@@ -242,4 +251,46 @@ async def test_tag_deployed_app_exception_subprocess_ne_leve_jamais(monkeypatch,
         raise RuntimeError("git binaire absent")
 
     monkeypatch.setattr(vts.asyncio, "create_subprocess_exec", _boom)
-    assert await tag_deployed_app("mon-app", app_dir, token=None) is None
+    assert await tag_deployed_app("mon-app", app_dir, token=None,
+                              repo_url="https://github.com/org/mon-app.git") is None
+
+
+@pytest.mark.asyncio
+async def test_tag_deployed_app_origin_ssh_converti_en_https(monkeypatch, tmp_path):
+    """Sans repo_url : remote get-url origin SSH → converti en HTTPS pour
+    ls-remote et push (le conteneur hub-api n'a pas de binaire ssh)."""
+    app_dir = _mk_app_dir(tmp_path, "0.8.1")
+
+    def handler(cmd):
+        if "remote" in cmd and "get-url" in cmd:
+            return 0, b"git@github.com:org/mon-app.git\n"
+        if "--list" in cmd:
+            return 0, b""
+        if "ls-remote" in cmd:
+            return 0, b"aaa111\trefs/tags/v0.7.0\n"
+        return 0, b""  # git tag / push
+
+    calls = _install_fake_exec(monkeypatch, handler)
+    tag = await tag_deployed_app("mon-app", app_dir, token="ghp_secret")
+    assert tag == "v0.8.1"
+    ls = [c for c in calls if "ls-remote" in c][0]
+    push = [c for c in calls if "push" in c][0]
+    assert "https://github.com/org/mon-app.git" in ls
+    assert "git@github.com:org/mon-app.git" not in ls
+    assert push[-2] == "https://github.com/org/mon-app.git"
+
+
+@pytest.mark.asyncio
+async def test_tag_deployed_app_sans_remote_ni_repo_url_skip(monkeypatch, tmp_path):
+    """Ni repo_url ni remote résolvable → None, aucun ls-remote/push."""
+    app_dir = _mk_app_dir(tmp_path, "0.8.1")
+
+    def handler(cmd):
+        if "remote" in cmd and "get-url" in cmd:
+            return 128, b"fatal: pas de remote"
+        return 0, b""
+
+    calls = _install_fake_exec(monkeypatch, handler)
+    tag = await tag_deployed_app("mon-app", app_dir, token="ghp_secret")
+    assert tag is None
+    assert _verbs(calls) == ["remote"]  # aucun ls-remote / tag / push
