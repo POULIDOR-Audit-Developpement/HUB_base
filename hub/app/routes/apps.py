@@ -1450,6 +1450,66 @@ async def delete_port_allocation(
     logger.info("🧹 Allocation de ports #%d (%s) supprimée par %s", alloc_id, alloc.app_slug, current_admin.username)
 
 
+@router.delete("/workshop-registry/{ws_slug}")
+async def purge_workshop_registry(
+    ws_slug: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    _direct: None = Depends(require_direct_entry),
+):
+    """Purge interne de la fiche Hub d'un atelier ({slug}-ws) — appelé par hubctl.
+
+    Design 28/11/2026 « cycle atelier sans fantôme » : hubctl (depuis l'hôte,
+    localhost:{HUB_API_PORT}) purge la fiche à la suppression d'atelier
+    (best-effort) et à la création (fail-hard), pour qu'un atelier recyclé
+    obtienne toujours une inscription fraîche (credentials M2M neufs).
+    Même modèle de sécurité que /register : réseau Docker uniquement
+    (require_direct_entry + IP whitelist), pas de bearer.
+
+    Idempotent : fiche absente → {"deleted": false} (jamais 404).
+    Garde-fous : slug suffixé -ws (422) ET fiche is_workshop=True
+    (403 « fiche non-atelier ») — jamais une fiche prod.
+    """
+    client_ip = request.client.host if request.client else None
+    if not is_docker_network_ip(client_ip):
+        logger.warning(f"🚫 Purge fiche atelier '{ws_slug}' refusée depuis IP non autorisée: {client_ip}")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Purge de fiche atelier autorisée uniquement depuis le réseau Docker (IP: {client_ip})"
+        )
+    if not ws_slug.endswith("-ws"):
+        # littéral 422 : HTTP_422_UNPROCESSABLE_ENTITY est déprécié (starlette)
+        raise HTTPException(
+            status_code=422,
+            detail="Slug d'atelier attendu (suffixe -ws)",
+        )
+    result = await db.execute(
+        select(Application)
+        .options(selectinload(Application.service_accounts))
+        .where(Application.slug == ws_slug)
+    )
+    app = result.scalar_one_or_none()
+    if app is None:
+        logger.info(f"🗑 Purge fiche atelier '{ws_slug}' depuis {client_ip} : absente (idempotent)")
+        return {"deleted": False, "app_slug": ws_slug}
+    if not app.is_workshop:
+        logger.warning(
+            f"🚫 Purge fiche '{ws_slug}' refusée depuis {client_ip} : "
+            f"fiche non-atelier (is_workshop=False)"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="fiche non-atelier, purge refusée",
+        )
+    details = await delete_app_cascade(db, app)
+    await db.commit()
+    logger.info(
+        f"🗑 Purge fiche atelier '{ws_slug}' depuis {client_ip} : supprimée "
+        f"({len(details.get('deleted_service_accounts', []))} SA owner)"
+    )
+    return {"deleted": True, "app_slug": ws_slug, "details": details}
+
+
 @router.post("/register", response_model=AppRegisterResponse)
 async def register_app(
     app_data: AppRegisterRequest,
