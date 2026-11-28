@@ -4038,6 +4038,12 @@
                 </div><!-- /cpw-pane-pwd -->
                 <div class="tab-pane fade" id="cpw-pane-totp" role="tabpanel">
                     <div class="cpw-body">
+                        <div class="alert alert-info py-2 small mb-3">
+                            L'authentification par token lie votre compte à une application
+                            d'authentification. Une fois activée, votre code d'authentificateur
+                            vous suffira pour réinitialiser votre mot de passe en cas d'oubli,
+                            sans passer par un administrateur.
+                        </div>
                         <div id="totpError" class="alert alert-danger d-none"></div>
                         <div id="totpEnabledBox" class="d-none">
                             <p class="text-success"><i class="bi bi-shield-check me-1"></i>
@@ -4055,6 +4061,8 @@
                             <p class="text-muted">Scannez ce QR code avec votre application
                                 d'authentification (Google Authenticator, FreeOTP, Authy…),
                                 puis saisissez le code à 6 chiffres pour activer.</p>
+                            <div class="form-text">Sans token, la récupération de mot de passe passe
+                                par un code de reset remis par un administrateur.</div>
                             <button type="button" class="btn btn-primary mb-3"
                                     data-action="handleTotpSetup">Activer</button>
                             <div id="totpSetupArea" class="d-none text-center">
@@ -4231,25 +4239,34 @@
                         </div>
                         <ul class="nav nav-tabs mb-3" id="recoverTabs">
                             <li class="nav-item">
-                                <button type="button" class="nav-link active" data-recover-tab="totp"
-                                        data-action="switchRecoverTab" data-arg1="totp">Code TOTP</button>
+                                <button type="button" class="nav-link" data-recover-tab="totp"
+                                        data-action="switchRecoverTab" data-arg1="totp">Code TOTP (si activé)</button>
                             </li>
                             <li class="nav-item">
-                                <button type="button" class="nav-link" data-recover-tab="code"
+                                <button type="button" class="nav-link active" data-recover-tab="code"
                                         data-action="switchRecoverTab" data-arg1="code">Code de reset</button>
                             </li>
                         </ul>
-                        <div class="mb-3" data-recover-pane="totp">
+                        <div class="mb-3 d-none" data-recover-pane="totp">
                             <label for="recoverCode" class="form-label">Code de l'authentificateur</label>
                             <input type="text" class="form-control" id="recoverCode" inputmode="numeric"
-                                   maxlength="8" autocomplete="one-time-code" required>
+                                   maxlength="8" autocomplete="one-time-code">
+                            <div class="form-text">Réservé aux utilisateurs ayant activé l'authentification
+                                par token (via « Changer le mot de passe » → onglet « Authentification par
+                                token »). Si vous ne l'avez jamais activée, utilisez l'onglet
+                                « Code de reset ».</div>
                         </div>
-                        <div class="mb-3 d-none" data-recover-pane="code">
+                        <div class="mb-3" data-recover-pane="code">
                             <label for="recoverResetCodeInput" class="form-label">Code de réinitialisation</label>
                             <input type="text" class="form-control" id="recoverResetCodeInput"
-                                   placeholder="XXXX-XXXX" maxlength="16">
+                                   placeholder="XXXX-XXXX" maxlength="16" required>
                             <div class="form-text">Code à 8 caractères remis par un administrateur.</div>
+                            <div class="form-text">C'est la voie à suivre si vous n'avez jamais activé
+                                l'authentification par token.</div>
                         </div>
+                        <div class="form-text mb-2">Vous n'avez jamais activé l'authentification par
+                            token ? Utilisez l'onglet « Code de reset » : un administrateur peut vous
+                            générer un code.</div>
                         <button type="submit" class="btn btn-primary w-100">Vérifier le code</button>
                     </form>
 

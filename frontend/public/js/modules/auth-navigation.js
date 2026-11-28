@@ -735,7 +735,7 @@ async function handleTotpDisable() {
 
 let recoverModal = null;
 let recoverResetToken = null;
-let recoverMode = 'totp';   // 'totp' | 'code' — onglet actif de la modale de récupération
+let recoverMode = 'totp';   // 'totp' | 'code' — onglet actif de la modale de récupération (défaut forcé à l'ouverture : 'code')
 
 function switchRecoverTab(mode) {
     recoverMode = mode === 'code' ? 'code' : 'totp';
@@ -752,7 +752,7 @@ function switchRecoverTab(mode) {
 
 function showRecoverModal() {
     recoverResetToken = null;
-    switchRecoverTab('totp');
+    switchRecoverTab('code');
     document.getElementById('recoverError').classList.add('d-none');
     document.getElementById('recoverSuccess').classList.add('d-none');
     document.getElementById('recoverVerifyForm').classList.remove('d-none');
