@@ -436,7 +436,7 @@ async def _run_deployment(deployment_id: int, slug: str, session_factory=None) -
             # succès déjà journalisé (pattern du bloc routing ci-dessus).
             try:
                 from app.version_tag_service import tag_deployed_app
-                await tag_deployed_app(slug, app_dir, token)
+                await tag_deployed_app(slug, app_dir, token, repo_url=repo_url)
             except Exception as e:
                 logger.warning(f"[deploy:{slug}] auto-tag échoué (non bloquant) : {e}")
         except asyncio.CancelledError:

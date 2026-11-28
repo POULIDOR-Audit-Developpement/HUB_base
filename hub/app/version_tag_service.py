@@ -18,11 +18,12 @@ le token ne transite ni en ligne de commande ni sur disque.
 """
 from __future__ import annotations
 
+import re
 import asyncio
 import base64
 import logging
 import os
-import re
+
 from pathlib import Path
 
 logger = logging.getLogger("hub.version_tag")
@@ -125,8 +126,37 @@ def _parse_ls_remote(out: str) -> set[str]:
     return tags
 
 
-async def tag_deployed_app(slug: str, app_dir: Path, token: str | None) -> str | None:
+async def _resolve_remote_https(app_dir: Path, token: str | None) -> str | None:
+    """URL HTTPS du dépôt depuis `git remote get-url origin`.
+
+    Convertit la forme scp-like (`git@github.com:org/repo.git`) en HTTPS —
+    le conteneur hub-api n'a pas de binaire ssh et le PAT passe par
+    extraheader (HTTPS only). Forme déjà HTTPS → telle quelle ; toute
+    autre forme → None (skip).
+    """
+    rc, out = await _run_git(app_dir, "remote", "get-url", "origin", token=token)
+    if rc != 0:
+        return None
+    url = out.strip().splitlines()[0].strip() if out.strip() else ""
+    if url.startswith("https://") or url.startswith("http://"):
+        return url
+    m = re.match(r"^git@([^:]+):(.+?)$", url)
+    if m:
+        host, path = m.group(1), m.group(2)
+        if path.endswith(".git"):
+            return f"https://{host}/{path}"
+        return f"https://{host}/{path}.git"
+    return None
+
+
+async def tag_deployed_app(slug: str, app_dir: Path, token: str | None,
+                           repo_url: str | None = None) -> str | None:
     """Pose et pousse `vX.Y.Z` sur le commit déployé de l'app `slug`.
+
+    `repo_url` : URL HTTPS explicite du dépôt (recommandé — les clones locaux
+    peuvent avoir un remote `origin` en SSH et le conteneur hub-api n'a pas de
+    binaire ssh). Absent → résolution depuis `git remote get-url origin` avec
+    conversion scp-like (`git@host:path`) → HTTPS ; ni l'un ni l'autre → skip.
 
     Renvoie le tag posé, ou None (skip idempotent / rien à taguer / échec —
     warning loggé). NE LÈVE JAMAIS : appelé en try/except log-only après un
@@ -134,6 +164,13 @@ async def tag_deployed_app(slug: str, app_dir: Path, token: str | None) -> str |
     le shutdown du HUB reste bien propagé).
     """
     try:
+        # Remote effectif : URL explicite, sinon origin converti en HTTPS.
+        remote = repo_url or await _resolve_remote_https(app_dir, token)
+        if not remote:
+            logger.warning(f"[tag:{slug}] pas de remote HTTPS résolvable "
+                           "(ni repo_url, ni origin) — tagging skip")
+            return None
+
         # Version déployée = fichier VERSION du clone (décision design #1).
         version_text: str | None = None
         version_path = app_dir / "VERSION"
@@ -151,9 +188,9 @@ async def tag_deployed_app(slug: str, app_dir: Path, token: str | None) -> str |
             logger.warning(f"[tag:{slug}] git tag --list échoué ({out.strip()[-200:]})")
         local_tags = {l.strip() for l in out.splitlines() if l.strip()} if rc == 0 else set()
 
-        rc, out = await _run_git(app_dir, "ls-remote", "--tags", "origin", token=token)
+        rc, out = await _run_git(app_dir, "ls-remote", "--tags", remote, token=token)
         if rc != 0:
-            logger.warning(f"[tag:{slug}] ls-remote origin échoué "
+            logger.warning(f"[tag:{slug}] ls-remote échoué "
                            f"({out.strip()[-200:]}) — tagging skip")
             return None
         existing = local_tags | _parse_ls_remote(out)
@@ -171,14 +208,14 @@ async def tag_deployed_app(slug: str, app_dir: Path, token: str | None) -> str |
             if rc != 0:
                 logger.warning(f"[tag:{slug}] git tag {tag} échoué ({out.strip()[-200:]})")
                 return None
-        rc, out = await _run_git(app_dir, "push", "origin", f"refs/tags/{tag}",
+        rc, out = await _run_git(app_dir, "push", remote, f"refs/tags/{tag}",
                                  token=token, timeout=_T_PUSH)
         if rc != 0:
             logger.warning(f"[tag:{slug}] push du tag {tag} échoué "
                            f"({out.strip()[-200:]}) — non bloquant")
             return None
 
-        logger.info(f"[tag:{slug}] tag {tag} posé et poussé sur origin")
+        logger.info(f"[tag:{slug}] tag {tag} posé et poussé ({remote})")
         return tag
     except Exception as e:
         logger.warning(f"[tag:{slug}] auto-tag échoué (non bloquant) : {e}")
