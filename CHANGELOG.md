@@ -5,6 +5,48 @@
 
 ---
 
+## [3.111.0] - 28 novembre 2026
+
+### 📣 Pour les utilisateurs
+- **Ajouté** : détection anti force brute — quand un même identifiant (login visé, adresse IP ou compte de service) enchaîne les échecs de connexion en quelques secondes, les admins reçoivent maintenant une alerte **Urgente** nommant le coupable (ex. « 15 échecs sur le login "jdupont" en 60 s depuis 2 IP ») avec un bouton d'ouverture directe dans l'Audit.
+- **Amélioré** : fin du spam d'alertes — les avertissements « Échecs d'authentification en rafale » et « Pic d'erreurs Hub » ne se déclenchent plus sur l'activité normale d'un parc d'environ 150 utilisateurs (seuils relevés : 20 → 150 échecs d'auth / 10 min, 30 → 200 erreurs / 10 min). Ils restent déclenchés en cas de vrai pic.
+
+### ⚡ Alertes brute-force par identité + recalibrage anti-spam
+
+- **Détection par identité (nouvelle, priorité `urgent`)** — 3 dimensions, fenêtre
+  glissante 60 s (`ALERT_BF_WINDOW_S`), clés d'alerte par coupable
+  (`brute_force:login:<target>` / `brute_force:ip:<ip>` / `brute_force:m2m:<client_id>`,
+  cooldown indépendant par coupable via `alert_cooldown_min`) :
+  - **Login visé** : `audit_logs(action='login_failed')` groupé par `target`, seuil
+    `ALERT_BF_LOGIN_MAX` (défaut 10) — attrape les attaques distribuées multi-IP sur
+    un même compte ; pas de bouton Audit (l'onglet Logs ne filtre pas par login visé).
+  - **IP source** : `error_logs` sur `/api/auth/login` (401+429 cumulés — le limiteur
+    login 5/60 s/IP transforme un marteau-pilon mono-IP en 429), groupé par
+    `ip_address`, seuil `ALERT_BF_IP_MAX` (défaut 15) ; deeplink
+    `#audit?tab=logs&f_ip=<ip>`. Exclut `/api/auth/token` (mints M2M de toutes les
+    apps derrière l'IP gateway — incident 09/11/2026).
+  - **Service account M2M** : `error_logs` sur `/api/auth/token`
+    (401/403/429, `attempted_client_id` non nul) groupé par client, seuil
+    `ALERT_BF_M2M_MAX` (défaut 15) ; deeplink `#audit?tab=errors&f_path=/api/auth/token`.
+- **Recalibrage des garde-fous globaux (Warning)** : `alert_auth_failures_10m`
+  20 → 150, `alert_error_rate_10m` 30 → 200 (bruit normal d'un parc ~150 users :
+  20 échecs/1 h, 37 erreurs/10 min observés — ne doivent plus alerter).
+- **Collecte** : `collect_metrics()` ajoute 3 agrégats GROUP BY (top 20/dimension,
+  fenêtre `ALERT_BF_WINDOW_S`) ; résolution des actions des clés dynamiques via
+  `_action_for()` (exact puis préfixe `brute_force:*`).
+- **Inchangé** : rate limiters login/recover/M2M, boucle de vérification (60 s),
+  persistance `UserMessage` + push SSE, aucun changement frontend ni de schéma.
+- **Tests** : `test_alert_checker.py` 26 → 33 tests (détection par dimension,
+  seuil strict, cooldown par coupable, deeplinks, fenêtre glissante, exclusions M2M/IP
+  gateway, defaults recalibrés) ; suites hôte (2232 ✅) et conteneur vérifiées.
+
+| Fonctionnalité | Description |
+|----------------|-------------|
+| **Alertes brute-force** | Urgent par coupable (login visé / IP / client_id M2M), fenêtre 60 s, deeplinks Audit |
+| **Anti-spam** | Seuils globaux relevés ×7-10, ajustables via `ALERT_*` sans redéploiement |
+
+---
+
 ## [3.110.0] - 27 novembre 2026
 
 ### Routage par noms : cert TLS dédié hors zone — retrait du vhost PhiliaNG codé en dur

@@ -353,13 +353,20 @@ class Settings(BaseSettings):
     session_retention_days: int = 180
     # --- Alertes admin sur seuils (audit 08/11/2026) ---
     alert_check_interval_s: int = 60      # 0 = désactivé
-    alert_error_rate_10m: int = 30        # erreurs error_logs en 10 min
-    alert_auth_failures_10m: int = 20     # échecs 401/403 API en 10 min
+    alert_error_rate_10m: int = 200       # bruit normal parc ~150 users ; 37 erreurs/10 min observées
+    alert_auth_failures_10m: int = 150    # 20/1 h = bruit normal
     alert_sse_auth_failures_1h: int = 100 # échecs auth SSE en 1 h
     alert_sse_clients_max: int = 500      # capacité SSE
     alert_app_offline_min: int = 5        # app offline persistante (minutes)
     alert_db_write_errors_1h: int = 10    # deadlocks / erreurs d'écriture en 1 h
     alert_cooldown_min: int = 30          # anti-spam par clé d'alerte
+
+    # --- Bruteforce par identité (design 27/11/2026) : fenêtre glissante
+    # courte, alerte Urgent par coupable (login visé / IP / client_id M2M) ---
+    alert_bf_window_s: int = 60
+    alert_bf_login_max: int = 10   # échecs login_failed même target (audit_logs)
+    alert_bf_ip_max: int = 15      # échecs 401+429 /api/auth/login même IP
+    alert_bf_m2m_max: int = 15     # échecs 401/403/429 /api/auth/token même client_id
     
     # Intervalle de purge des logs (en heures)
     log_purge_interval_hours: int = 24
