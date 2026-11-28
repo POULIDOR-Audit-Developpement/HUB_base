@@ -5,6 +5,29 @@
 
 ---
 
+## [3.113.1] - 28 novembre 2026
+
+### ⚡ Suite de test verte en conteneur (4 échecs d'environnement corrigés)
+- **`test_totp_unit`** : le secret d'exemple passe à 32 caractères base32
+  (160 bits) — pyotp ≥ 2.9 (image runtime : 2.12.2) refuse les secrets
+  < 112 bits après décodage (RFC 4226). `generate_totp_secret()` produit
+  déjà 32 caractères : seule la donnée de test était trop faible, aucun
+  impact production (hôtes à pyotp 2.9.0 sans le check).
+- **`test_direct_entry_guard`** (nginx ×2) : `frontend/nginx{,-ssl}.conf`
+  sont hors du contexte image (`./hub`) — `make test-docker` les copie
+  désormais vers `/code/frontend/` (pattern `sync_version.py`), et
+  `FRONTEND_DIR` retombe sur ce chemin quand le layout repo est absent
+  (`FileNotFoundError` en conteneur).
+- **`test_workshop_overrides`** : le contrat « fichier illisible → warning +
+  no-op » est testé par monkeypatch ciblé de `_read_env_file` (PermissionError
+  sur le seul fichier overrides — patcher globalement casserait `_app_dir`)
+  : chmod 000 n'empêche pas root (uid 0 dans le conteneur) de lire, le test
+  échouait donc en retournant le contenu au lieu de `{}`.
+- Suite complète `make test-docker` : **2170 passed, 0 failed** (4 skips
+  pré-existants). Aucun changement produit : tests + Makefile uniquement.
+
+---
+
 ## [3.113.0] - 28 novembre 2026
 
 ### 📣 Pour les utilisateurs
