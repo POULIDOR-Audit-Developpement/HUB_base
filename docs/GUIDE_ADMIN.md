@@ -78,6 +78,15 @@ compte de service (M2M). Si elle a perdu ses identifiants, le Hub lui répond
 Parcours détaillé : « 401 — Token M2M requis pour réinscrire cette application »
 dans `GUIDE_INSTALLATION.md` (Résolution de problèmes).
 
+**Cas des ateliers** (`{slug}-ws`) : si la fiche Hub d'un atelier est devenue
+fantôme (fiche restée en place après un teardown raté, atelier recréé sans
+cache d'identifiants → 401 en boucle), **recréer l'atelier suffit** : la
+création purge automatiquement toute fiche `{slug}-ws` résiduelle au registre
+avant le démarrage (via hubctl ou l'UI Hub) et l'atelier obtient une
+inscription M2M fraîche avec des credentials neufs — plus aucune action admin
+nécessaire. Symétriquement, la suppression d'un atelier purge la fiche ;
+si elle a été dégradée, elle le sera à la recréation.
+
 ### Pool de ports
 
 Le Hub alloue automatiquement les ports des nouvelles apps (frontend + API) depuis des plages définies :

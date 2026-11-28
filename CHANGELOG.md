@@ -5,6 +5,43 @@
 
 ---
 
+## [3.117.0] - 28 novembre 2026
+
+### 🧹 Cycle atelier sans fantôme : purge registre systématique + anti-zombie
+
+Incident déclencheur : atelier zombie d'une app du parc — 3 270 erreurs
+HTTP 401 `POST /api/apps/register` (« Token M2M requis ») : la fiche Hub
+`{slug}-ws` survivait à la suppression de l'atelier (voie hubctl) et la
+recréation du même slug bootait sans credentials M2M valides → réinscription
+refusée en boucle (retry 15 s) → flood d'audit. La classe d'incident devient
+impossible.
+
+- **Endpoint interne de purge** `DELETE /api/apps/workshop-registry/{ws_slug}`
+  (routes/apps.py, près de `/register`) : même modèle de sécurité que
+  `/register` (`require_direct_entry` + IP réseau Docker, pas de bearer —
+  consommateur : hubctl depuis l'hôte). Idempotent (fiche absente →
+  `200 {"deleted": false}`, jamais 404) ; `422` slug sans suffixe `-ws` ;
+  `403` fiche existante `is_workshop=False` (« fiche non-atelier, purge
+  refusée » — jamais une fiche prod). Purge via `delete_app_cascade`
+  (SA owner + associations + backups/segments + app) + audit log (slug, IP,
+  résultat).
+- **Parité UI** (workshop_service) : `_op_create` purge in-process toute fiche
+  fantôme `{slug}-ws` avant allocation/`up` — fail-hard (échec DB → opération
+  en échec, atelier non créé, verdicts création du design §0) ;
+  `_op_remove`/`_op_ship` : anti-zombie par **label compose**
+  (`docker ps -a --filter label=com.docker.compose.project={ws_slug}`, jamais
+  `name=`) — `.workshop.env` n'est unlinké que si zéro conteneur subsiste
+  (1 tentative `stop` + re-check ; encore restants → opération en échec sans
+  unlink ni purge, atelier conservé pour diagnostic ; ship : bilan explicite
+  « prod déployée ✓ / suppression atelier incomplète »).
+- Le contrôle M2M du 25/11 (`register_app`) est inchangé ; pas d'exception
+  `is_workshop` au register (anti-goal du design).
+- Tests : +12 (`test_workshop_registry_purge.py` ×6, `test_workshop_service.py`
+  ×6 : helper label-filtre/fail-closed, purge-before-up, fail-hard purge,
+  remove anti-zombie, ship bilan cleanup).
+
+---
+
 ## [3.116.1] - 28 novembre 2026
 
 ### ⚡ Fix auto-tag : URL HTTPS explicite au lieu du remote `origin`
