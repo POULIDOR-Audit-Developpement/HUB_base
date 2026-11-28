@@ -539,13 +539,20 @@ async function deployBranch(slug) {
     }
     var operation = st.exists ? 'update' : 'create';
     try {
+        // Bandeau d'activité dès le lancement (la création/màj d'atelier peut
+        // prendre plusieurs secondes avant l'ouverture du modal de suivi).
+        AppHealthActivity.set(slug, { label: 'Déploiement de la branche…' });
         var result = (operation === 'update')
             ? await api.updateWorkshop(slug, ref)
             : await api.createWorkshop(slug, ref);
         var panel = document.getElementById('branch-panel-' + slug);
         if (panel) panel.style.display = 'none';
+        // Le polling du modal atelier prend le relais de l'activité
+        // (workshop-ui.js) — on lève la nôtre AVANT l'ouverture du modal.
+        AppHealthActivity.clear(slug);
         openWorkshopModal(slug, operation, result.operation_id);
     } catch (e) {
+        AppHealthActivity.clear(slug);
         showToast('Atelier', e.message, 'danger');
     }
 }
@@ -562,6 +569,9 @@ var STEP_LABELS = {
     health: 'Vérification santé',
     done: 'Terminé'
 };
+// Ordre fixe du pipeline deploy — alimente la progression « n/total » + la
+// barre du bandeau d'activité (étape hors ordre → pas de step/total).
+var _DEPLOY_STEP_ORDER = ['clone', 'env', 'build', 'up', 'health'];
 
 function pollDeployStatus(slug, deploymentId) {
     return new Promise(function (resolve) {
@@ -587,7 +597,19 @@ function pollDeployStatus(slug, deploymentId) {
             if (!cur || cur.id !== deploymentId) return;
             if (cur.current_step && cur.current_step !== lastStep) {
                 lastStep = cur.current_step;
-                showToast('Mise à jour', slug + ' — ' + (STEP_LABELS[cur.current_step] || cur.current_step), 'info');
+                var stepLabel = STEP_LABELS[cur.current_step] || cur.current_step;
+                showToast('Mise à jour', slug + ' — ' + stepLabel, 'info');
+                // Le bandeau suit l'étape courante : progression « n/5 » + barre
+                // seulement pour une étape connue du pipeline (idx < 0 → sans
+                // step/total). PAS de clear ici : le finally de updateApp est
+                // la source unique de nettoyage (succès, échec, timeout).
+                var act = { label: 'Mise à jour — ' + stepLabel };
+                var idx = _DEPLOY_STEP_ORDER.indexOf(cur.current_step);
+                if (idx >= 0) {
+                    act.step = idx + 1;
+                    act.total = _DEPLOY_STEP_ORDER.length;
+                }
+                AppHealthActivity.set(slug, act);
             }
             if (cur.status === 'success') {
                 clearInterval(timer);
@@ -605,13 +627,16 @@ function pollDeployStatus(slug, deploymentId) {
 }
 
 async function updateApp(slug) {
-    var btn = document.getElementById('updateBtn_' + slug);
-    if (btn && btn.disabled) return; // anti double-clic
+    // Anti double-clic : une activité déjà posée sur ce slug (action ou MAJ en
+    // cours) suffit — l'ancien bouton « Mettre à jour » n'est plus rendu.
+    if (AppHealthActivity.get(slug)) return;
     if (!confirm('Mettre à jour ' + slug + " ? L'application va être mise à jour, reconstruite puis redémarrée.")) return;
-    if (btn) btn.disabled = true;
     try {
         var res = await api.deployApp(slug); // 201 ; 400/409/422 → throw (message = detail)
         showToast('Mise à jour', 'Déploiement #' + res.deployment_id + ' lancé pour ' + slug, 'info');
+        // Bandeau d'activité posé après le lancement ; pollDeployStatus le met
+        // à jour à chaque changement d'étape (libellé + progression « n/5 »).
+        AppHealthActivity.set(slug, { label: 'Mise à jour…' });
         await pollDeployStatus(slug, res.deployment_id);
     } catch (e) {
         // api.request jette sur tout non-2xx sans exposer le statut ni le body.
@@ -632,9 +657,9 @@ async function updateApp(slug) {
         }
         showToast('Mise à jour', msg, 'danger');
     } finally {
-        // En succès la vue est re-rendue (boutons neufs) ; en échec on réactive l'existant.
-        var b = document.getElementById('updateBtn_' + slug);
-        if (b) b.disabled = false;
+        // Source UNIQUE de nettoyage du bandeau : pollDeployStatus ne clear
+        // jamais lui-même — succès, échec ou timeout, il disparaît ici.
+        AppHealthActivity.clear(slug);
     }
 }
 
@@ -700,7 +725,7 @@ async function socleCheck(slug) {
 
 // ─── Actions runtime unifiées (start / stop / restart) ─────────────────
 // Un seul point d'entrée runAppAction(slug, action) : confirmations, état
-// « occupé » (spinner sur ⋯ + carte atténuée + ligne « Action… »), toast
+// « occupé » (spinner sur ⋯ + carte atténuée + bandeau d'activité), toast
 // résultat PAR CONTENEUR (contrat containers: [{name, ok, state}]), puis
 // re-sonde immédiate + confirmation à +5 s. L'anti-course _healthRenderSeq
 // de loadAppsHealth fait foi sur les re-rendus concurrents.
@@ -726,20 +751,6 @@ var _RUN_ACTIONS = {
 function _cssEscape(s) {
     if (window.CSS && CSS.escape) return CSS.escape(s);
     return String(s).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-}
-
-// Ligne « Action… » temporaire dans le corps de la carte (tant que le statut
-// n'a pas basculé — le re-rendu du sondage la fait disparaître).
-function _setCardActionLine(slug, text) {
-    var body = document.getElementById('appbody-' + slug);
-    if (!body) return null;
-    var line = document.createElement('div');
-    line.id = 'action-line-' + slug;
-    line.style.cssText = 'display:flex;justify-content:space-between;gap:6px;font-size:10.5px;color:#475569;padding:1.5px 0;';
-    line.innerHTML = '<span style="color:#94a3b8;flex:none;">Action</span>'
-        + '<span style="font-weight:600;color:#d97706;font-variant-numeric:tabular-nums;">' + escapeHtml(text) + '</span>';
-    body.appendChild(line);
-    return line;
 }
 
 // Toast de résultat : PAR CONTENEUR si la réponse porte `containers`,
@@ -772,14 +783,17 @@ async function runAppAction(slug, action) {
     var btn = document.getElementById('moreBtn_' + slug);
     if (btn && btn.classList.contains('loading')) return; // anti double-clic
     if (spec.confirm && !spec.confirm(slug)) return;
+    // Bandeau d'activité sur la carte : visible immédiatement après confirm,
+    // avant même le premier retour réseau (remplace l'ancienne ligne « Action… »).
+    AppHealthActivity.set(slug, { label: spec.label + '…' });
     _closeAllHealthMenus();
 
     // État « occupé » : spinner sur le bouton ⋯ (rotation seule — indicateur
-    // fonctionnel), carte légèrement atténuée, ligne « Action… » dans le corps.
+    // fonctionnel), carte légèrement atténuée ; le bandeau d'activité est
+    // déjà posé ci-dessus (re-rendu par les caches, survit aux re-rendus SSE).
     var col = document.querySelector('#appsHealthGrid > [data-slug="' + _cssEscape(slug) + '"]');
     if (btn) { btn.classList.add('loading'); btn.innerHTML = '<span class="ahc2-spinner"></span>'; btn.title = 'Action en cours'; }
     if (col) col.style.opacity = '.75';
-    var line = _setCardActionLine(slug, spec.label + '…');
 
     try {
         var result = await api[spec.api](slug);
@@ -794,11 +808,13 @@ async function runAppAction(slug, action) {
         // Erreur réseau / refus API : toast danger avec le message renvoyé.
         showToast('Erreur', (error && error.message) || 'Erreur inconnue', 'danger');
     } finally {
+        // Bandeau levé EN PREMIER : tout chemin de sortie doit le faire
+        // disparaître, avant la restauration du bouton.
+        AppHealthActivity.clear(slug);
         // En succès le re-sonde re-rend la grille (carte neuve) ; en échec on
         // restaure le bouton pour ne pas laisser la carte bloquée « occupée ».
         if (btn) { btn.classList.remove('loading'); btn.innerHTML = '⋯'; btn.title = 'Actions'; }
         if (col) col.style.opacity = '';
-        if (line) line.remove();
     }
 }
 
