@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from app.models import Application, ServiceAccount
 from app.workshop_service import local_repo_origin_url
+from tests.conftest import get_auth_header
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -155,3 +156,42 @@ async def test_register_without_local_repo_noop(client, apps_root: Path, tmp_pat
             select(Application).where(Application.slug == "app-noclone")
         )).scalar_one()
         assert row.git_repo_url is None
+
+
+# ── Route admin bulk (POST /api/apps/sync-git-urls) ──
+# En-têtes admin : le conftest n'expose pas de fixture admin_headers — mirroir
+# test_api_apps.py : fixture admin_token + get_auth_header.
+
+
+async def test_sync_git_urls_fills_missing_only(client, admin_token, apps_root: Path, tmp_path: Path):
+    _make_repo(apps_root, "app-sync1", "https://github.com/owner/one.git")
+    for slug, port in (("app-sync1", 9104), ("app-sync2", 9105)):
+        resp = await _register(client, tmp_path, {"slug": slug, "api_port": port})
+        assert resp.status_code == 200, f"{resp.status_code}: {resp.text}"
+    from app.database import async_session_maker
+    async with async_session_maker() as db:
+        # État ciblé par la route bulk : app enregistrée AVANT la feature
+        # (URL jamais backfillée) — le backfill au register (cf. Task 2)
+        # aurait sinon déjà rempli app-sync1 ici, et il n'y aurait plus
+        # rien à remplir (la route ne touche que les apps sans URL).
+        row1 = (await db.execute(
+            select(Application).where(Application.slug == "app-sync1")
+        )).scalar_one()
+        row1.git_repo_url = None
+        row = (await db.execute(
+            select(Application).where(Application.slug == "app-sync2")
+        )).scalar_one()
+        row.git_repo_url = "https://github.com/manual/two.git"
+        await db.commit()
+
+    resp = await client.post("/api/apps/sync-git-urls", headers=get_auth_header(admin_token))
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["filled"] == 1
+    assert body["slugs"] == ["app-sync1"]
+
+
+async def test_sync_git_urls_without_clones(client, admin_token, apps_root: Path):
+    resp = await client.post("/api/apps/sync-git-urls", headers=get_auth_header(admin_token))
+    assert resp.status_code == 200
+    assert resp.json()["filled"] == 0

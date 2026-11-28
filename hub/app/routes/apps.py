@@ -3635,6 +3635,34 @@ async def update_app(
     return app
 
 
+@router.post("/sync-git-urls")
+async def sync_git_repo_urls(
+    db: AsyncSession = Depends(get_db),
+    _admin: User = Depends(get_current_admin),
+):
+    """Backfill git_repo_url des apps SANS URL, depuis leur clone local.
+
+    Complément de l'auto-détection au register/déploiement : remplit le parc
+    existant d'un coup. Jamais d'écrasement : seules les apps sans
+    git_repo_url sont traitées.
+    """
+    from app.workshop_service import local_repo_origin_url
+
+    result = await db.execute(
+        select(Application).where(Application.git_repo_url.is_(None))
+    )
+    apps = result.scalars().all()
+    filled: list[str] = []
+    for app_row in apps:
+        origin = await local_repo_origin_url(app_row.slug)
+        if origin:
+            app_row.git_repo_url = origin
+            filled.append(app_row.slug)
+    if filled:
+        await db.commit()
+    return {"checked": len(apps), "filled": len(filled), "slugs": filled}
+
+
 @router.delete("/{app_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_app(
     app_id: int,
