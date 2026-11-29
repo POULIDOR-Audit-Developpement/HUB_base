@@ -866,20 +866,20 @@ function renderAdminTagUsersTable() {
     const pager = `<div class="pref-pager">
         <span>${start + 1}–${start + pageUsers.length} sur ${list.length}</span>
         <span class="pref-pager-pages">
-            <button type="button" class="pref-pager-btn" data-action="adminTagUsersPage" data-arg1="prev" title="Page précédente"${s.page <= 1 ? ' disabled' : ''}>‹</button>
+            <button type="button" class="pref-pager-btn" data-action="adminTagUsersPage" data-arg1="$el" data-arg2="prev" title="Page précédente"${s.page <= 1 ? ' disabled' : ''}>‹</button>
             ${pages.map(p => p === '…'
                 ? '<span class="pref-pager-ellipsis">…</span>'
-                : `<button type="button" class="pref-pager-btn${p === s.page ? ' active' : ''}" data-action="adminTagUsersPage" data-arg1="${p}" title="Page ${p}"${p === s.page ? ' aria-current="page"' : ''}>${p}</button>`
+                : `<button type="button" class="pref-pager-btn${p === s.page ? ' active' : ''}" data-action="adminTagUsersPage" data-arg1="$el" data-arg2="${p}" title="Page ${p}"${p === s.page ? ' aria-current="page"' : ''}>${p}</button>`
             ).join('')}
-            <button type="button" class="pref-pager-btn" data-action="adminTagUsersPage" data-arg1="next" title="Page suivante"${s.page >= totalPages ? ' disabled' : ''}>›</button>
+            <button type="button" class="pref-pager-btn" data-action="adminTagUsersPage" data-arg1="$el" data-arg2="next" title="Page suivante"${s.page >= totalPages ? ' disabled' : ''}>›</button>
         </span>
     </div>`;
 
     container.innerHTML = `
         <table class="table table-striped table-hover align-middle mb-0 pref-table">
             <thead><tr>
-                <th scope="col" class="pref-th-sort" data-action="adminTagUsersSort" data-arg1="username" aria-sort="${ariaSort('username')}" title="Trier par utilisateur">Utilisateur${sortArrow('username')}</th>
-                <th scope="col" class="pref-th-sort" data-action="adminTagUsersSort" data-arg1="primary" aria-sort="${ariaSort('primary')}" title="Trier par secteur principal">Secteur principal ★${sortArrow('primary')}</th>
+                <th scope="col" class="pref-th-sort" data-action="adminTagUsersSort" data-arg1="$el" data-arg2="username" aria-sort="${ariaSort('username')}" title="Trier par utilisateur">Utilisateur${sortArrow('username')}</th>
+                <th scope="col" class="pref-th-sort" data-action="adminTagUsersSort" data-arg1="$el" data-arg2="primary" aria-sort="${ariaSort('primary')}" title="Trier par secteur principal">Secteur principal ★${sortArrow('primary')}</th>
                 <th scope="col">Préférences</th>
                 <th scope="col">Groupes</th>
                 <th scope="col">Actions</th>
