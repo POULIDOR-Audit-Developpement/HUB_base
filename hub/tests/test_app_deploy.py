@@ -445,9 +445,11 @@ def _socle_appdir(tmp_path, dockerfile, env_example="APP_SLUG=old\n", compose=No
 
 @pytest.mark.asyncio
 async def test_run_deployment_fails_explicitly_when_socle_image_missing(async_session, monkeypatch, tmp_path):
-    """Image socle absente du Docker local (constat VM 2026-11-26) : le pipeline
-    dit la vraie cause — image nommée + remède — AVANT `make build`, au lieu de
-    mourir plus loin sur un « pull access denied » buildkit."""
+    """Image socle absente du Docker local ET source HUBsocle non montée
+    (constat VM 2026-11-26) : le pipeline dit la vraie cause — image nommée +
+    remède — AVANT `make build`, au lieu de mourir plus loin sur un
+    « pull access denied » buildkit. Sans source socle, aucun build local
+    n'est tenté (échec explicite immédiat)."""
     import app.deploy_precheck as dp
     import app.deploy_service as ds
 
@@ -456,6 +458,7 @@ async def test_run_deployment_fails_explicitly_when_socle_image_missing(async_se
 
     calls = _install_fake_exec(monkeypatch, [(0, b"clone")])
     monkeypatch.setattr(dp, "_docker_image_state", lambda ref: "absent")
+    monkeypatch.setattr(ds, "SOCLE_DIR", tmp_path / "hubsocle-absent")
     monkeypatch.setattr(ds, "_wait_healthy", lambda *a, **k: asyncio.sleep(0, result=True))
     monkeypatch.setattr(ds.get_settings(), "apps_host_path", str(tmp_path))
 
@@ -467,7 +470,7 @@ async def test_run_deployment_fails_explicitly_when_socle_image_missing(async_se
     logs = dep.logs or ""
     assert "poulidor/socle-api:2.40.2" in logs
     assert "./hubctl socle build" in logs
-    assert len(calls) == 1, "aucun build ne doit être tenté sans l'image socle"
+    assert len(calls) == 1, "sans source socle montée, aucun build ne doit être tenté"
 
 
 @pytest.mark.asyncio
@@ -522,6 +525,143 @@ async def test_run_deployment_continues_when_socle_image_unverifiable(async_sess
     assert inspected == []
     assert "Image socle non vérifiée" in (dep.logs or "")
     assert any("build" in c["cmd"] for c in calls)
+
+
+# ---- Garantie image socle (constat VM 29/11/2026) -------------------------
+#
+# Le chemin UI ne doit plus dépendre d'un `./hubctl socle build` préalable :
+# sur précheck fail, le pipeline tente le build LOCAL depuis la copie HUBsocle
+# montée dans le conteneur (parité hubctl _ensure_socle_image, jamais de pull
+# — doctrine « image locale, jamais sur un registry »).
+
+_SOCLE_ENV_PINNED = "APP_SLUG=old\nAPP_SOCLE_VERSION=2.40.2\n"
+
+
+def _socle_source(tmp_path, version="2.40.2"):
+    """Copie HUBsocle « montée » factice (VERSION + Dockerfiles des 2 images)."""
+    src = tmp_path / "hubsocle-monte"
+    (src / "images" / "api").mkdir(parents=True)
+    (src / "images" / "web").mkdir(parents=True)
+    (src / "VERSION").write_text(f"{version}\n")
+    (src / "images" / "api" / "Dockerfile").write_text("FROM python:3.11-slim\n")
+    (src / "images" / "web" / "Dockerfile").write_text("FROM nginx:alpine\n")
+    return src
+
+
+@pytest.mark.asyncio
+async def test_run_deployment_builds_missing_socle_images_locally(async_session, monkeypatch, tmp_path):
+    """Image socle absente + source HUBsocle montée : le pipeline construit
+    localement l'image manquante (tags dérivés de VERSION montée, build-arg
+    SOCLE_VERSION, parité hubctl socle.py) puis poursuit build/up."""
+    import app.deploy_precheck as dp
+    import app.deploy_service as ds
+
+    dep_id = await _mk_deployment(async_session)
+    _socle_appdir(tmp_path, "ARG SOCLE_VERSION\nFROM poulidor/socle-api:${SOCLE_VERSION}\n",
+                  env_example=_SOCLE_ENV_PINNED, compose=_SOCLE_COMPOSE)
+    source = _socle_source(tmp_path, version="2.40.2")
+
+    calls = _install_fake_exec(monkeypatch, [(0, b"clone")])
+    monkeypatch.setattr(dp, "_docker_image_state",
+                        lambda ref: "present" if any(c["cmd"][0] == "docker" for c in calls) else "absent")
+    monkeypatch.setattr(ds, "SOCLE_DIR", source)
+    monkeypatch.setattr(ds, "_wait_healthy", lambda *a, **k: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(ds.get_settings(), "apps_host_path", str(tmp_path))
+
+    await ds._run_deployment(dep_id, "exemple-app", session_factory=lambda: _CtxSession(async_session))
+
+    dep = await async_session.get(AppDeployment, dep_id)
+    await async_session.refresh(dep)
+    assert dep.status == "success"
+    builds = [c for c in calls if c["cmd"][0] == "docker"]
+    assert len(builds) == 1, "seule l'image manquante attendue par l'app doit être construite"
+    build = builds[0]["cmd"]
+    assert build[build.index("-t") + 1] == "poulidor/socle-api:2.40.2"
+    assert build[build.index("--build-arg") + 1] == "SOCLE_VERSION=2.40.2"
+    assert str(source) in build  # contexte de build = copie HUBsocle montée
+    logs = dep.logs or ""
+    assert "construite" in logs
+
+
+@pytest.mark.asyncio
+async def test_run_deployment_socle_build_failure_fails_explicitly(async_session, monkeypatch, tmp_path):
+    """Build socle local en échec : le déploiement échoue avec la vraie cause
+    (image nommée + remède hubctl) — jamais de poursuite muette vers make."""
+    import app.deploy_precheck as dp
+    import app.deploy_service as ds
+
+    dep_id = await _mk_deployment(async_session)
+    _socle_appdir(tmp_path, "ARG SOCLE_VERSION\nFROM poulidor/socle-api:${SOCLE_VERSION}\n",
+                  env_example=_SOCLE_ENV_PINNED, compose=_SOCLE_COMPOSE)
+    source = _socle_source(tmp_path, version="2.40.2")
+
+    calls = _install_fake_exec(monkeypatch, [(0, b"clone"), (1, b"ERROR: failed to solve")])
+    monkeypatch.setattr(dp, "_docker_image_state", lambda ref: "absent")
+    monkeypatch.setattr(ds, "SOCLE_DIR", source)
+    monkeypatch.setattr(ds, "_wait_healthy", lambda *a, **k: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(ds.get_settings(), "apps_host_path", str(tmp_path))
+
+    await ds._run_deployment(dep_id, "exemple-app", session_factory=lambda: _CtxSession(async_session))
+
+    dep = await async_session.get(AppDeployment, dep_id)
+    await async_session.refresh(dep)
+    assert dep.status == "failed"
+    logs = dep.logs or ""
+    assert "Build socle échoué" in logs
+    assert "poulidor/socle-api:2.40.2" in logs, "la cause d'origine reste nommée"
+    assert "./hubctl socle build" in logs
+    assert len(calls) == 2, "pas de make build après l'échec de la garantie socle"
+
+
+@pytest.mark.asyncio
+async def test_run_deployment_socle_version_drift_fails_named(async_session, monkeypatch, tmp_path):
+    """Drift de version : HUBsocle monté en 2.40.4, l'app demande 2.40.2 → les
+    images construites ne couvrent pas le pin. Échec nommant les DEUX versions
+    (build inutile évité au tag faux, jamais d'image mensongère)."""
+    import app.deploy_precheck as dp
+    import app.deploy_service as ds
+
+    dep_id = await _mk_deployment(async_session)
+    _socle_appdir(tmp_path, "ARG SOCLE_VERSION\nFROM poulidor/socle-api:${SOCLE_VERSION}\n",
+                  env_example=_SOCLE_ENV_PINNED, compose=_SOCLE_COMPOSE)
+    source = _socle_source(tmp_path, version="2.40.4")
+
+    calls = _install_fake_exec(monkeypatch, [(0, b"clone")])
+    monkeypatch.setattr(dp, "_docker_image_state",
+                        lambda ref: "present" if ref.endswith(":2.40.4") else "absent")
+    monkeypatch.setattr(ds, "SOCLE_DIR", source)
+    monkeypatch.setattr(ds, "_wait_healthy", lambda *a, **k: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(ds.get_settings(), "apps_host_path", str(tmp_path))
+
+    await ds._run_deployment(dep_id, "exemple-app", session_factory=lambda: _CtxSession(async_session))
+
+    dep = await async_session.get(AppDeployment, dep_id)
+    await async_session.refresh(dep)
+    assert dep.status == "failed"
+    logs = dep.logs or ""
+    assert "drift" in logs.lower()
+    assert "2.40.4" in logs, "la version construite doit être nommée"
+    assert "2.40.2" in logs, "la version attendue par l'app doit être nommée"
+    assert len(calls) == 1, "aucun build ne doit tenter un tag mensonger (drift détecté avant build)"
+
+
+@pytest.mark.asyncio
+async def test_ensure_socle_images_refuses_invalid_version(monkeypatch, tmp_path):
+    """VERSION illisible dans la copie montée : refus immédiat, aucun docker
+    build tenté, remède hubctl retourné."""
+    import app.deploy_service as ds
+
+    src = tmp_path / "hs"
+    src.mkdir()
+    (src / "VERSION").write_text("deux.point.quatre\n")
+    calls = _install_fake_exec(monkeypatch, [])
+    monkeypatch.setattr(ds, "SOCLE_DIR", src)
+
+    ok, lines = await ds._ensure_socle_images(["poulidor/socle-api:1.2.3"])
+
+    assert ok is False
+    assert any("./hubctl socle build" in line for line in lines)
+    assert calls == [], "aucun docker build ne doit être tenté avec une VERSION illisible"
 
 
 @pytest.mark.asyncio
