@@ -5,6 +5,18 @@
 
 ---
 
+## [3.118.0] - 29 novembre 2026
+
+### ⚡ Préférence « ignorable » — les optionnelles ne déclenchent plus la popup d'onboarding
+
+- migration 072 (idempotente) : `tag_categories.onboarding_optional BOOLEAN NOT NULL DEFAULT false` — défaut = comportement actuel inchangé ;
+- modèle + schémas Create/Update/Response + routes create/PATCH : nouveau switch admin « Popup de bienvenue : ne pas déclencher » (masqué en mode Droit, sans objet pour les droits) ;
+- `_compute_onboarding_reason` : les optionnelles sont exclues des règles `newcat` et `onboarding` (garde `mandatory` : sans AUCUNE catégorie obligatoire active, personne n'est nagé — un user ne voyant que des droits, ou dont la catégorie a été désactivée, n'a plus de popup à vide) ; `primary_lost`/`primary_missing` inchangés ; `GET /tags/categories/active` continue d'exposer les optionnelles (remplissables dans « Mes préférences ») ;
+- modale admin : reset/hydratation/envoi du champ (create et update), badge « Optionnelle » en colonne Type ;
+- tests : classe `TestCategoryOnboardingOptional` (10 tests — sémantique, re-nag après bascule inverse, primaire inchangé, `categories/active`), extension du test de contrat front ; suite tags élargie 104 passed, collection complète 2226 tests OK, E2E navigateur (popup absente au login avec optionnelle seule, badge, hydratation switch).
+
+---
+
 ## [3.117.2] - 29 novembre 2026
 
 ### 📣 Pour les utilisateurs
