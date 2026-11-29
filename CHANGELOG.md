@@ -5,6 +5,19 @@
 
 ---
 
+## [3.117.2] - 29 novembre 2026
+
+### 📣 Pour les utilisateurs
+- **Corrigé** : dans la page Préférences, les boutons « Libre / Droit (admin) » et « Unique / Multiples » ne répondaient plus au clic — c'est réparé, la création d'une préférence réservée aux admins fonctionne à nouveau.
+- **Corrigé** : passer une préférence de « Droit » à « Libre » en choisissant aussi « Unique » et/ou un secteur principal ★ ne demande plus deux enregistrements — une seule sauvegarde suffit.
+- **Corrigé** : la pagination et le tri de l'onglet Utilisateurs, ainsi que le sélecteur « Lier une application » d'un droit, fonctionnent de nouveau.
+
+### ⚡ Toggles préférences muets + force R1 après bascule
+- front : le délégateur data-action passe les arguments positionnels (`$el` = élément cliqué) ; les handlers signés `(el, val)` de la modale préférences recevaient `val=undefined` → toggles Libre/Droit et Unique/Multiples inertes, select « Lier une application » mort, pagination et tri de l'onglet Utilisateurs muets (aucune erreur console, aucun effet). Markup aligné sur la convention documentée (`data-arg1="$el"` + valeur en `data-arg2`) et nouveau test de contrat délégation↔handlers (`frontend/tests/test_tag_action_delegation_contract.mjs`, simule parseArgs d'app.js et appelle les vraies fonctions du module).
+- backend : `PATCH /api/tags/categories/{slug}` — la force R1 (droit = cumulable, sans ★) s'appliquait avant la bascule d'attribution, écrasant `is_multiple`/`primary_enabled` demandés dans la même requête (double sauvegarde obligatoire). La force s'applique désormais sur l'état final d'assignment ; test dédié ajouté (rouge avant fix).
+
+---
+
 ## [3.117.1] - 28 novembre 2026
 
 ### ⚡ Fix cycle atelier : purge des volumes externes `{ws_slug}-*` (parité UI remove/ship)
