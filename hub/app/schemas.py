@@ -2319,6 +2319,8 @@ class TagCategoryCreate(BaseModel):
     assignment: str = Field(default='user', pattern=r'^(user|admin)$')
     # « Applications concernées » (renseignement, pas un filtre du jeton)
     app_ids: list[int] = Field(default_factory=list)
+    # Spec 2026-11-29 : ne déclenche pas la popup d'onboarding
+    onboarding_optional: bool = Field(default=False)
 
     @model_validator(mode='after')
     def validate_source_app(self):
@@ -2338,6 +2340,8 @@ class TagCategoryUpdate(BaseModel):
     primary_enabled: Optional[bool] = None
     # Groupes & droits (071) : bascule Libre <-> Droit (409 si la catégorie sert)
     assignment: Optional[str] = Field(None, pattern=r'^(user|admin)$')
+    # Spec 2026-11-29 : ne déclenche pas la popup d'onboarding
+    onboarding_optional: Optional[bool] = None
     # Remplacement complet des « Applications concernées » si fourni
     app_ids: Optional[list[int]] = None
 
@@ -2366,6 +2370,8 @@ class TagCategoryResponse(BaseModel):
     values: list[str]
     is_active: bool
     primary_enabled: bool = False
+    # Spec 2026-11-29 : ne déclenche pas la popup d'onboarding
+    onboarding_optional: bool = False
     created_at: datetime
     updated_at: datetime
     # Groupes & droits (071) : "user" (préférence libre) | "admin" (droit métier)

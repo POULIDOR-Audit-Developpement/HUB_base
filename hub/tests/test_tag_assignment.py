@@ -169,7 +169,10 @@ class TestRightsHiddenFromUsers:
     async def test_onboarding_reason_ignores_droits(self, client, admin_user, test_user):
         await self._create_droit(client, admin_user)
         data = (await client.get("/api/tags/my", params={"with_reason": 1}, headers=_make_user_headers(test_user))).json()
-        assert data["onboarding_reason"] == "onboarding"      # et non « newcat »
+        # Spec 2026-11-29 (garde `mandatory`) : sans AUCUNE catégorie obligatoire,
+        # personne n'a à être nagé — un user ne voyant qu'un droit (jamais nagé,
+        # R2) n'a plus de raison d'onboarding (était « onboarding » avant).
+        assert data["onboarding_reason"] is None
 
     @pytest.mark.asyncio
     async def test_libre_values_are_unchanged(self, client, admin_user, test_user):
@@ -179,3 +182,119 @@ class TestRightsHiddenFromUsers:
         await client.put("/api/tags/my", json={"tags": {"secteurs": ["Nord"]}}, headers=_make_user_headers(test_user))
         data = (await client.get("/api/tags/my", headers=_make_user_headers(test_user))).json()
         assert data["tags"] == {"secteurs": ["Nord"]}
+
+
+class TestCategoryOnboardingOptional:
+    """Switch admin « Popup de bienvenue : ne pas déclencher » (spec 2026-11-29)."""
+
+    async def _create(self, client, admin_headers, **overrides):
+        payload = {"slug": "optionnelle", "label": "Optionnelle", "source": "csv",
+                   "values": ["a", "b"], "onboarding_optional": True}
+        payload.update(overrides)
+        return await client.post("/api/tags/categories", json=payload, headers=admin_headers)
+
+    @pytest.mark.asyncio
+    async def test_create_with_optional_echoes_true(self, client, admin_user):
+        r = await self._create(client, _make_admin_headers(admin_user))
+        assert r.status_code == 201, r.text
+        assert r.json()["onboarding_optional"] is True
+
+    @pytest.mark.asyncio
+    async def test_default_is_false(self, client, admin_user):
+        r = await client.post("/api/tags/categories", json={
+            "slug": "classique", "label": "Classique", "source": "csv", "values": ["a"]},
+            headers=_make_admin_headers(admin_user))
+        assert r.status_code == 201 and r.json()["onboarding_optional"] is False
+
+    @pytest.mark.asyncio
+    async def test_patch_toggles_optional(self, client, admin_user):
+        h = _make_admin_headers(admin_user)
+        await self._create(client, h)
+        r = await client.patch("/api/tags/categories/optionnelle",
+                               json={"onboarding_optional": False}, headers=h)
+        assert r.status_code == 200 and r.json()["onboarding_optional"] is False
+
+    @pytest.mark.asyncio
+    async def test_all_optional_categories_never_trigger_onboarding(self, client, admin_user, test_user):
+        # catégorie optionnelle seule, jamais vue, user sans choix → pas de popup
+        h = _make_admin_headers(admin_user)
+        await self._create(client, h)
+        r = await client.get("/api/tags/my?with_reason=1", headers=_make_user_headers(test_user))
+        assert r.json()["onboarding_reason"] is None
+
+    @pytest.mark.asyncio
+    async def test_mandatory_category_still_triggers_newcat(self, client, admin_user, test_user):
+        # même scénario avec une catégorie classique → newcat (régression)
+        h = _make_admin_headers(admin_user)
+        await self._create(client, h, slug="classique", label="Classique",
+                           onboarding_optional=False)
+        r = await client.get("/api/tags/my?with_reason=1", headers=_make_user_headers(test_user))
+        assert r.json()["onboarding_reason"] == "newcat"
+
+    @pytest.mark.asyncio
+    async def test_optional_toggle_back_to_mandatory_retriggers_newcat(self, client, admin_user, test_user):
+        # jamais ackée : optionnelle → None ; bascule en obligatoire → newcat
+        # (re-nag des utilisateurs jamais ackés — review focus #2)
+        h = _make_admin_headers(admin_user)
+        await self._create(client, h)
+        uh = _make_user_headers(test_user)
+        assert (await client.get("/api/tags/my?with_reason=1", headers=uh)).json()["onboarding_reason"] is None
+        await client.patch("/api/tags/categories/optionnelle",
+                           json={"onboarding_optional": False}, headers=h)
+        assert (await client.get("/api/tags/my?with_reason=1", headers=uh)).json()["onboarding_reason"] == "newcat"
+
+    @pytest.mark.asyncio
+    async def test_toggle_back_renags_even_acked_user(self, client, admin_user, test_user):
+        # utilisateur AYANT acké : la bascule optionnelle → obligatoire le re-nage
+        # aussi (raison onboarding : présentée mais sans choix — le `seen` persiste,
+        # donc newcat ne s'applique plus).
+        h = _make_admin_headers(admin_user)
+        await self._create(client, h)
+        uh = _make_user_headers(test_user)
+        await client.post("/api/tags/my/acknowledge", json={"categories": ["optionnelle"]}, headers=uh)
+        assert (await client.get("/api/tags/my?with_reason=1", headers=uh)).json()["onboarding_reason"] is None
+        await client.patch("/api/tags/categories/optionnelle",
+                           json={"onboarding_optional": False}, headers=h)
+        assert (await client.get("/api/tags/my?with_reason=1", headers=uh)).json()["onboarding_reason"] == "onboarding"
+
+    @pytest.mark.asyncio
+    async def test_onboarding_reason_targets_mandatory_categories_only(
+        self, client, async_session, admin_user, test_user
+    ):
+        # obligatoire remplie + optionnelle vide → None ; obligatoire vide → onboarding
+        # (ack de la seule obligatoire pour neutraliser la règle 1 newcat ;
+        # PUT /my étant un upsert sans suppression, l'inverse « seule
+        # l'optionnelle remplie » est monté directement en base)
+        from app.models import TagCategory, UserTag
+        h = _make_admin_headers(admin_user)
+        await self._create(client, h, slug="oblig", label="Oblig", onboarding_optional=False)
+        await self._create(client, h)  # optionnelle
+        uh = _make_user_headers(test_user)
+        await client.post("/api/tags/my/acknowledge", json={"categories": ["oblig"]}, headers=uh)
+        await client.put("/api/tags/my", json={"tags": {"oblig": ["a"]}}, headers=uh)
+        assert (await client.get("/api/tags/my?with_reason=1", headers=uh)).json()["onboarding_reason"] is None
+        # inverse : seule l'optionnelle remplie → onboarding (vise les obligatoires)
+        cats = {c.slug: c for c in (await async_session.execute(
+            select(TagCategory).where(TagCategory.slug.in_(["oblig", "optionnelle"])))).scalars()}
+        for ut in (await async_session.execute(
+                select(UserTag).where(UserTag.category_id == cats["oblig"].id))).scalars():
+            await async_session.delete(ut)
+        async_session.add(UserTag(user_id=test_user.id, category_id=cats["optionnelle"].id, value="a"))
+        await async_session.commit()
+        assert (await client.get("/api/tags/my?with_reason=1", headers=uh)).json()["onboarding_reason"] == "onboarding"
+
+    @pytest.mark.asyncio
+    async def test_primary_rules_unaffected_by_optional(self, client, admin_user, test_user):
+        # optionnelle primary_enabled remplie sans primaire → primary_missing (inchangé)
+        h = _make_admin_headers(admin_user)
+        await self._create(client, h, primary_enabled=True)
+        uh = _make_user_headers(test_user)
+        await client.put("/api/tags/my", json={"tags": {"optionnelle": ["a"]}}, headers=uh)
+        assert (await client.get("/api/tags/my?with_reason=1", headers=uh)).json()["onboarding_reason"] == "primary_missing"
+
+    @pytest.mark.asyncio
+    async def test_active_categories_still_return_optional(self, client, admin_user, test_user):
+        # la catégorie optionnelle reste « affichable » dans Mes préférences
+        await self._create(client, _make_admin_headers(admin_user))
+        r = await client.get("/api/tags/categories/active", headers=_make_user_headers(test_user))
+        assert [c["slug"] for c in r.json()["categories"]] == ["optionnelle"]

@@ -553,6 +553,7 @@ async def create_category(
         m2m_endpoint=data.m2m_endpoint,
         values=data.values,
         primary_enabled=False if is_admin_assignment else data.primary_enabled,
+        onboarding_optional=data.onboarding_optional,
         assignment=data.assignment,
     )
     db.add(category)
@@ -638,6 +639,8 @@ async def update_category(
         category.m2m_endpoint = data.m2m_endpoint
     if data.primary_enabled is not None:
         category.primary_enabled = data.primary_enabled
+    if data.onboarding_optional is not None:
+        category.onboarding_optional = data.onboarding_optional
 
     # Bascule de source (ex. csv → m2m depuis la modale admin, bouton
     # « Synchroniser depuis l'application ») : valider l'app source.
@@ -849,8 +852,9 @@ async def _compute_onboarding_reason(db: AsyncSession, user_id: int) -> str | No
     seen = set(await _get_user_seen(db, user_id))
     cats_by_slug = {c.slug: c for c in active_cats}
 
-    # 1. newcat : catégories actives jamais présentées (ack).
-    if any(c.slug not in seen for c in active_cats):
+    # 1. newcat : catégories actives jamais présentées (ack) — hors optionnelles
+    #    (spec 2026-11-29 : une optionnelle ne nag personne).
+    if any(c.slug not in seen for c in active_cats if not c.onboarding_optional):
         return "newcat"
 
     tags = await _get_user_tags(db, user_id)
@@ -871,8 +875,13 @@ async def _compute_onboarding_reason(db: AsyncSession, user_id: int) -> str | No
         if cat.primary_enabled and tags.get(cat.slug) and cat.slug not in primary:
             return "primary_missing"
 
-    # 4. onboarding : aucune valeur dans une catégorie active.
-    if not tags:
+    # 4. onboarding : aucune valeur dans une catégorie obligatoire (les
+    #    optionnelles ne nagent pas — spec 2026-11-29). Garde `mandatory` :
+    #    s'il n'existe AUCUNE catégorie obligatoire, personne n'a à être nagé,
+    #    même sans choix (any([]) serait sinon faux et déclencherait
+    #    « onboarding » à tort).
+    mandatory = [c for c in active_cats if not c.onboarding_optional]
+    if mandatory and not any(tags.get(c.slug) for c in mandatory):
         return "onboarding"
 
     return None
