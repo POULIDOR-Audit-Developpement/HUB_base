@@ -51,7 +51,7 @@ from app.m2m_catalog_export import build_m2m_catalog_export
 from app.repo_access import check_repo_access
 from app.github_client import load_db_token, normalize_github_url, parse_github_url, fetch_github_json
 from app.hub_app_manifest import check_manifest, REASON_MISSING, REASON_UNVERIFIABLE
-from app.health_checker import get_container_state
+from app.health_checker import get_container_state, get_app_health_status
 
 router = APIRouter(prefix="/api/apps", tags=["Applications"])
 settings = get_settings()
@@ -684,8 +684,10 @@ async def list_apps(
 ):
     """Liste les applications (admin voit tout, user voit les siennes)
     
-    Retourne également le rôle de l'utilisateur courant sur chaque app (my_role).
-    Les indicateurs Docker/health ne sont plus inclus ici pour une réponse instantanée.
+    Retourne également le rôle de l'utilisateur courant sur chaque app (my_role)
+    et l'état runtime health_status ('healthy'|'unhealthy'|'stopped', null si
+    inconnu) lu depuis le cache du health checker — dict lookup pur, aucun ping
+    ni appel Docker à la lecture (réponse instantanée).
     Les changements de statut arrivent en temps réel via SSE.
     
     Paramètre workshop_filter (admin uniquement, ignoré pour les users) :
@@ -755,7 +757,8 @@ async def list_apps(
                 app_version=app.version,
                 is_favorite=app.id in favorite_app_ids,
                 group=_group_brief(app),
-                last_deployment=last_deployments.get(app.slug)
+                last_deployment=last_deployments.get(app.slug),
+                health_status=get_app_health_status(app.slug)
             )
             for app in apps
         ]
@@ -776,7 +779,8 @@ async def list_apps(
                 app_version=ar.application.version,
                 is_favorite=ar.application.id in favorite_app_ids,
                 group=_group_brief(ar.application),
-                last_deployment=last_deployments.get(ar.application.slug)
+                last_deployment=last_deployments.get(ar.application.slug),
+                health_status=get_app_health_status(ar.application.slug)
             )
             for ar in sorted_roles
         ]
@@ -809,7 +813,8 @@ async def list_apps(
                     app_version=ws_app.version,
                     is_favorite=ws_app.id in favorite_app_ids,
                     group=_group_brief(ws_app),
-                    last_deployment=last_deployments.get(ws_app.slug)
+                    last_deployment=last_deployments.get(ws_app.slug),
+                    health_status=get_app_health_status(ws_app.slug)
                 )
                 for ws_app in ws_apps
             ]
