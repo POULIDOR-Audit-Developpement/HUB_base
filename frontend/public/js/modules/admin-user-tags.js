@@ -116,7 +116,8 @@ function _syncTagFormMultipleUI() {
 // ─── Contrôle segmenté Libre | Droit (admin) ──────────────────────
 // L'état est porté par l'input caché #tagFormAssignment ("user" | "admin") :
 // même principe que #tagFormIsMultiple pour le type de choix. En « Droit »,
-// type de choix et ★ disparaissent au profit des « Applications concernées ».
+// type de choix, ★ et le switch d'onboarding optionnel disparaissent au
+// profit des « Applications concernées ».
 
 function setTagFormAssignment(el, val) {
     const state = document.getElementById('tagFormAssignment');
@@ -133,9 +134,11 @@ function _syncTagFormAssignmentUI() {
     if (droitBtn) droitBtn.setAttribute('aria-pressed', String(admin));
     const multipleGroup = document.getElementById('tagFormMultipleGroup');
     const primaryGroup = document.getElementById('tagFormPrimaryGroup');
+    const optionalGroup = document.getElementById('tagFormOptionalGroup');
     const droitGroup = document.getElementById('tagFormDroitGroup');
     if (multipleGroup) multipleGroup.classList.toggle('d-none', admin);
     if (primaryGroup) primaryGroup.classList.toggle('d-none', admin);
+    if (optionalGroup) optionalGroup.classList.toggle('d-none', admin);
     if (droitGroup) droitGroup.classList.toggle('d-none', !admin);
     // Aide figée quand la catégorie est utilisée (posé par showTagCategoryModal).
     const hint = document.getElementById('tagFormAttributionHint');
@@ -244,7 +247,8 @@ function renderTagCategoriesTable(categories) {
             </td>
             <td>${cat.is_multiple
                 ? '<span class="pref-badge pref-badge-multi">Multiples</span>'
-                : '<span class="pref-badge pref-badge-unique">Unique</span>'}</td>
+                : '<span class="pref-badge pref-badge-unique">Unique</span>'
+            }${cat.onboarding_optional ? ' <span class="pref-badge pref-badge-manual" title="Ne déclenche pas la popup d\'onboarding">Optionnelle</span>' : ''}</td>
             <td>${cat.primary_enabled
                 ? '<span class="pref-badge pref-badge-star" title="Secteur principal autorisé">★ Activé</span>'
                 : '<span class="pref-cat-none">—</span>'}</td>
@@ -291,6 +295,7 @@ async function showTagCategoryModal(slug) {
     document.getElementById('tagFormLabel').value = '';
     document.getElementById('tagFormIsMultiple').checked = false;
     document.getElementById('tagFormPrimaryEnabled').checked = false;
+    document.getElementById('tagFormOnboardingOptional').checked = false;
     document.getElementById('tagFormSourceCsv').checked = true;
     document.getElementById('tagFormSourceM2m').checked = false;
     document.getElementById('tagFormSourceApp').value = '';
@@ -323,6 +328,7 @@ async function showTagCategoryModal(slug) {
                 document.getElementById('tagFormLabel').value = cat.label;
                 document.getElementById('tagFormIsMultiple').checked = cat.is_multiple;
                 document.getElementById('tagFormPrimaryEnabled').checked = !!cat.primary_enabled;
+                document.getElementById('tagFormOnboardingOptional').checked = !!cat.onboarding_optional;
                 if (cat.source === 'm2m') {
                     document.getElementById('tagFormSourceM2m').checked = true;
                     document.getElementById('tagFormSourceAppGroup').classList.remove('d-none');
@@ -447,6 +453,7 @@ async function handleSaveTagCategory() {
     const label = document.getElementById('tagFormLabel').value.trim();
     const isMultiple = document.getElementById('tagFormIsMultiple').checked;
     const primaryEnabled = document.getElementById('tagFormPrimaryEnabled').checked;
+    const onboardingOptional = document.getElementById('tagFormOnboardingOptional').checked;
     const source = document.getElementById('tagFormSourceM2m').checked ? 'm2m' : 'csv';
     const sourceAppId = source === 'm2m' ? parseInt(document.getElementById('tagFormSourceApp').value) || null : null;
     const m2mTable = source === 'm2m' ? document.getElementById('tagFormM2mTable').value : '';
@@ -467,7 +474,7 @@ async function handleSaveTagCategory() {
         const slug = existing ? existing.slug : slugify(label);
 
         if (existing) {
-            const updateData = { label, is_multiple: isMultiple, values, is_active: existing.is_active, primary_enabled: primaryEnabled };
+            const updateData = { label, is_multiple: isMultiple, values, is_active: existing.is_active, primary_enabled: primaryEnabled, onboarding_optional: onboardingOptional };
             if (source === 'm2m') updateData.m2m_endpoint = m2mEndpoint;
             // Attribution et applications concernées : envoyées seulement si
             // changées (toute présence est auditee et remplacee côté serveur).
@@ -481,7 +488,7 @@ async function handleSaveTagCategory() {
             if (!slug) { showToast('Le nom ne permet pas de générer un identifiant valide', 'danger'); return; }
             // m2m_endpoint: str non-Optional côté backend (default '/api/tags/export')
             // — ne pas envoyer la clé quand elle est nulle (source csv), sinon 422.
-            const payload = { slug, label, is_multiple: isMultiple, source, source_app_id: sourceAppId, values, primary_enabled: primaryEnabled, assignment, app_ids: _tagFormAppIds };
+            const payload = { slug, label, is_multiple: isMultiple, source, source_app_id: sourceAppId, values, primary_enabled: primaryEnabled, onboarding_optional: onboardingOptional, assignment, app_ids: _tagFormAppIds };
             if (m2mEndpoint) payload.m2m_endpoint = m2mEndpoint;
             await api.createTagCategory(payload);
             showToast('Préférence créée', 'success');

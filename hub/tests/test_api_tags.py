@@ -1165,10 +1165,11 @@ class TestOnboardingReason:
         response = await client.get("/api/tags/my?with_reason=1", headers=user_headers)
         assert response.status_code == 200
         data = response.json()
-        # Primaire filtrée (catégorie inactive) et raison recalculée : plus de
-        # tags actifs → 'onboarding', sans erreur.
+        # Primaire filtrée (catégorie inactive) et raison recalculée sans erreur.
+        # Spec 2026-11-29 (garde `mandatory`) : plus aucune catégorie obligatoire
+        # active → personne à nager → None (était « onboarding » avant).
         assert data["primary"] == {}
-        assert data["onboarding_reason"] == "onboarding"
+        assert data["onboarding_reason"] is None
 
     @pytest.mark.asyncio
     async def test_get_my_without_reason_flag_skips_computation(

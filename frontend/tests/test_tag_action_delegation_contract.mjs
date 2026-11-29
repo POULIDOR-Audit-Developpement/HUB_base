@@ -72,6 +72,8 @@ const ids = {
     tagSegMultiple: elStub({ aria: { 'aria-pressed': 'false' } }),
     tagFormMultipleGroup: elStub({}),
     tagFormPrimaryGroup: elStub({}),
+    tagFormOptionalGroup: elStub({}),
+    tagFormOnboardingOptional: elStub({ checked: false }),
     tagFormDroitGroup: elStub({ classes: ['d-none'] }),
     tagFormAttributionHint: elStub({}),
     adminTagUsersTable: null, // rendu no-op (container absent → return)
@@ -84,6 +86,7 @@ globalThis.document = { getElementById: id => ids[id] ?? null };
 ;globalThis.__delegationTest = {
     setTagFormAssignment, setTagFormMultiple, addTagFormApp,
     adminTagUsersSort, adminTagUsersPage, _adminUsersState,
+    renderTagCategoriesTable, handleSaveTagCategory,
 };`
 );
 const t = globalThis.__delegationTest;
@@ -169,6 +172,52 @@ const html = readFileSync(indexPath, 'utf8');
     assert.equal(t._adminUsersState.sortKey, 'primary', 'clic tri : sortKey doit valoir primary');
     t.adminTagUsersSort(elStub({}), 'primary');
     assert.equal(t._adminUsersState.sortDir, 'desc', 'second clic tri : direction doit basculer en desc');
+}
+
+// ===== 6. Switch « Popup de bienvenue : ne pas déclencher » =====
+{
+    const switchMarkup = html.match(/<input[^>]*id="tagFormOnboardingOptional"[^>]*>/);
+    assert.ok(switchMarkup, 'switch tagFormOnboardingOptional introuvable dans la modale');
+    assert.match(switchMarkup[0], /form-check-input/);
+    // groupe masqué en mode Droit : _syncTagFormAssignmentUI bascule son wrapper
+    t.setTagFormAssignment(elStub({}), 'admin');
+    assert.equal(ids.tagFormOptionalGroup._classes.has('d-none'), true,
+        'le groupe Optionnelle doit être masqué en mode Droit');
+    t.setTagFormAssignment(elStub({}), 'user');
+    assert.equal(ids.tagFormOptionalGroup._classes.has('d-none'), false);
+
+    // badge « Optionnelle » dans la table
+    ids.adminTagUsersTable = null; // pas de table users ici
+    const container = elStub({});
+    globalThis.document.getElementById = id => id === 'adminUserTagsTable' ? container : ids[id] ?? null;
+    t.renderTagCategoriesTable([{ slug: 'opt', label: 'Opt', is_multiple: true,
+        primary_enabled: false, is_active: true, assignment: 'user',
+        onboarding_optional: true, values: ['a'], apps: [] }]);
+    assert.match(container.innerHTML, /Optionnelle/);
+
+    // payload de sauvegarde : onboarding_optional envoyé (create)
+    let captured = null;
+    globalThis.api = {
+        getTagCategories: async () => ({ categories: [] }),
+        createTagCategory: async p => { captured = p; return p; },
+        updateTagCategory: async () => ({}),
+        getAllApps: async () => [],
+        getUsersWithTags: async () => [],
+    };
+    ids.tagFormLabel = elStub({ value: 'Test Opt' });
+    ids.tagFormIsMultiple = elStub({ checked: false });
+    ids.tagFormPrimaryEnabled = elStub({ checked: false });
+    ids.tagFormSourceM2m = elStub({ checked: false });
+    ids.tagFormSourceApp = elStub({ value: '' });
+    ids.tagFormM2mTable = elStub({ value: '' });
+    ids.tagFormM2mColumn = elStub({ value: '' });
+    ids.tagFormValues = elStub({ value: 'a\nb' });
+    ids.tagFormAssignment = elStub({ value: 'user' });
+    ids.tagFormOnboardingOptional = elStub({ checked: true });
+    ids.tagFormSourceCsv = elStub({ checked: true });
+    await t.handleSaveTagCategory();
+    assert.equal(captured.onboarding_optional, true,
+        'handleSaveTagCategory doit envoyer onboarding_optional au create');
 }
 
 console.log('OK — contrat délégation ↔ handlers préférences respecté');

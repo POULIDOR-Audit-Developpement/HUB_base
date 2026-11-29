@@ -118,6 +118,8 @@ class TagCategory(Base):
     is_active = Column(Boolean, default=True, nullable=False)
     # Refonte préférences (068) : autorise le choix d'un secteur principal
     primary_enabled = Column(Boolean, nullable=False, default=False)
+    # Spec 2026-11-29 : ne déclenche pas la popup d'onboarding
+    onboarding_optional = Column(Boolean, nullable=False, default=False)
     # Groupes & droits (071) : "user" (préférence libre) | "admin" (droit métier)
     assignment = Column(String(20), nullable=False, default="user", server_default="user")
     created_at = Column(DateTime, default=utcnow)
