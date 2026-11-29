@@ -5,6 +5,45 @@
 
 ---
 
+## [3.121.0] - 30 novembre 2026
+
+### ⚡ Portail : grisage et blocage du clic des apps offline/down sur « Mes Applications »
+
+Cause racine : depuis `7e340df` (14/02), `GET /api/apps/` ne renvoyait plus
+l'état runtime et le grisage initial du rendu avait été supprimé avec ; le
+grisage ne survivait qu'en SSE réactif (`app_health_changed`), restreint à
+`unhealthy` (jamais `stopped` — `316813c`), sans état initial au chargement,
+no-op pour les apps groupées (cartes absentes du DOM), et le clic n'était
+jamais bloqué.
+
+- **API** (`routes/apps.py`, `schemas.py`) : nouveau champ `health_status`
+  (`'healthy' | 'unhealthy' | 'stopped'`, `null` si inconnu) sur
+  `AppResponse` (hérité par `AppResponseWithMyRole`), hydraté depuis le cache
+  du health checker via `get_app_health_status` — dict lookup pur, aucun ping
+  ni appel Docker à la lecture (réponse instantanée, doctrine `7e340df`
+  préservée). Hydratation aux 3 branches de `list_apps` (admin, user prod,
+  user atelier). Tests TDD `test_apps_list_health_status.py`.
+- **Portail** (`dashboard.js`) : grisage au rendu si `health_status` non-null
+  ≠ `'healthy'` (`stopped` → « Arrêtée », `unhealthy` → « Hors ligne ») ;
+  `null` = indéterminé → jamais grisée (pas de faux grisage au boot). Badge
+  d'état plein contraste en coin de carte (`.app-status-badge`), grey statique
+  (opacité + grayscale sur `.card-body`, aucune animation). Garde-fou
+  centralisé dans `openAppFromCard` : toute carte `data-unavailable="true"`
+  déclenche `appCardUnavailable` (toast explicite par raison : arrêtée /
+  hors ligne / désactivée / pas d'URL) au lieu d'ouvrir l'app.
+- **Groupes** : tuiles de groupe avec badge « X/Y indisponibles »
+  (`refreshGroupBadges`), modale de groupe rendue via `renderAppTile`
+  (grisage identique, couvert par `updateAppCardStatus` en
+  `querySelectorAll`).
+- **SSE** (`sse.js`, `admin-apps.js`) : `app_health_changed` met à jour le
+  cache `dashboardApps` (les modales ouvertes ensuite portent le bon statut)
+  et `updateAppCardStatus` aligné sur la règle de rendu (tout non-healthy),
+  bascule classe/dataset/badge/`data-action` puis recalcule les badges de
+  groupe. Branche `docker_status_changed` (sans émetteur backend à ce jour)
+  conservée.
+
+---
+
 ## [3.120.0] - 29 novembre 2026
 
 ### ⚡ Déploiement UI : garantie images socle — build local depuis la copie HUBsocle montée
