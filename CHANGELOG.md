@@ -5,6 +5,18 @@
 
 ---
 
+## [3.119.0] - 29 novembre 2026
+
+### ⚡ « Groupes concernés » — lier des groupes depuis la modale d'une catégorie Droit
+
+- modale catégorie mode Droit : nouvelle section « Groupes concernés » — chips des groupes accordant le droit avec leurs valeurs (valeurs obsolètes marquées « (valeur supprimée) » et conservées dans le payload), « Lier un groupe… » avec cases à cocher de valeurs + raccourci « tout cocher », détachement avec confirm si valeurs persistées ; état réinitialisé/hydraté à chaque ouverture ;
+- sauvegarde : validation précoce (un groupe lié doit garder au moins une valeur — bloqué avant toute écriture), application différée après le succès catégorie via `PATCH /api/user-groups/{slug}` par groupe modifié (remplacement complet construit depuis les droits courants : autres catégories préservées, audit et notification SSE serveurs inchangés), échecs isolés en toast nominatif ;
+- badge d'attribution enrichi : « Droit · apps · M groupes » (`in_use.groups`) ;
+- modale Groupe : état vide clarifié quand aucune catégorie Droit n'existe (« créez-en une dans l'onglet Catégories… » — le piège UX constaté) ;
+- zéro backend nouveau (GET/PATCH `/api/user-groups` réutilisés) ; test de contrat front étendu (rendu, interactions, diff→PATCH, blocage, fail-soft), 8/8 fichiers verts ; E2E navigateur validé (liaison groupe `test` → `user_group_rights`, badge, hydratation, cohérence bidirectionnelle onglet Groupes, détachement).
+
+---
+
 ## [3.118.0] - 29 novembre 2026
 
 ### ⚡ Préférence « ignorable » — les optionnelles ne déclenchent plus la popup d'onboarding
