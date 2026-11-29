@@ -5,6 +5,38 @@
 
 ---
 
+## [3.120.0] - 29 novembre 2026
+
+### ⚡ Déploiement UI : garantie images socle — build local depuis la copie HUBsocle montée
+
+- `deploy_service._ensure_socle_images` : sur précheck « image socle » en
+  échec, le pipeline construit LOCALEMENT les images `poulidor/socle-*`
+  manquantes depuis la copie HUBsocle montée dans hub-api (parité hubctl
+  `_ensure_socle_image` : tags dérivés de `VERSION` du checkout, build-arg
+  `SOCLE_VERSION`, contextes `images/api` + `images/web`, budget 1800 s) —
+  au lieu de condamner le déploiement. Doctrine offline-first inchangée :
+  jamais de pull ; un login Docker Hub ne résoudrait rien (images jamais
+  publiées). Constat VM 2026-11-29 (DIPEC, 35/38 apps sur la base socle).
+- Drift de version refusé AVANT tout build : `VERSION` du checkout monté ≠
+  pin de l'app → échec immédiat nommant les deux versions (une image taguée
+  au pin avec un contenu d'une autre version serait mensongère). Source
+  HUBsocle absente du conteneur → échec explicite avec remède
+  `./hubctl socle build` (comportement conservé).
+- `deploy_precheck.check_socle_images_full` : variante du précheck retournant
+  la liste des refs manquants (le wrapper `check_socle_images` garde son
+  contrat) — la garantie a besoin des tags exacts, pas seulement du message.
+- `docker-compose.yml` : montage ro de la source HUBsocle dans hub-api
+  (`SOCLE_HOST_PATH`, défaut `../HUBsocle` = layout méta/install.sh ;
+  documenté dans `.env.example`). Le socket-proxy autorise déjà `BUILD`
+  (audit 02/11) — aucune ouverture supplémentaire.
+- Tests (TDD, +5) : build local réussi puis poursuite build/up, échec de
+  build explicite avec remède, drift nommé sans build tenté, source absente
+  (échec immédiat), `VERSION` illisible refusée sans subprocess. Suites :
+  deploy 99 verts, hub complet 2302 verts (hôte xdist) + 2230 verts dans le
+  conteneur (`make test-docker`, montage exercé).
+
+---
+
 ## [3.119.0] - 29 novembre 2026
 
 ### ⚡ « Groupes concernés » — lier des groupes depuis la modale d'une catégorie Droit

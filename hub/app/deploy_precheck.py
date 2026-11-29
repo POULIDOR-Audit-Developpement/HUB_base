@@ -538,7 +538,7 @@ def _from_lookup(scope: dict[str, str], build_args: dict[str, str], env: dict[st
     return lookup
 
 
-def _check_socle_images(repo_dir: Path) -> tuple[str, str]:
+def _check_socle_images(repo_dir: Path) -> tuple[str, str, list[str]]:
     refs: dict[str, str] = {}          # référence d'image → Dockerfile qui l'exige
     unresolved: dict[str, None] = {}   # versions non résolubles (ordre conservé)
     env = _load_env(repo_dir)
@@ -573,7 +573,7 @@ def _check_socle_images(repo_dir: Path) -> tuple[str, str]:
                     continue
                 refs.setdefault(f"{image}:{tag}", rel)
     if not refs and not unresolved:
-        return "ok", ""
+        return "ok", "", []
 
     states = {ref: _docker_image_state(ref) for ref in refs}
     missing = [r for r, state in states.items() if state == "absent"]
@@ -590,20 +590,35 @@ def _check_socle_images(repo_dir: Path) -> tuple[str, str]:
         if len(missing) == 1:
             return "fail", (
                 f"Image socle {listed} attendue mais absente du Docker local — {remedy}."
-            )
+            ), missing
         return "fail", (
             f"Images socle attendues mais absentes du Docker local — {remedy} : {listed}."
-        )
+        ), missing
     if unresolved or "unknown" in states.values():
         reasons = [f"version non résoluble : {u}" for u in unresolved]
         reasons += [f"{r} ({refs[r]}) non inspectable — démon Docker ou droit "
                     f"d'accès indisponible"
                     for r, state in states.items() if state == "unknown"]
-        return "warn", "Image socle non vérifiée — " + " ; ".join(reasons) + "."
+        return "warn", "Image socle non vérifiée — " + " ; ".join(reasons) + ".", []
     listed = ", ".join(f"{r} ({refs[r]})" for r in refs)
     if len(refs) == 1:
-        return "ok", f"Image socle présente : {listed}"
-    return "ok", f"Images socle présentes : {listed}"
+        return "ok", f"Image socle présente : {listed}", []
+    return "ok", f"Images socle présentes : {listed}", []
+
+
+def check_socle_images_full(repo_dir) -> tuple[str, str, list[str]]:
+    """Précheck « image socle » avec la liste des refs manquants.
+
+    Variante pour le pipeline de déploiement : la garantie locale
+    (deploy_service._ensure_socle_images) a besoin des tags exacts à
+    construire, pas seulement du message. Même contrat que
+    `check_socle_images` sinon — ne lève jamais.
+    """
+    try:
+        return _check_socle_images(Path(repo_dir))
+    except Exception as e:  # défensif
+        logger.warning("Precheck image socle %s : %s", repo_dir, e)
+        return "warn", f"Image socle non vérifiée (erreur du précheck : {e})", []
 
 
 def check_socle_images(repo_dir) -> tuple[str, str]:
@@ -619,8 +634,5 @@ def check_socle_images(repo_dir) -> tuple[str, str]:
 
     Ne lève jamais (un précheck ne doit pas casser un déploiement).
     """
-    try:
-        return _check_socle_images(Path(repo_dir))
-    except Exception as e:  # défensif
-        logger.warning("Precheck image socle %s : %s", repo_dir, e)
-        return "warn", f"Image socle non vérifiée (erreur du précheck : {e})"
+    status, detail, _missing = check_socle_images_full(repo_dir)
+    return status, detail

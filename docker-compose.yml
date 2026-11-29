@@ -245,6 +245,13 @@ services:
       # APPS_HOST_PATH est obligatoire (aucun défaut : chemin propre à chaque
       # installation, écrit par install.sh).
       - ${APPS_HOST_PATH:?Définir APPS_HOST_PATH dans .env}:${APPS_HOST_PATH:?Définir APPS_HOST_PATH dans .env}:rw
+      # Source HUBsocle (garantie image socle du déploiement UI, constat
+      # 29/11/2026) : le socle construit LOCALEMENT les images poulidor/socle-*
+      # manquantes depuis cette copie — jamais de pull (doctrine offline-first).
+      # Défaut = layout méta (../HUBsocle, identique install.sh et stations
+      # parc) ; override SOCLE_HOST_PATH dans .env si l'arborescence diffère.
+      # Copie absente/vide → échec explicite avec remède `./hubctl socle build`.
+      - ${SOCLE_HOST_PATH:-../HUBsocle}:/code/hubsocle:ro
       # Certificats PKI (CA + cert serveur), partagés avec le frontend
       - ./certs:/code/certs:rw
       # Routage par noms (chantier B) : zone DNS + vhosts SNI générés par

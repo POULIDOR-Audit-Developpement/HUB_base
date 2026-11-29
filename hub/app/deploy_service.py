@@ -3,7 +3,9 @@
 
 """Déploiement automatique des apps du parc (spec 2026-08-18-auto-deploy-apps).
 
-Pipeline : git clone/pull --ff-only -> .env -> précheck image socle ->
+Pipeline : git clone/pull --ff-only -> .env -> garantie image socle (précheck,
+puis build local des images manquantes depuis la copie HUBsocle montée —
+jamais de pull : doctrine offline-first) ->
 make build && make up (parité voie manuelle : make build/up incluent le
 sync-env de l'app) -> health check. Un déploiement à la fois (lock asyncio global).
 App sans Makefile = échec explicite (jamais de `docker compose` nu sans
@@ -123,7 +125,24 @@ TIMEOUT_CLONE = 300
 TIMEOUT_BUILD = 900
 TIMEOUT_UP = 180
 TIMEOUT_HEALTH = 120
+# Budget du build d'UNE image de base socle — parité hubctl SOCLE_BUILD_TIMEOUT
+# (le cache Docker conserve l'avancement entre tentatives, cf. socle.py).
+TIMEOUT_SOCLE_BUILD = 1800
 LOGS_CAP = 100_000
+
+# Copie HUBsocle montée en ro dans le conteneur hub-api (docker-compose :
+# SOCLE_HOST_PATH, défaut ../HUBsocle = layout méta/install.sh). Source du
+# build local des images socle — l'app du pipeline UI ne dépend plus d'un
+# `./hubctl socle build` préalable sur l'hôte (constat VM 2026-11-29).
+SOCLE_DIR = Path(os.environ.get("HUBSOCLE_MOUNT", "/code/hubsocle"))
+# (image, dockerfile relatif, contexte relatif) — parité hubctl socle.py
+_SOCLE_BUILDS = (
+    ("poulidor/socle-api", "images/api/Dockerfile", "."),
+    ("poulidor/socle-web", "images/web/Dockerfile", "images/web"),
+)
+# SemVer strict : la VERSION est interpolée dans un tag d'image — tout autre
+# contenu est refusé (injection impossible via un tag).
+_SOCLE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 
 _deploy_semaphore: asyncio.Semaphore | None = None
 
@@ -265,6 +284,95 @@ async def _run_cmd(cmd: list[str], cwd: Path, timeout: int,
     return output
 
 
+def _socle_build_commands(version: str) -> list[list[str]]:
+    """Commandes docker build des images socle — parité hubctl socle.socle_build
+    (contextes et dockerfiles identiques), exécutées via le socket-proxy."""
+    root = str(SOCLE_DIR)
+    commands: list[list[str]] = []
+    for image, dockerfile, ctx in _SOCLE_BUILDS:
+        context = root if ctx == "." else f"{root}/{ctx}"
+        commands.append([
+            "docker", "build",
+            "-f", f"{root}/{dockerfile}",
+            "--build-arg", f"SOCLE_VERSION={version}",
+            "-t", f"{image}:{version}",
+            context,
+        ])
+    return commands
+
+
+async def _ensure_socle_images(missing_refs: list[str]) -> tuple[bool, list[str]]:
+    """Garantie image socle du déploiement UI (parité hubctl
+    _ensure_socle_image) : construit LOCALEMENT les images poulidor/socle-*
+    manquantes depuis la copie HUBsocle montée dans le conteneur.
+
+    Jamais de pull — doctrine offline-first (« image locale, jamais sur un
+    registry », deploy_precheck) ; un login Docker Hub ne résoudrait rien,
+    les images ne sont publiées nulle part. Seules les refs attendus par
+    l'app (précheck) sont construits — on ne rebâtit pas ce qui existe.
+
+    Retourne (ok, lignes de journal). ok=False → le déploiement échoue avec
+    le remède `./hubctl socle build` ; ok=True mais les refs restent absents
+    au re-check → drift de version (HUBsocle monté ≠ pin de l'app), l'appelant
+    produit l'échec nommé.
+    """
+    lines: list[str] = []
+    try:
+        version = (SOCLE_DIR / "VERSION").read_text().strip()
+    except OSError:
+        lines.append(
+            f"⚠️ Source socle indisponible dans le conteneur ({SOCLE_DIR}/VERSION "
+            "absent — montage HUBsocle absent de cette installation) : "
+            "lancez `./hubctl socle build` sur l'hôte puis relancez le déploiement."
+        )
+        return False, lines
+    if not _SOCLE_VERSION_RE.fullmatch(version):
+        lines.append(
+            f"⚠️ VERSION socle illisible ({version[:40]!r}) — build refusé, "
+            "lancez `./hubctl socle build` sur l'hôte."
+        )
+        return False, lines
+    build_tags = {cmd[cmd.index("-t") + 1] for cmd in _socle_build_commands(version)}
+    useful = [ref for ref in missing_refs if ref in build_tags]
+    if not useful:
+        # Drift de version : construire un tag au pin de l'app avec le contenu
+        # d'une autre VERSION produirait une image mensongère — refus immédiat.
+        lines.append(
+            f"⚠️ Drift de version : HUBsocle monté = {version}, l'app attend "
+            f"{', '.join(missing_refs)} — aucune image construite. Mettez à jour "
+            "le parc (checkout HUBsocle, `./hubctl update hub`) ou réalignez le "
+            "pin APP_SOCLE_VERSION de l'app, puis relancez."
+        )
+        return False, lines
+    lines.append(
+        f"🧱 Socle {version} : construction locale de {len(useful)} image(s) "
+        f"(budget {TIMEOUT_SOCLE_BUILD}s)…"
+    )
+    env_base = compose_base_env()
+    for cmd in _socle_build_commands(version):
+        tag = cmd[cmd.index("-t") + 1]
+        if tag not in useful:
+            continue
+        try:
+            await _run_cmd(cmd, SOCLE_DIR, TIMEOUT_SOCLE_BUILD, env_base=env_base)
+        except DeployTimeout:
+            lines.append(
+                f"⏳ Timeout ({TIMEOUT_SOCLE_BUILD}s) sur le build de {tag} — "
+                "relancez `./hubctl socle build` (le cache Docker conserve "
+                "l'avancement) puis relancez le déploiement."
+            )
+            return False, lines
+        except RuntimeError as e:
+            lines.append(
+                f"⚠️ Build socle échoué ({tag}) : {str(e)[-600:]} — "
+                "vérifiez le checkout HUBsocle monté ou lancez "
+                "`./hubctl socle build` sur l'hôte."
+            )
+            return False, lines
+        lines.append(f"✅ {tag} construite")
+    return True, lines
+
+
 async def _wait_healthy(api_port: int, timeout: int = TIMEOUT_HEALTH) -> bool:
     host = get_settings().get_hub_host()
     url = f"http://{host}:{api_port}/api/health"
@@ -387,15 +495,43 @@ async def _run_deployment(deployment_id: int, slug: str, session_factory=None) -
                     "(make build / make up) ; déployez manuellement ou "
                     "réalignez l'app sur le template."
                 )
-            # --- Précheck image socle, dernier moment pour dire la vraie cause
+            # --- Garantie image socle, dernier moment pour dire la vraie cause
             #     avant `make build` : les Dockerfile et le .env lus ici sont
             #     ceux du build (clone/pull et configuration faits). Sans lui,
             #     une image `poulidor/socle-*` absente du Docker local meurt
             #     plus loin sur un « pull access denied » buildkit sans remède
             #     (constat VM 2026-11-26). Import local : deploy_precheck
-            #     importe deploy_service. ---
-            from app.deploy_precheck import check_socle_images
-            socle_status, socle_detail = await asyncio.to_thread(check_socle_images, app_dir)
+            #     importe deploy_service. Garantie (constat VM 2026-11-29,
+            #     parité hubctl) : au lieu de condamner le déploiement, tenter
+            #     le build LOCAL des images manquantes depuis la copie HUBsocle
+            #     montée — un login Docker Hub ne résoudrait rien, les images
+            #     ne sont publiées nulle part. ---
+            from app.deploy_precheck import check_socle_images_full
+            socle_status, socle_detail, socle_missing = await asyncio.to_thread(
+                check_socle_images_full, app_dir)
+            if socle_status == "fail" and socle_missing:
+                ok, socle_lines = await _ensure_socle_images(socle_missing)
+                if socle_lines:
+                    await _update_deployment(
+                        deployment_id, factory,
+                        logs="".join(f"[{_now():%H:%M:%S}] {line}\n"
+                                     for line in socle_lines))
+                if ok:
+                    socle_status, socle_detail, socle_missing = await asyncio.to_thread(
+                        check_socle_images_full, app_dir)
+                    if socle_status == "fail":
+                        # Les images construites portent la VERSION du checkout
+                        # monté ; l'app en attend une autre → drift nommé.
+                        raise RuntimeError(
+                            "Images socle construites localement mais toujours "
+                            "absentes au tag attendu — drift de version entre le "
+                            f"HUBsocle monté et l'app. {socle_detail}"
+                        )
+                else:
+                    raise RuntimeError(
+                        f"{socle_detail} — construction locale impossible, "
+                        "voir logs ci-dessus."
+                    )
             if socle_status == "fail":
                 raise RuntimeError(socle_detail)
             if socle_detail:    # images présentes, ou avertissement non bloquant
