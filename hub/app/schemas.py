@@ -419,6 +419,11 @@ class AppResponse(AppBase):
     is_unmanaged: bool = False  # True si app non gérée (launcher-only)
     git_repo_url: Optional[str] = None
     git_sync: Optional[str] = None  # PATCH update_app uniquement : "ok" | "warning: …" | None (sync remote best-effort)
+    # État runtime depuis le cache du health checker (dict lookup, aucun ping
+    # à la lecture — cf. health_checker.get_app_health_status). 'healthy' |
+    # 'unhealthy' | 'stopped', null si inconnu (cache vide, app inactive/
+    # unmanaged/remote jamais checkée). AppResponseWithMyRole l'hérite.
+    health_status: Optional[str] = None
     
     @field_validator('is_remote', mode='before')
     @classmethod
@@ -448,7 +453,8 @@ class AppResponseWithMyRole(AppResponse):
         app_version: Optional[str] = None,
         is_favorite: bool = False,
         group: Optional[AppGroupBrief] = None,
-        last_deployment: Optional[dict] = None
+        last_deployment: Optional[dict] = None,
+        health_status: Optional[str] = None
     ) -> "AppResponseWithMyRole":
         """Crée une réponse avec le rôle de l'utilisateur courant"""
         # Gérer l'enum ApprovalStatus
@@ -482,6 +488,7 @@ class AppResponseWithMyRole(AppResponse):
             git_repo_url=getattr(app, 'git_repo_url', None),
             group=group,
             last_deployment=last_deployment,
+            health_status=health_status,
         )
 
 

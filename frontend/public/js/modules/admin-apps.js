@@ -366,37 +366,45 @@ function updateAppHealthStatusInTable(slug, healthStatus) {
 }
 
 /**
- * Met à jour le statut d'une carte d'app sur le dashboard
+ * Met à jour le statut d'une carte d'app sur le dashboard (hooks SSE
+ * docker_status_changed / app_health_changed).
+ *
+ * Règle de grisage alignée sur le rendu initial (dashboard.js /
+ * applyAppCardUnavailableState) : griser si health_status est non-null ET
+ * != 'healthy' ('stopped' → « Arrêtée », 'unhealthy' → « Hors ligne ») ;
+ * docker != 'running' → « Arrêtée » aussi. health null + docker null/running
+ * → dégrisée (null = indéterminé, on ne grise JAMAIS sur de l'inconnu).
+ * is_active=false et absence d'URL sont relus depuis le cache dashboardApps
+ * pour ne pas dégriser une carte grisée pour une autre raison.
+ * Couvre la grille ET la modale de groupe (cartes data-app-slug identiques),
+ * puis recalcule les badges « X/Y indisponibles » des tuiles de groupe.
  * @param {string} slug - Slug de l'application
- * @param {string} dockerStatus - Statut Docker ('running', 'exited', etc.)
- * @param {string} healthStatus - Statut santé ('healthy', 'unhealthy')
+ * @param {string|null} dockerStatus - Statut Docker ('running', 'exited', …) ou null
+ * @param {string|null} healthStatus - Statut santé ('healthy', 'unhealthy', 'stopped') ou null
  */
 function updateAppCardStatus(slug, dockerStatus, healthStatus) {
     if (!slug) return;
-    
-    const card = document.querySelector(`.app-card[data-app-slug="${slug}"]`);
-    if (!card) return;
-    
-    const isDockerStopped = dockerStatus && dockerStatus !== 'running';
-    const isHealthUnhealthy = healthStatus === 'unhealthy';
-    const isInMaintenance = isDockerStopped || isHealthUnhealthy;
-    
-    if (isInMaintenance) {
-        card.classList.add('app-inactive');
-        // Ajouter un badge maintenance si pas déjà présent
-        if (!card.querySelector('.maintenance-badge')) {
-            const badge = document.createElement('span');
-            badge.className = 'badge bg-warning text-dark maintenance-badge position-absolute top-0 end-0 m-2';
-            badge.innerHTML = '<i class="bi bi-tools me-1"></i>Maintenance';
-            card.style.position = 'relative';
-            card.appendChild(badge);
-        }
-    } else {
-        card.classList.remove('app-inactive');
-        // Retirer le badge maintenance
-        const badge = card.querySelector('.maintenance-badge');
-        if (badge) badge.remove();
+
+    const cards = document.querySelectorAll(`.app-card[data-app-slug="${slug}"]`);
+    if (cards.length === 0) return;
+
+    const app = (typeof dashboardApps !== 'undefined' && Array.isArray(dashboardApps))
+        ? dashboardApps.find(a => a.slug === slug)
+        : null;
+
+    let reason = null;
+    if (app && app.is_active === false) {
+        reason = 'inactive';
+    } else if (healthStatus && healthStatus !== 'healthy') {
+        reason = healthStatus === 'stopped' ? 'stopped' : 'unhealthy';
+    } else if (dockerStatus && dockerStatus !== 'running') {
+        reason = 'stopped';
+    } else if (app && !appHasLaunchUrl(app)) {
+        reason = 'no-url';
     }
+
+    cards.forEach(card => applyAppCardUnavailableState(card, reason));
+    if (typeof refreshGroupBadges === 'function') refreshGroupBadges();
 }
 
 /**
