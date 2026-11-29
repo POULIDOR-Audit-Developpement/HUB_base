@@ -2707,6 +2707,13 @@
                     </select>
                     <div class="form-text">Indique quelles applications utilisent ce droit. Il est envoyé à toutes les applications dans le jeton, comme les autres préférences.</div>
                     <div class="form-text">Un droit est toujours cumulable : pas de choix unique, pas de ★ principal.</div>
+                    <label class="form-label d-block mt-2">Groupes concernés</label>
+                    <div id="tagFormGroupRights" class="mb-2"></div>
+                    <select class="form-select form-select-sm w-auto" id="tagFormGroupPicker"
+                            aria-label="Lier un groupe" data-action="addGroupFormGroup" data-arg1="$el">
+                        <option value="">Lier un groupe…</option>
+                    </select>
+                    <div class="form-text">Les membres de ces groupes héritent des valeurs cochées — mêmes règles que l'onglet Groupes.</div>
                 </div>
 
                 <!-- ③ Valeurs -->

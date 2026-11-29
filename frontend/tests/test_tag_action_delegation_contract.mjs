@@ -87,6 +87,18 @@ globalThis.document = { getElementById: id => ids[id] ?? null };
     setTagFormAssignment, setTagFormMultiple, addTagFormApp,
     adminTagUsersSort, adminTagUsersPage, _adminUsersState,
     renderTagCategoriesTable, handleSaveTagCategory,
+    showTagCategoryModal, renderTagFormGroupRights,
+    addGroupFormGroup, removeTagFormGroup, toggleTagFormGroupAll,
+    _collectTagFormGroupRights, _applyTagFormGroupRights,
+    // État module (let) : accès lecture/écriture pour hydrater les cas de test.
+    get _tagFormGroupRights() { return _tagFormGroupRights; },
+    set _tagFormGroupRights(v) { _tagFormGroupRights = v; },
+    get _tagFormGroupRightsOriginal() { return _tagFormGroupRightsOriginal; },
+    set _tagFormGroupRightsOriginal(v) { _tagFormGroupRightsOriginal = v; },
+    get _tagFormGroupOptions() { return _tagFormGroupOptions; },
+    set _tagFormGroupOptions(v) { _tagFormGroupOptions = v; },
+    get _tagFormGroupValueOptions() { return _tagFormGroupValueOptions; },
+    set _tagFormGroupValueOptions(v) { _tagFormGroupValueOptions = v; },
 };`
 );
 const t = globalThis.__delegationTest;
@@ -218,6 +230,251 @@ const html = readFileSync(indexPath, 'utf8');
     await t.handleSaveTagCategory();
     assert.equal(captured.onboarding_optional, true,
         'handleSaveTagCategory doit envoyer onboarding_optional au create');
+}
+
+// ===== 7. Groupes concernés (modale catégorie, mode Droit) =====
+{
+    // Contrat index.html : la section vit dans #tagFormDroitGroup (mode Droit).
+    const grpDiv = html.match(/<div[^>]*id="tagFormGroupRights"[^>]*>/);
+    assert.ok(grpDiv, 'div tagFormGroupRights introuvable (section « Groupes concernés »)');
+    const grpPicker = html.match(/<select[^>]*id="tagFormGroupPicker"[^>]*>/);
+    assert.ok(grpPicker, 'select tagFormGroupPicker introuvable');
+    assert.match(grpPicker[0], /data-action="addGroupFormGroup"/,
+        'le picker doit déléguer addGroupFormGroup');
+    assert.match(grpPicker[0], /data-arg1="\$el"/,
+        'addGroupFormGroup(el) lit el.value : data-arg1="$el" requis');
+
+    // Contrat du markup généré : $el en arg1, slug en arg2 (sémantique app.js).
+    const modSrc = readFileSync(modulePath, 'utf8');
+    const allBtn = modSrc.match(/data-action="toggleTagFormGroupAll"[^>]*data-arg1="([^"]*)"/);
+    assert.ok(allBtn && allBtn[1] === '$el',
+        'toggleTagFormGroupAll(el, slug) : markup généré doit passer data-arg1="$el"');
+    const rmBtn = modSrc.match(/data-action="removeTagFormGroup"[^>]*data-arg1="([^"]*)"/);
+    assert.ok(rmBtn && rmBtn[1] === '$el',
+        'removeTagFormGroup(el, slug) : markup généré doit passer data-arg1="$el"');
+
+    // Stubs DOM de la section groupes
+    ids.tagFormGroupRights = elStub({});
+    ids.tagFormGroupPicker = elStub({});
+
+    // Rendu : chip groupe, valeurs cochées, obsolète marquée « (valeur supprimée) ».
+    t._tagFormGroupOptions = [{ slug: 'test', name: 'Test', rights: {} }];
+    t._tagFormGroupRights = { test: ['Nord', 'Obsolète'] };
+    t._tagFormGroupRightsOriginal = { test: ['Nord', 'Obsolète'] };
+    // Valeurs COURANTES de la catégorie : « Obsolète » n'en fait plus partie —
+    // parse live de #tagFormValues (pas d'override du helper).
+    ids.tagFormValues = elStub({ value: 'Nord\nSud' });
+    t.renderTagFormGroupRights();
+    assert.match(ids.tagFormGroupRights.innerHTML, /data-group="test"/,
+        'chips de valeurs portant data-group="<slug>"');
+    assert.match(ids.tagFormGroupRights.innerHTML, /value="Obsolète" checked/,
+        'valeur persistée obsolète rendue cochée');
+    assert.match(ids.tagFormGroupRights.innerHTML, /\(valeur supprimée\)/,
+        'marqueur (valeur supprimée) sur la valeur obsolète');
+    assert.match(ids.tagFormGroupRights.innerHTML, /data-action="toggleTagFormGroupAll"/,
+        'raccourci « tout cocher » rendu');
+    assert.match(ids.tagFormGroupRights.innerHTML, /data-action="removeTagFormGroup"[^>]*data-arg2="test"/,
+        '✕ rendu avec le slug en data-arg2');
+    assert.match(ids.tagFormGroupRights.innerHTML, /Test/,
+        'nom du groupe affiché (fallback slug si absent du cache)');
+    assert.match(ids.tagFormGroupPicker.innerHTML, /Lier un groupe…/,
+        'picker peuplé avec les groupes non liés');
+
+    // Lier un groupe : picker → état (aucune valeur cochée au départ)
+    t._tagFormGroupOptions = [
+        { slug: 'test', name: 'Test', rights: {} },
+        { slug: 'autre', name: 'Autre', rights: {} },
+    ];
+    t.addGroupFormGroup(elStub({ value: 'autre' }));
+    assert.deepEqual(t._tagFormGroupRights.autre, [],
+        'addGroupFormGroup : groupe lié avec un ensemble de valeurs vide');
+    assert.doesNotMatch(ids.tagFormGroupPicker.innerHTML, /value="autre"/,
+        'un groupe lié ne doit plus apparaître dans le picker');
+
+    // Détachement refusé (confirm false) : état inchangé
+    const confirmCalls = [];
+    globalThis.window = { confirm: m => { confirmCalls.push(m); return false; } };
+    t.removeTagFormGroup(elStub({}), 'test');
+    assert.equal(confirmCalls.length, 1, 'confirm requis si valeurs persistées');
+    assert.ok(t._tagFormGroupRights.test, 'refus de confirm → état inchangé');
+
+    // Détachement accepté : groupe retiré de l'état
+    globalThis.window = { confirm: () => true };
+    t.removeTagFormGroup(elStub({}), 'test');
+    assert.ok(!('test' in t._tagFormGroupRights), 'confirm accepté → groupe retiré');
+
+    // Groupe jamais persisté (lié pendant cette édition) : pas de confirm
+    let confirmCount = 0;
+    globalThis.window = { confirm: () => { confirmCount++; return true; } };
+    t.removeTagFormGroup(elStub({}), 'autre');
+    assert.equal(confirmCount, 0, 'pas de confirm pour un groupe sans valeurs persistées');
+    delete globalThis.window;
+
+    // Badge d'attribution : suffixe « · M groupes » seulement si M > 0.
+    const badgeContainer = elStub({});
+    globalThis.document.getElementById = id => id === 'adminUserTagsTable' ? badgeContainer : ids[id] ?? null;
+    t.renderTagCategoriesTable([{ slug: 'zz-droit', label: 'ZZ Droit', is_multiple: true,
+        primary_enabled: false, is_active: true, assignment: 'admin', values: ['Nord'],
+        apps: [], in_use: { users: 0, groups: 2 } }]);
+    assert.match(badgeContainer.innerHTML, /2 groupes/, 'badge : suffixe « · 2 groupes »');
+    t.renderTagCategoriesTable([{ slug: 'zz-droit', label: 'ZZ Droit', is_multiple: true,
+        primary_enabled: false, is_active: true, assignment: 'admin', values: ['Nord'],
+        apps: [], in_use: { users: 0, groups: 0 } }]);
+    assert.doesNotMatch(badgeContainer.innerHTML, /groupe/, 'badge : pas de suffixe quand 0 groupe');
+
+    // Échec getUserGroups : la modale s'ouvre quand même (fail-soft).
+    // Stubs DOM de la modale (ids touchés par showTagCategoryModal).
+    ids.tagModalTitle = elStub({});
+    ids.tagFormValuesGroup = elStub({});
+    ids.tagFormSourceAppGroup = elStub({});
+    ids.tagFormTableColGroup = elStub({});
+    globalThis.api = {
+        getUserGroups: async () => { throw new Error('boom'); },
+        getAllApps: async () => [],
+        getTagCategories: async () => ({ categories: [{ slug: 'zz-droit', label: 'ZZ Droit',
+            is_multiple: true, assignment: 'admin', values: ['Nord'], apps: [] }] }),
+    };
+    globalThis.bootstrap = { Modal: class { show() {} hide() {} } };
+    await t.showTagCategoryModal('zz-droit');
+    assert.deepEqual(t._tagFormGroupOptions, [], 'échec getUserGroups → options vides, pas de crash');
+    assert.deepEqual(t._tagFormGroupRights, {}, 'état groupes réinitialisé à l\'ouverture');
+    assert.match(ids.tagFormGroupRights.innerHTML, /Aucun groupe lié/, 'état vide affiché');
+}
+
+// ===== 8. Orchestration save : diff groupes → PATCH droits =====
+{
+    const calls = [];
+    globalThis.api = {
+        getUserGroups: async () => [],
+        updateUserGroup: async (slug, data) => { calls.push([slug, data]); return data; },
+        getTagCategories: async () => ({ categories: [] }),
+        createTagCategory: async p => p,
+        updateTagCategory: async (slug, data) => data,
+        getAllApps: async () => [],
+        getUsersWithTags: async () => [],
+    };
+
+    // Cas détachement : zz-droit retiré des droits du groupe, les AUTRES
+    // catégories (« autre-droit ») préservées — remplacement complet construit
+    // depuis group.rights courant.
+    t._tagFormGroupOptions = [{ slug: 'test', name: 'Test',
+        rights: { 'autre-droit': ['x'], 'zz-droit': ['Nord', 'Obsolète'] } }];
+    t._tagFormGroupRightsOriginal = { test: ['Nord', 'Obsolète'] };
+    t._tagFormGroupRights = {};
+    const r1 = await t._applyTagFormGroupRights('zz-droit');
+    assert.equal(r1.applied, 1);
+    assert.deepEqual(r1.failed, []);
+    assert.deepEqual(calls[0], ['test', { rights: { 'autre-droit': ['x'] } }],
+        'zz-droit retiré, autre-droit préservé');
+
+    // Cas obsolète conservé : une modification des valeurs ne purge JAMAIS les
+    // valeurs persistées absentes de la catégorie (Review Focus 1).
+    calls.length = 0;
+    t._tagFormGroupRights = { test: ['Nord', 'Obsolète', 'Sud'] };
+    const r2 = await t._applyTagFormGroupRights('zz-droit');
+    assert.equal(r2.applied, 1);
+    assert.deepEqual(calls[0][1].rights,
+        { 'autre-droit': ['x'], 'zz-droit': ['Nord', 'Obsolète', 'Sud'] },
+        'valeurs obsolètes persistées conservées dans le payload');
+
+    // Aucun changement (même ensemble, ordre différent) → aucun appel.
+    calls.length = 0;
+    t._tagFormGroupRightsOriginal = { test: ['Nord', 'Obsolète', 'Sud'] };
+    t._tagFormGroupRights = { test: ['Obsolète', 'Nord', 'Sud'] };
+    const r3 = await t._applyTagFormGroupRights('zz-droit');
+    assert.equal(r3.applied, 0, 'même ensemble → pas de PATCH');
+    assert.deepEqual(calls, []);
+
+    // Groupe lié sans valeur → bloqué AVANT toute écriture.
+    calls.length = 0;
+    t._tagFormGroupRights = { test: [] };
+    const r4 = await t._applyTagFormGroupRights('zz-droit');
+    assert.equal(r4.applied, 0);
+    assert.equal(r4.blocked, 'Test', 'blocked nominatif (nom du groupe, pas le slug)');
+    assert.deepEqual(calls, []);
+
+    // Échec PATCH isolé → failed NOMINATIF, le groupe suivant continue.
+    calls.length = 0;
+    globalThis.api.updateUserGroup = async (slug) => {
+        if (slug === 'a') throw new Error('500');
+        calls.push(slug); return {};
+    };
+    t._tagFormGroupOptions = [{ slug: 'a', name: 'A', rights: {} }, { slug: 'b', name: 'B', rights: {} }];
+    t._tagFormGroupRightsOriginal = {};
+    t._tagFormGroupRights = { a: ['x'], b: ['y'] };
+    const r5 = await t._applyTagFormGroupRights('zz-droit');
+    assert.deepEqual(r5.failed, ['A'], 'échec collecté sous le NOM du groupe');
+    assert.ok(calls.includes('b'), 'le groupe suivant est quand même traité');
+    assert.equal(r5.applied, 1);
+
+    // Save : groupe lié sans valeur → bloqué AVANT api.getTagCategories()
+    // (aucune écriture : catégorie non créée, groupe non modifié).
+    let tagCatsCalls = 0, catWrites = 0, groupWrites = 0, lastToast = '';
+    const prevToast = globalThis.showToast;
+    globalThis.showToast = msg => { lastToast = String(msg); };
+    globalThis.api = {
+        getTagCategories: async () => { tagCatsCalls++; return { categories: [] }; },
+        createTagCategory: async p => { catWrites++; return p; },
+        updateTagCategory: async () => { catWrites++; return {}; },
+        updateUserGroup: async () => { groupWrites++; return {}; },
+        getAllApps: async () => [],
+        getUsersWithTags: async () => [],
+    };
+    t._tagFormGroupOptions = [{ slug: 'test', name: 'Test', rights: {} }];
+    t._tagFormGroupRights = { test: [] };
+    t._tagFormGroupRightsOriginal = {};
+    ids.tagFormLabel = elStub({ value: 'Blocage sans valeur' });
+    ids.tagFormIsMultiple = elStub({ checked: false });
+    ids.tagFormPrimaryEnabled = elStub({ checked: false });
+    ids.tagFormOnboardingOptional = elStub({ checked: false });
+    ids.tagFormSourceM2m = elStub({ checked: false });
+    ids.tagFormSourceApp = elStub({ value: '' });
+    ids.tagFormValues = elStub({ value: 'Nord' });
+    ids.tagFormAssignment = elStub({ value: 'admin' });
+    await t.handleSaveTagCategory();
+    assert.equal(tagCatsCalls, 0, 'validation précoce : aucun appel getTagCategories');
+    assert.equal(catWrites, 0, 'catégorie non créée');
+    assert.equal(groupWrites, 0, 'aucun appel updateUserGroup');
+    assert.match(lastToast, /Test/, 'toast nominatif (nom du groupe)');
+
+    // Save nominal : catégorie créée PUIS groupes appliqués (PATCH droits) —
+    // slug fraîchement créé utilisé, droits construits depuis group.rights.
+    calls.length = 0;
+    globalThis.api.createTagCategory = async p => { catWrites++; return p; };
+    globalThis.api.updateUserGroup = async (slug, data) => { calls.push([slug, data]); return data; };
+    t._tagFormGroupRights = { test: ['Nord'] };
+    ids.tagFormLabel = elStub({ value: 'Droit Groupes' });
+    await t.handleSaveTagCategory();
+    assert.equal(catWrites, 1, 'catégorie créée');
+    assert.deepEqual(calls, [['test', { rights: { 'droit-groupes': ['Nord'] } }]],
+        'groupes appliqués APRÈS le succès catégorie, avec les autres droits du groupe');
+    globalThis.showToast = prevToast;
+
+    // api.getUserGroups() en échec + save catégorie : OK sans appel groupe
+    // (Review Focus 4 — la modale catégorie reste fonctionnelle).
+    let updateCatCalls = 0, updateGroupCalls = 0;
+    globalThis.api = {
+        getUserGroups: async () => { throw new Error('boom'); },
+        getAllApps: async () => [],
+        getTagCategories: async () => ({ categories: [{ slug: 'zz-droit', label: 'ZZ Droit',
+            is_multiple: true, assignment: 'admin', values: ['Nord'], apps: [],
+            in_use: { users: 0, groups: 1 } }] }),
+        updateTagCategory: async (slug, data) => { updateCatCalls++; return data; },
+        updateUserGroup: async () => { updateGroupCalls++; return {}; },
+        getUsersWithTags: async () => [],
+    };
+    await t.showTagCategoryModal('zz-droit'); // réutilise les stubs DOM de la section 7
+    assert.deepEqual(t._tagFormGroupOptions, [], 'échec getUserGroups → options vides');
+    ids.tagFormLabel = elStub({ value: 'ZZ Droit' });
+    ids.tagFormValues = elStub({ value: 'Nord' });
+    ids.tagFormAssignment = elStub({ value: 'admin' });
+    ids.tagFormIsMultiple = elStub({ checked: true });
+    ids.tagFormPrimaryEnabled = elStub({ checked: false });
+    ids.tagFormOnboardingOptional = elStub({ checked: false });
+    ids.tagFormSourceM2m = elStub({ checked: false });
+    await t.handleSaveTagCategory();
+    assert.equal(updateCatCalls, 1, 'catégorie sauvegardée malgré l\'échec getUserGroups');
+    assert.equal(updateGroupCalls, 0, 'aucun appel updateUserGroup (aucun groupe lié)');
 }
 
 console.log('OK — contrat délégation ↔ handlers préférences respecté');
