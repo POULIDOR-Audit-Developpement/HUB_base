@@ -663,24 +663,25 @@ async def update_category(
     elif data.source_app_id is not None:
         category.source_app_id = data.source_app_id
 
-    # R1 : un droit reste cumulable et sans ★, quoi que envoie le client.
-    if category.assignment == "admin":
-        category.is_multiple = True
-        category.primary_enabled = False
-
-    # Attribution (R1 : un droit est forcé cumulable, sans secteur principal).
+    # Attribution (audit référençant l'ancien état).
     if assignment_changed:
         previous_assignment = category.assignment
         category.assignment = data.assignment
-        if data.assignment == "admin":
-            category.is_multiple = True
-            category.primary_enabled = False
         await log_action(
             db, admin.id, "category_assignment",
             target=category.slug,
             details=f"{previous_assignment} → {data.assignment}",
             request=request,
         )
+
+    # R1 : un droit reste cumulable et sans ★, quoi qu'envoie le client.
+    # Appliqué sur l'état FINAL (après bascule d'attribution) : basculer
+    # Droit→Libre + demander Unique/★ dans la MÊME sauvegarde doit prendre
+    # en une fois (bug 2026-11-29 : la force sur l'ancien état écrasait la
+    # demande et imposait une double sauvegarde).
+    if category.assignment == "admin":
+        category.is_multiple = True
+        category.primary_enabled = False
 
     # « Applications concernées » : remplacement complet des liaisons.
     if data.app_ids is not None:

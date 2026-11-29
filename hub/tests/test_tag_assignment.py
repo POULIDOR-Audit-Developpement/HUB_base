@@ -80,6 +80,27 @@ class TestCategoryAssignment:
         assert len(rows) == 1 and rows[0].target == "libre" and rows[0].user_id == admin_user.id
 
     @pytest.mark.asyncio
+    async def test_switch_droit_to_libre_applies_unique_and_primary_in_one_save(self, client, admin_user):
+        """Bascule Droit→Libre + Unique + ★ dans la MÊME sauvegarde.
+
+        Bug 2026-11-29 : la force R1 (droit = cumulable) s'appliquait AVANT la
+        bascule d'attribution — l'état `admin` d'alors écrasait is_multiple /
+        primary_enabled demandés, et l'admin devait sauvegarder deux fois.
+        """
+        create = await client.post("/api/tags/categories", json={
+            "slug": "bascule", "label": "Bascule", "source": "csv", "values": ["a", "b"],
+            "assignment": "admin"}, headers=_make_admin_headers(admin_user))
+        assert create.status_code == 201
+        patched = await client.patch("/api/tags/categories/bascule", json={
+            "assignment": "user", "is_multiple": False, "primary_enabled": True},
+            headers=_make_admin_headers(admin_user))
+        assert patched.status_code == 200, patched.text
+        data = patched.json()
+        assert data["assignment"] == "user"
+        assert data["is_multiple"] is False, "Unique demandé dans la même sauvegarde doit être appliqué"
+        assert data["primary_enabled"] is True, "★ demandé dans la même sauvegarde doit être appliqué"
+
+    @pytest.mark.asyncio
     async def test_apps_update_replaces_links_and_is_audited(self, client, async_session, admin_user, test_app, other_app):
         from app.models import AuditLog
         await self._create(client, admin_user, app_ids=[test_app.id])
