@@ -2666,9 +2666,9 @@
                     <input type="hidden" id="tagFormAssignment" value="user">
                     <div class="pref-seg" role="group" aria-label="Attribution">
                         <button type="button" class="pref-seg-btn" id="tagSegLibre"
-                                data-action="setTagFormAssignment" data-arg1="user" aria-pressed="true">Libre</button>
+                                data-action="setTagFormAssignment" data-arg1="$el" data-arg2="user" aria-pressed="true">Libre</button>
                         <button type="button" class="pref-seg-btn" id="tagSegDroit"
-                                data-action="setTagFormAssignment" data-arg1="admin" aria-pressed="false"><i class="bi bi-lock me-1" aria-hidden="true"></i>Droit (admin)</button>
+                                data-action="setTagFormAssignment" data-arg1="$el" data-arg2="admin" aria-pressed="false"><i class="bi bi-lock me-1" aria-hidden="true"></i>Droit (admin)</button>
                     </div>
                     <div class="form-text" id="tagFormAttributionHint">Chacun choisit ses valeurs dans « Mes préférences ».</div>
                 </div>
@@ -2678,9 +2678,9 @@
                     <input type="checkbox" id="tagFormIsMultiple" class="d-none">
                     <div class="pref-seg" role="group" aria-label="Type de choix">
                         <button type="button" class="pref-seg-btn" id="tagSegUnique"
-                                data-action="setTagFormMultiple" data-arg1="0" aria-pressed="true">Unique</button>
+                                data-action="setTagFormMultiple" data-arg1="$el" data-arg2="0" aria-pressed="true">Unique</button>
                         <button type="button" class="pref-seg-btn" id="tagSegMultiple"
-                                data-action="setTagFormMultiple" data-arg1="1" aria-pressed="false">Multiples</button>
+                                data-action="setTagFormMultiple" data-arg1="$el" data-arg2="1" aria-pressed="false">Multiples</button>
                     </div>
                     <div class="form-text">Unique = un seul choix possible · Multiples = plusieurs sélectionnables.</div>
                 </div>
@@ -2695,7 +2695,7 @@
                     <label class="form-label d-block">Applications concernées</label>
                     <div id="tagFormApps" class="mb-2"></div>
                     <select class="form-select form-select-sm w-auto" id="tagFormAppPicker"
-                            aria-label="Lier une application" data-action="addTagFormApp">
+                            aria-label="Lier une application" data-action="addTagFormApp" data-arg1="$el">
                         <option value="">Lier une application…</option>
                     </select>
                     <div class="form-text">Indique quelles applications utilisent ce droit. Il est envoyé à toutes les applications dans le jeton, comme les autres préférences.</div>
