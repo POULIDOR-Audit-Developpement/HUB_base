@@ -18,6 +18,13 @@ let _adminCatSearchTerm = '';     // filtre client courant (label/slug)
 let _adminCatSearchTimer = null;  // debounce ~200 ms
 let _tagFormAppIds = [];          // « Applications concernées » de la modale (ids)
 let _tagFormAppOptions = [];      // cache {id, name, slug} pour libeller les chips
+// « Groupes concernés » de la modale catégorie (mode Droit) — cf. spec
+// 2026-11-29-groupes-concernes-categorie : l'état vit dans la modale et
+// l'application sur les groupes est différée au save (slug requis côté
+// serveur pour la validation des valeurs).
+let _tagFormGroupRights = {};         // état du form {groupSlug: [valeurs cochées]}
+let _tagFormGroupRightsOriginal = {}; // copie d'hydratation (diff au save)
+let _tagFormGroupOptions = [];        // cache api.getUserGroups() (fail-soft → [])
 
 // Onglet Utilisateurs
 const _adminUsersState = {
@@ -190,6 +197,160 @@ function renderTagFormApps() {
     }).join('');
 }
 
+// ─── « Groupes concernés » (modale catégorie, mode Droit) ─────────
+// Rétro-lien éditable : les groupes accordant ce droit sont listés avec leurs
+// valeurs (chips), modifiables ici ; l'application sur les groupes (PATCH
+// /api/user-groups/{slug}, remplacement complet des droits) est différée au
+// clic sur « Créer/Enregistrer » — cf. _applyTagFormGroupRights.
+
+/** Valeurs courantes de la catégorie : parse live de #tagFormValues. */
+function _tagFormGroupValueOptions() {
+    const el = document.getElementById('tagFormValues');
+    const raw = (el && typeof el.value === 'string') ? el.value : '';
+    return raw ? raw.split('\n').map(v => v.trim()).filter(Boolean) : [];
+}
+
+/**
+ * Rendu de la section : un bloc par groupe lié (tête nom + « tout cocher » +
+ * ✕), chips de valeurs (persistées cochées en premier, obsolètes marquées
+ * « (valeur supprimée) », puis les valeurs courantes non cochées), et le
+ * picker « Lier un groupe… » peuplé avec les groupes non liés (tri par nom).
+ */
+function renderTagFormGroupRights() {
+    const container = document.getElementById('tagFormGroupRights');
+    if (!container) return;
+    const slugs = Object.keys(_tagFormGroupRights);
+    const valueOptions = _tagFormGroupValueOptions();
+    if (!slugs.length) {
+        container.innerHTML = '<span class="pref-cat-none">Aucun groupe lié — le droit s\'accorde individuellement ou via « Lier un groupe… »</span>';
+    } else {
+        container.innerHTML = slugs.map(slug => {
+            const group = _tagFormGroupOptions.find(g => g && g.slug === slug);
+            const name = (group && (group.name || group.slug)) || slug;
+            const linked = Array.isArray(_tagFormGroupRights[slug]) ? _tagFormGroupRights[slug] : [];
+            const chip = (val, checked, obsolete) => {
+                const cls = 'pref-chip' + (obsolete ? ' pref-chip-obsolete' : '');
+                const text = obsolete
+                    ? escapeHtml(val) + ' <span class="pref-grp-obsolete-hint">(valeur supprimée)</span>'
+                    : escapeHtml(val);
+                return '<label class="' + cls + '">'
+                    + '<input type="checkbox" data-group="' + escapeAttr(slug) + '" value="' + escapeAttr(val) + '"' + (checked ? ' checked' : '') + (obsolete ? ' data-obsolete="1"' : '') + '>'
+                    + '<i class="bi bi-check-lg pref-chip-check" aria-hidden="true"></i><span>' + text + '</span></label>';
+            };
+            // Valeurs persistées d'abord (cochées — obsolètes incluses : purge
+            // silencieuse interdite), puis les valeurs courantes non cochées.
+            const chips = linked.map(v => chip(v, true, !valueOptions.includes(v))).join('')
+                + valueOptions.filter(v => !linked.includes(v)).map(v => chip(v, false, false)).join('');
+            return '<div class="pref-grp-bloc">'
+                + '<div class="pref-grp-bloc-head"><span class="pref-cat-name">' + escapeHtml(name) + '</span>'
+                + '<button type="button" class="btn btn-link p-0 ms-1" data-action="toggleTagFormGroupAll" data-arg1="$el" data-arg2="' + escapeAttr(slug) + '" title="Tout cocher / tout décocher les valeurs de ce groupe">tout cocher</button>'
+                + '<button type="button" class="btn btn-link p-0 ms-1 align-baseline" data-action="removeTagFormGroup" data-arg1="$el" data-arg2="' + escapeAttr(slug) + '" title="Retirer ce groupe" aria-label="Retirer le groupe ' + escapeAttr(name) + '"><i class="bi bi-x-lg" aria-hidden="true"></i></button></div>'
+                + '<div class="pref-chips">' + chips + '</div>'
+                + '</div>';
+        }).join('');
+    }
+    const picker = document.getElementById('tagFormGroupPicker');
+    if (picker) {
+        const free = _tagFormGroupOptions
+            .filter(g => g && g.slug && !(g.slug in _tagFormGroupRights))
+            .slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+        picker.innerHTML = '<option value="">Lier un groupe…</option>'
+            + free.map(g => '<option value="' + escapeAttr(g.slug) + '">' + escapeHtml(g.name || g.slug) + '</option>').join('');
+    }
+}
+
+/** Select « Lier un groupe… » (change) : lie le groupe avec zéro valeur. */
+function addGroupFormGroup(el) {
+    const slug = (el && el.value) ? String(el.value).trim() : '';
+    if (!slug) return;
+    if (_tagFormGroupRights[slug] !== undefined) return; // déjà lié
+    _tagFormGroupRights[slug] = [];
+    renderTagFormGroupRights();
+    el.value = '';
+}
+
+/** ✕ d'un groupe : retire le groupe de CE droit (confirm si valeurs persistées). */
+function removeTagFormGroup(el, slug) {
+    if (!slug || _tagFormGroupRights[slug] === undefined) return;
+    const persisted = _tagFormGroupRightsOriginal[slug];
+    if (Array.isArray(persisted) && persisted.length) {
+        const group = _tagFormGroupOptions.find(g => g && g.slug === slug);
+        const name = (group && (group.name || group.slug)) || slug;
+        const confirmed = (typeof window !== 'undefined' && typeof window.confirm === 'function')
+            ? !!window.confirm('Retirer le groupe « ' + name + ' » de ce droit ? Ses membres perdront ces valeurs héritées.')
+            : true;
+        if (!confirmed) return;
+    }
+    delete _tagFormGroupRights[slug];
+    renderTagFormGroupRights();
+}
+
+/** Cases à cocher d'un groupe dans la section (DOM réel seulement). */
+function _tagFormGroupBoxes(container, slug) {
+    if (!container || typeof container.querySelectorAll !== 'function') return [];
+    return Array.from(container.querySelectorAll('input[type="checkbox"][data-group]'))
+        .filter(b => b.getAttribute && b.getAttribute('data-group') === slug);
+}
+
+/** Raccourci « tout cocher » : bascule toutes les valeurs non obsolètes. */
+function toggleTagFormGroupAll(el, slug) {
+    if (!slug || _tagFormGroupRights[slug] === undefined) return;
+    const container = document.getElementById('tagFormGroupRights');
+    const boxes = _tagFormGroupBoxes(container, slug);
+    if (boxes.length) {
+        const live = boxes.filter(b => !b.getAttribute('data-obsolete'));
+        const checkAll = live.some(b => !b.checked); // un seul décoché → tout cocher
+        boxes.forEach(b => {
+            if (b.getAttribute('data-obsolete')) return; // obsolètes inchangées
+            b.checked = checkAll;
+        });
+        _tagFormGroupRights[slug] = boxes.filter(b => b.checked).map(b => String(b.value));
+    } else {
+        // Sans DOM réel (tests) : bascule sur les valeurs courantes.
+        const vals = _tagFormGroupValueOptions();
+        const allIn = vals.length > 0 && vals.every(v => _tagFormGroupRights[slug].includes(v));
+        _tagFormGroupRights[slug] = allIn ? [] : vals.slice();
+    }
+    renderTagFormGroupRights();
+}
+
+/**
+ * État cochés par groupe depuis la section (source de vérité au save). Les
+ * groupes de l'état sans aucune case cochée restent présents avec [] : la
+ * validation « au moins une valeur » doit les voir. Les valeurs obsolètes
+ * cochées sont incluses (conservées dans le payload).
+ */
+function _collectTagFormGroupRights() {
+    const container = document.getElementById('tagFormGroupRights');
+    if (!container || typeof container.querySelectorAll !== 'function') {
+        return Object.fromEntries(Object.entries(_tagFormGroupRights).map(([s, v]) => [s, Array.isArray(v) ? v.slice() : []]));
+    }
+    const collected = {};
+    container.querySelectorAll('input[type="checkbox"][data-group]').forEach(box => {
+        if (!box.checked) return;
+        const slug = box.getAttribute('data-group');
+        (collected[slug] = collected[slug] || []).push(String(box.value));
+    });
+    Object.keys(_tagFormGroupRights).forEach(slug => {
+        if (!(slug in collected)) collected[slug] = [];
+    });
+    return collected;
+}
+
+/** Sync DOM → état au changement d'une chip (les re-renders gardent la saisie). */
+function _bindTagFormGroupRights() {
+    const container = document.getElementById('tagFormGroupRights');
+    if (!container || typeof container.addEventListener !== 'function' || container.dataset.prefGroupBound) return;
+    container.dataset.prefGroupBound = '1';
+    container.addEventListener('change', e => {
+        const box = e && e.target;
+        if (!box || typeof box.matches !== 'function' || !box.matches('input[type="checkbox"][data-group]')) return;
+        const slug = box.getAttribute && box.getAttribute('data-group');
+        if (!slug || !(slug in _tagFormGroupRights)) return;
+        _tagFormGroupRights[slug] = _collectTagFormGroupRights()[slug] || [];
+    });
+}
+
 // ─── Rendu table Catégories (dense, filtre client) ────────────────
 
 /** Badge « Attribution » (pur) : Libre, ou Droit · app / N apps / toutes. */
@@ -200,6 +361,15 @@ function tagAttributionBadgeHtml(cat) {
     }
     const apps = (cat && Array.isArray(cat.apps)) ? cat.apps : [];
     const names = apps.map(a => String((a && (a.name || a.slug)) || '?'));
+    // Groupes accordant ce droit (compte exposé par in_use.groups) :
+    // suffixe « · M groupe(s) » seulement si M > 0.
+    const groupsCount = (cat && cat.in_use && cat.in_use.groups) || 0;
+    const groupSuffix = groupsCount > 0
+        ? ' · ' + groupsCount + (groupsCount > 1 ? ' groupes' : ' groupe')
+        : '';
+    const groupTitle = groupsCount > 0
+        ? ' — accordé par ' + groupsCount + (groupsCount > 1 ? ' groupes' : ' groupe')
+        : '';
     const label = apps.length === 0
         ? 'Droit · toutes'
         : apps.length === 1
@@ -208,11 +378,13 @@ function tagAttributionBadgeHtml(cat) {
     const title = apps.length === 0
         ? 'Droit (admin) — envoyé à toutes les applications'
         : 'Droit (admin) — applications concernées : ' + names.join(', ');
+    const fullLabel = label + groupSuffix;
+    const fullTitle = title + groupTitle;
     // Title d'attribut : sémantique escapeHtml (liste lisible, < neutralisé)
     // + neutralisation des guillemets pour rester dans l'attribut.
-    const titleAttr = escapeHtml(title).replace(/"/g, '&quot;');
+    const titleAttr = escapeHtml(fullTitle).replace(/"/g, '&quot;');
     return '<span class="pref-badge pref-badge-dark" title="' + titleAttr + '">'
-        + '<i class="bi bi-lock me-1" aria-hidden="true"></i>' + escapeHtml(label) + '</span>';
+        + '<i class="bi bi-lock me-1" aria-hidden="true"></i>' + escapeHtml(fullLabel) + '</span>';
 }
 
 function renderTagCategoriesTable(categories) {
@@ -311,12 +483,27 @@ async function showTagCategoryModal(slug) {
     const attrHint = document.getElementById('tagFormAttributionHint');
     if (attrHint) delete attrHint.dataset.locked;
     _setTagFormSegDisabled(false);
+    // « Groupes concernés » : état réinitialisé à chaque ouverture.
+    _tagFormGroupRights = {};
+    _tagFormGroupRightsOriginal = {};
     renderTagFormApps();
     updateTagFormSlug();
     _syncTagFormMultipleUI();
     _syncTagFormAssignmentUI();
 
     await loadSourceAppsDropdown();
+
+    // Cache des groupes (fail-soft) : si l'appel échoue, la modale s'ouvre
+    // quand même avec la section en état « indisponible » (aucun crash, la
+    // sauvegarde catégorie reste possible).
+    try {
+        const groups = await api.getUserGroups();
+        _tagFormGroupOptions = Array.isArray(groups) ? groups : [];
+    } catch (e) {
+        _tagFormGroupOptions = [];
+    }
+    _bindTagFormGroupRights();
+    renderTagFormGroupRights();
 
     if (slug) {
         try {
@@ -343,6 +530,19 @@ async function showTagCategoryModal(slug) {
                 (cat.apps || []).forEach(a => {
                     if (!_tagFormAppOptions.some(o => String(o.id) === String(a.id))) _tagFormAppOptions.push(a);
                 });
+                // Hydratation des groupes accordant déjà ce droit : valeurs
+                // persistées obsolètes incluses (purge silencieuse interdite).
+                // Copie profonde pour le diff au save (voir _applyTagFormGroupRights).
+                _tagFormGroupRights = {};
+                (_tagFormGroupOptions || []).forEach(g => {
+                    if (g && g.rights && Array.isArray(g.rights[cat.slug])) {
+                        _tagFormGroupRights[g.slug] = g.rights[cat.slug].slice();
+                    }
+                });
+                _tagFormGroupRightsOriginal = Object.fromEntries(
+                    Object.entries(_tagFormGroupRights).map(([s, v]) => [s, v.slice()])
+                );
+                renderTagFormGroupRights();
                 const inUse = !!(cat.in_use && ((cat.in_use.users || 0) > 0 || (cat.in_use.groups || 0) > 0));
                 _setTagFormSegDisabled(inUse);
                 const editHint = document.getElementById('tagFormAttributionHint');
@@ -449,6 +649,55 @@ function toggleTagSource() {
     document.getElementById('tagFormValuesGroup').classList.toggle('d-none', isM2m);
 }
 
+/**
+ * Application différée des « Groupes concernés » — appelée APRÈS le succès de
+ * la sauvegarde catégorie (le slug doit exister côté serveur pour la
+ * validation des valeurs). Un PATCH /api/user-groups/{slug} par groupe
+ * modifié, avec `rights` en remplacement complet construit depuis les droits
+ * courants du groupe (les autres catégories sont préservées) ; les valeurs
+ * persistées obsolètes sont conservées telles quelles.
+ * Jamais throw : échecs collectés dans `failed` (noms), toast par le caller.
+ * @returns {Promise<{applied: number, failed: string[], blocked?: string}>}
+ */
+async function _applyTagFormGroupRights(categorieSlug) {
+    // Verrou métier : un groupe lié doit garder au moins une valeur —
+    // bloqué AVANT toute écriture.
+    for (const [gSlug, vals] of Object.entries(_tagFormGroupRights)) {
+        if (!Array.isArray(vals) || vals.length === 0) {
+            const g = _tagFormGroupOptions.find(o => o && o.slug === gSlug);
+            return { applied: 0, failed: [], blocked: (g && (g.name || g.slug)) || gSlug };
+        }
+    }
+    const result = { applied: 0, failed: [] };
+    // Diff sur l'UNION des clés : un groupe présent dans l'original mais absent
+    // de l'état = détaché (entrée du droit supprimée des droits du groupe).
+    const slugs = [...new Set([
+        ...Object.keys(_tagFormGroupRights),
+        ...Object.keys(_tagFormGroupRightsOriginal),
+    ])];
+    for (const gSlug of slugs) {
+        const wanted = _tagFormGroupRights[gSlug];
+        const before = _tagFormGroupRightsOriginal[gSlug];
+        const a = Array.isArray(wanted) ? wanted.slice().sort() : [];
+        const b = Array.isArray(before) ? before.slice().sort() : [];
+        if (JSON.stringify(a) === JSON.stringify(b)) continue; // inchangé
+        const group = _tagFormGroupOptions.find(g => g && g.slug === gSlug);
+        const name = (group && (group.name || group.slug)) || gSlug;
+        try {
+            // Remplacement complet : copie des droits courants du groupe, on
+            // ne remplace que l'entrée de CE droit (détaché → clé supprimée).
+            const rights = { ...((group && group.rights) || {}) };
+            if (a.length) rights[categorieSlug] = wanted.slice();
+            else delete rights[categorieSlug];
+            await api.updateUserGroup(gSlug, { rights });
+            result.applied++;
+        } catch (e) {
+            result.failed.push(name); // les autres groupes continuent
+        }
+    }
+    return result;
+}
+
 async function handleSaveTagCategory() {
     const label = document.getElementById('tagFormLabel').value.trim();
     const isMultiple = document.getElementById('tagFormIsMultiple').checked;
@@ -467,6 +716,22 @@ async function handleSaveTagCategory() {
     const assignment = (assignmentState && assignmentState.value === 'admin') ? 'admin' : 'user';
 
     if (!label) { showToast('Le nom de la préférence est obligatoire', 'danger'); return; }
+
+    // « Groupes concernés » : sync DOM → état puis verrou précoce — un groupe
+    // lié doit garder au moins une valeur cochée. Validation AVANT tout appel
+    // d'écriture (catégorie non créée, groupe non modifié).
+    if (assignment === 'admin') {
+        _tagFormGroupRights = _collectTagFormGroupRights();
+        const emptyGroup = Object.keys(_tagFormGroupRights).find(gSlug => {
+            const vals = _tagFormGroupRights[gSlug];
+            return !Array.isArray(vals) || vals.length === 0;
+        });
+        if (emptyGroup) {
+            const g = _tagFormGroupOptions.find(o => o && o.slug === emptyGroup);
+            showToast('Cochez au moins une valeur pour le groupe « ' + ((g && (g.name || g.slug)) || emptyGroup) + ' »', 'danger');
+            return;
+        }
+    }
 
     try {
         const existingData = await api.getTagCategories();
@@ -492,6 +757,17 @@ async function handleSaveTagCategory() {
             if (m2mEndpoint) payload.m2m_endpoint = m2mEndpoint;
             await api.createTagCategory(payload);
             showToast('Préférence créée', 'success');
+        }
+        // Groupes concernés : application APRÈS le succès de la sauvegarde
+        // catégorie (create OU update). Échec sur un groupe → toast nominatif,
+        // les autres groupes continuent ; la catégorie reste sauvegardée.
+        if (assignment === 'admin') {
+            const res = await _applyTagFormGroupRights(slug);
+            if (res.blocked) {
+                showToast('Cochez au moins une valeur pour le groupe « ' + res.blocked + ' » — groupes non modifiés', 'warning');
+            } else if (res.failed.length) {
+                showToast('Valeurs du groupe non enregistrées pour : ' + res.failed.join(', '), 'warning');
+            }
         }
         tagModalInstance.hide();
         loadUserTagsAdmin();

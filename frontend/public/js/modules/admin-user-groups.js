@@ -295,7 +295,7 @@ function _renderUserGroupFormRights(rights) {
     const container = document.getElementById('userGroupFormRights');
     if (!container) return;
     if (!_userGroupDroits.length) {
-        container.innerHTML = '<p class="text-muted mb-1">Aucun droit déclaré.</p>'
+        container.innerHTML = '<p class="text-muted mb-1">Aucune préférence en mode « Droit (admin) » — créez-en une dans l\'onglet Catégories pour pouvoir l\'accorder à ce groupe.</p>'
             + '<button type="button" class="btn btn-sm btn-outline-primary" data-action="goToTagCategoriesTab">'
             + '<i class="bi bi-arrow-right-square me-1"></i>Aller à l\'onglet Catégories</button>';
         return;
