@@ -143,21 +143,144 @@ async function toggleFavorite(event, appId) {
     }
 }
 
+// ===== État de disponibilité des cartes (dashboard + modale de groupe) =====
+//
+// Règle de grisage validée (portail « Mes Applications ») : une app est
+// indisponible si health_status est non-null ET différent de 'healthy'
+// ('stopped' = arrêtée, 'unhealthy' = hors ligne). health_status null =
+// indéterminé → on NE grise PAS. is_active = false → déjà grisé (chip
+// « Désactivées »), pas d'URL de lancement → grisé aussi (comportement
+// existant). Les statuts santé arrivent en temps réel via SSE.
+
+function appHasLaunchUrl(app) {
+    return Boolean(app?.callback_url || app?.frontend_url);
+}
+
+function appHealthDown(app) {
+    return Boolean(app?.health_status && app.health_status !== 'healthy');
+}
+
+/**
+ * Raison d'indisponibilité d'une app :
+ * 'inactive' | 'stopped' | 'unhealthy' | 'no-url', ou null si la carte
+ * doit rester cliquable.
+ */
+function appUnavailableReason(app) {
+    if (!app) return null;
+    if (app.is_active === false) return 'inactive';
+    if (appHealthDown(app)) {
+        return app.health_status === 'stopped' ? 'stopped' : 'unhealthy';
+    }
+    if (!appHasLaunchUrl(app)) return 'no-url';
+    return null;
+}
+
+// Badge d'état affiché en coin de carte quand indisponible. Posé hors du
+// .card-body (cf. CSS .app-status-badge) pour rester à contraste plein
+// alors que le contenu de la carte est grisé (opacity + grayscale statiques).
+const APP_CARD_STATUS_META = {
+    'inactive':  { label: 'Désactivée', className: 'bg-secondary', icon: 'bi-slash-circle' },
+    'stopped':   { label: 'Arrêtée',    className: 'bg-secondary', icon: 'bi-pause-circle' },
+    'unhealthy': { label: 'Hors ligne', className: 'bg-danger',    icon: 'bi-exclamation-triangle' },
+    'no-url':    { label: 'Pas d’URL',  className: 'bg-warning text-dark', icon: 'bi-slash-circle' },
+};
+
+function appStatusBadgeHtml(reason) {
+    const meta = APP_CARD_STATUS_META[reason];
+    if (!meta) return '';
+    return `<span class="badge app-status-badge ${meta.className}"><i class="bi ${meta.icon} me-1"></i>${meta.label}</span>`;
+}
+
+/**
+ * Applique (ou retire) l'état indisponible sur une carte déjà rendue :
+ * classe de grisage, dataset de raison, badge d'état et bascule de la
+ * data-action (openAppFromCard ↔ appCardUnavailable). Couvre la grille
+ * ET les cartes rendues dans la modale de groupe (même data-app-slug).
+ * Utilisé par updateAppCardStatus (hooks SSE, admin-apps.js).
+ */
+function applyAppCardUnavailableState(card, reason) {
+    if (!card) return;
+    const slug = card.getAttribute('data-app-slug') || '';
+    const inModal = card.closest('#appGroupModal') ? '1' : '';
+    if (reason) {
+        card.classList.add('app-inactive');
+        card.setAttribute('data-unavailable', 'true');
+        card.setAttribute('data-unavailable-reason', reason);
+        card.setAttribute('data-action', 'appCardUnavailable');
+        card.setAttribute('data-arg1', reason);
+        card.setAttribute('data-arg2', inModal);
+        const meta = APP_CARD_STATUS_META[reason];
+        let badge = card.querySelector('.app-status-badge');
+        if (meta) {
+            if (!badge) {
+                badge = document.createElement('span');
+                card.appendChild(badge);
+            }
+            badge.className = `badge app-status-badge ${meta.className}`;
+            badge.innerHTML = `<i class="bi ${meta.icon} me-1"></i>${meta.label}`;
+        } else if (badge) {
+            badge.remove();
+        }
+    } else {
+        card.classList.remove('app-inactive');
+        card.setAttribute('data-unavailable', 'false');
+        card.removeAttribute('data-unavailable-reason');
+        if (card.getAttribute('data-action') === 'appCardUnavailable') {
+            card.setAttribute('data-action', 'openAppFromCard');
+            card.setAttribute('data-arg1', slug);
+            card.setAttribute('data-arg2', inModal);
+        }
+        const badge = card.querySelector('.app-status-badge');
+        if (badge) badge.remove();
+    }
+}
+
+/** Nombre d'apps indisponibles d'un groupe (même règle que les cartes). */
+function groupUnavailableCount(groupApps) {
+    return groupApps.filter(app => appUnavailableReason(app) !== null).length;
+}
+
+/** Badge « X/Y indisponibles » d'une tuile de groupe ('' si X = 0). */
+function groupUnavailableBadgeHtml(count, total) {
+    if (!count || count <= 0) return '';
+    const label = count === 1
+        ? `1/${total} indisponible`
+        : `${count}/${total} indisponibles`;
+    return `<span class="badge bg-warning text-dark app-group-unavailable-badge"><i class="bi bi-slash-circle me-1"></i>${label}</span>`;
+}
+
+/**
+ * Recalcule les badges « X/Y indisponibles » des tuiles de groupe visibles
+ * (après mise à jour SSE d'une carte, sans re-render de la grille). Même
+ * visibilité que le rendu : les apps désactivées ne comptent que si le chip
+ * « Désactivées » est actif.
+ */
+function refreshGroupBadges() {
+    document.querySelectorAll('.app-group-card[data-group-id]').forEach(tile => {
+        const groupId = parseInt(tile.getAttribute('data-group-id'), 10);
+        const slot = tile.querySelector('.app-group-unavailable-slot');
+        if (!Number.isInteger(groupId) || !slot) return;
+        const groupApps = dashboardApps.filter(a =>
+            a.group && a.group.id === groupId && (showInactiveApps || a.is_active !== false)
+        );
+        slot.innerHTML = groupUnavailableBadgeHtml(groupUnavailableCount(groupApps), groupApps.length);
+    });
+}
+
 /**
  * Rend le markup d'une tuile d'application.
- * @param {object} app - L'application (payload GET /api/apps/)
+ * @param {object} app - L'application (payload GET /api/apps/, champs
+ *                       health_status 'healthy'|'unhealthy'|'stopped'|null inclus)
  * @param {object} opts - { inModal: tuile rendue dans la modale de groupe,
  *                          showGroupBadge: afficher le badge du groupe (grille plate filtrée) }
  */
 function renderAppTile(app, opts = {}) {
     const isAdmin = currentUser?.is_admin;
-    // Déterminer si l'app est inactive (désactivée par l'admin) ou sans URL de lancement
-    // Les statuts Docker/health arrivent en temps réel via SSE
-    const hasLaunchUrl = Boolean(app.callback_url || app.frontend_url);
-    const isUnavailable = !app.is_active || !hasLaunchUrl;
-    const unavailableMessage = !app.is_active
-        ? 'Cette application est désactivée.'
-        : 'Cette application n’a pas d’URL de lancement configurée.';
+    // Indisponibilité = désactivée, santé dégradée (health_status non-null
+    // != 'healthy') ou sans URL de lancement. La raison pilote le badge de
+    // carte et le toast d'appel ; null = app disponible.
+    const reason = appUnavailableReason(app);
+    const isUnavailable = reason !== null;
     const appVersionLabel = formatAppVersionLabel(app.app_version);
     const favIcon = app.is_favorite ? 'bi-star-fill text-warning' : 'bi-star';
     // Badge d'état du dernier déploiement (bug 2026-10-03 : une app dont le
@@ -174,16 +297,20 @@ function renderAppTile(app, opts = {}) {
             ' — l\'application peut ne pas fonctionner. Redéploiement possible depuis l\'administration.';
         return `<span class="badge bg-danger ms-2" style="font-size:0.65em" title="${escapeHtml(title)}"><i class="bi bi-exclamation-triangle me-1"></i>Échec déploiement</span>`;
     })();
+    // Badge d'état posé en coin de carte quand indisponible
+    const statusBadge = isUnavailable ? appStatusBadgeHtml(reason) : '';
     // data-action de la carte : wrappers globaux (openAppFromCard / appCardUnavailable)
     const cardAction = !isUnavailable ? 'openAppFromCard' : 'appCardUnavailable';
     const cardArgs = !isUnavailable
         ? `data-arg1="${escapeHtml(app.slug)}" data-arg2="${opts.inModal ? '1' : ''}"`
-        : `data-arg1="${escapeHtml(unavailableMessage || '')}"`;
+        : `data-arg1="${reason}"`;
 
     return `
         <div class="${opts.inModal ? 'col-12 col-sm-6' : 'col-sm-6 col-md-4 col-lg-3'}">
             <div class="card app-card shadow-sm h-100 ${isUnavailable ? 'app-inactive' : ''}"
                  data-app-slug="${app.slug}"
+                 data-unavailable="${isUnavailable ? 'true' : 'false'}"
+                 ${isUnavailable ? `data-unavailable-reason="${reason}"` : ''}
                  data-action="${cardAction}" ${cardArgs}>
                 <div class="card-body position-relative">
                     <button class="btn btn-sm btn-link favorite-btn" data-action="toggleFavorite" data-arg1="event" data-arg2="${app.id}" title="${app.is_favorite ? 'Retirer des favoris' : 'Ajouter aux favoris'}">
@@ -219,6 +346,7 @@ function renderAppTile(app, opts = {}) {
                         </div>
                     ` : ''}
                 </div>
+                ${statusBadge}
             </div>
         </div>
     `;
@@ -246,7 +374,7 @@ function renderGroupTile(group, groupApps) {
                     </div>
                     <div class="app-card-footer">
                         <span class="badge app-group-badge"><i class="bi bi-grid me-1"></i>${groupApps.length} application${groupApps.length > 1 ? 's' : ''}</span>
-                        <span></span>
+                        <span class="app-group-unavailable-slot">${groupUnavailableBadgeHtml(groupUnavailableCount(groupApps), groupApps.length)}</span>
                     </div>
                 </div>
             </div>
@@ -453,15 +581,34 @@ async function updateMyAppRole(appSlug, el) {
  * (et ferme le modal groupe si la carte est rendue dans un modal)
  */
 function openAppFromCard(slug, inModal) {
+    // Garde-fou centralisé (défense en profondeur) : une carte marquée
+    // data-unavailable="true" ne doit jamais lancer l'app, même si son
+    // data-action n'a pas encore été basculé vers appCardUnavailable par
+    // le SSE (carte périmée dans le DOM, modale de groupe rendue avant
+    // l'événement, etc.).
+    const card = document.querySelector(`.app-card[data-app-slug="${slug}"]`);
+    if (card && card.getAttribute('data-unavailable') === 'true') {
+        appCardUnavailable(card.getAttribute('data-unavailable-reason') || '');
+        return;
+    }
     if (inModal) closeAppGroupModal();
     openApp(slug);
 }
 
 /**
- * data-action des cartes app indisponibles : toast explicite
+ * data-action des cartes app indisponibles : toast explicite selon la raison
+ * (data-arg1 = 'stopped' | 'unhealthy' | 'inactive' | 'no-url').
  */
-function appCardUnavailable(message) {
-    showToast('Application indisponible', message || 'Cette application est indisponible', 'warning');
+const APP_UNAVAILABLE_MESSAGES = {
+    'stopped': 'Cette application est arrêtée.',
+    'unhealthy': 'Cette application est hors ligne (elle ne répond pas).',
+    'inactive': 'Cette application est désactivée.',
+    'no-url': 'Cette application n’a pas d’URL de lancement configurée.',
+};
+
+function appCardUnavailable(reason) {
+    const message = APP_UNAVAILABLE_MESSAGES[reason] || 'Cette application est indisponible pour le moment.';
+    showToast('Application indisponible', message, 'warning');
 }
 
 async function openApp(slug) {

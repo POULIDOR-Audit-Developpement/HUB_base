@@ -310,6 +310,15 @@ function handleSSEEvent(data) {
             
             console.log(`🏥 Health status changed: ${healthAppSlug} -> ${newHealthStatus}`);
             
+            // Mettre à jour la copie en mémoire des apps (cache loadApps) :
+            // la modale de groupe est rendue à l'ouverture depuis dashboardApps
+            // et doit donc porter le bon health_status ; refreshGroupBadges
+            // recalcule aussi les badges « X/Y indisponibles » depuis cette copie.
+            if (healthAppSlug && typeof dashboardApps !== 'undefined' && Array.isArray(dashboardApps)) {
+                const memApp = dashboardApps.find(a => a.slug === healthAppSlug);
+                if (memApp) memApp.health_status = newHealthStatus ?? null;
+            }
+            
             // Mettre à jour le badge dans le tableau admin
             if (currentPage === 'apps-admin') {
                 updateAppHealthStatusInTable(healthAppSlug, newHealthStatus);
