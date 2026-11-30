@@ -1499,10 +1499,9 @@ async def bulk_update_user_roles(
             ))
             updated_count += 1
 
-            # Notifier le changement de permissions pour cet utilisateur
-            notify_event("user_permissions_changed", {
+            # Notifier le changement de permissions pour cet utilisateur (envoi ciblé)
+            await send_to_user(update.user_id, "user_permissions_changed", {
                 "user_id": update.user_id,
-                "username": user.username,
                 "apps_count": len(result_assignments)
             })
 
@@ -1746,12 +1745,11 @@ async def bulk_assign_app_roles(
                     ))
                     success_count += 1
                 
-                # Notifier le changement de permissions
-                notify_event("user_permissions_changed", {
-                    "user_id": user_id,
-                    "username": user.username
+                # Notifier le changement de permissions (envoi ciblé)
+                await send_to_user(user_id, "user_permissions_changed", {
+                    "user_id": user_id
                 })
-                
+
             except Exception as e:
                 results.append(BulkAppRoleAssignResult(
                     app_id=assignment.app_id,
@@ -1866,12 +1864,11 @@ async def bulk_remove_app_access(
                 ))
                 success_count += 1
                 
-                # Notifier le changement de permissions
-                notify_event("user_permissions_changed", {
-                    "user_id": user_id,
-                    "username": user.username
+                # Notifier le changement de permissions (envoi ciblé)
+                await send_to_user(user_id, "user_permissions_changed", {
+                    "user_id": user_id
                 })
-                
+
             except Exception as e:
                 results.append(BulkRemoveAppAccessResult(
                     app_id=removal.app_id,

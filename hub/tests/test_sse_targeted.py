@@ -408,6 +408,80 @@ async def test_user_group_tags_changed_cible_sans_broadcast(
     assert broadcasted == []
 
 
+# ===========================================================================
+# Task 6 (extension) : user_permissions_changed en bulk users.py + profils
+# ===========================================================================
+
+@pytest.mark.asyncio
+async def test_bulk_roles_user_permissions_changed_cible_sans_username(
+    client, admin_user, test_user, test_app, admin_token, monkeypatch
+):
+    """POST /api/users/bulk/roles → send_to_user ciblé par utilisateur mis à
+    jour : payload {user_id, apps_count} sans username, aucun broadcast."""
+    import app.routes.users as users_mod
+
+    sent, broadcasted, notified = _spy_sse(monkeypatch, users_mod)
+
+    response = await client.post(
+        "/api/users/bulk/roles",
+        json={
+            "updates": [
+                {
+                    "user_id": test_user.id,
+                    "app_roles": [{"app_id": test_app.id, "role": "user"}],
+                }
+            ]
+        },
+        headers=get_auth_header(admin_token),
+    )
+
+    assert response.status_code == 200
+    assert sent == [
+        (test_user.id, "user_permissions_changed", {"user_id": test_user.id, "apps_count": 1})
+    ]
+    assert broadcasted == []
+    assert [e for e in notified if e[0] == "user_permissions_changed"] == []
+
+
+@pytest.mark.asyncio
+async def test_profile_auto_sync_user_permissions_changed_cible_sans_username(
+    client, admin_user, test_user, test_app, async_session, admin_token, monkeypatch
+):
+    """PUT /api/profiles/{id} avec app_roles → auto_sync : chaque utilisateur
+    du profil reçoit send_to_user(T, "user_permissions_changed",
+    {user_id, profile_id, action:"auto_sync"}) sans username, sans broadcast."""
+    import app.routes.profiles as profiles_mod
+    from app.models import Profile, user_profiles
+
+    sent, broadcasted, notified = _spy_sse(monkeypatch, profiles_mod)
+
+    profile = Profile(name="Profil SSE", description="Cible auto_sync")
+    async_session.add(profile)
+    await async_session.commit()
+    await async_session.refresh(profile)
+    await async_session.execute(
+        user_profiles.insert().values(user_id=test_user.id, profile_id=profile.id)
+    )
+    await async_session.commit()
+
+    response = await client.put(
+        f"/api/profiles/{profile.id}",
+        json={"app_roles": [{"app_id": test_app.id, "role": "user"}]},
+        headers=get_auth_header(admin_token),
+    )
+
+    assert response.status_code == 200
+    assert sent == [
+        (
+            test_user.id,
+            "user_permissions_changed",
+            {"user_id": test_user.id, "profile_id": profile.id, "action": "auto_sync"},
+        )
+    ]
+    assert broadcasted == []
+    assert [e for e in notified if e[0] == "user_permissions_changed"] == []
+
+
 @pytest.mark.asyncio
 async def test_ack_errors_cible_les_admins_sans_broadcast(
     client, admin_user, admin_token, monkeypatch
