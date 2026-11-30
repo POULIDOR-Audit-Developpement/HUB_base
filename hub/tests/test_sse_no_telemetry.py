@@ -123,3 +123,78 @@ async def test_touch_app_presence_n_emet_pas_active_users_changed(
 
     assert await touch_app_presence(async_session, session, "test-app") is True
     assert_no_telemetry(emissions)
+
+
+# ===========================================================================
+# Task 9 : événements snapshot_* supprimés (zéro consommateur front —
+# la progression snapshot reste par polling, design §5)
+# ===========================================================================
+
+SNAPSHOT_EVENTS = {"snapshot_created", "snapshot_config_updated", "snapshot_deleted"}
+
+
+@pytest.mark.asyncio
+async def test_routes_snapshots_n_emettent_plus_aucun_evenement(
+    client, admin_token, async_session, monkeypatch
+):
+    """Les trois routes snapshot (création, config, suppression) n'émettent
+    plus AUCUN événement SSE. Le spy branche notify_event ET broadcast_event
+    à la source (app.routes.events — le helper _broadcast importait
+    broadcast_event en différé)."""
+    import app.routes.events as events_mod
+    from app.models import AppSetting
+
+    emissions = []
+
+    async def fake_broadcast(event_type, data=None):
+        emissions.append((event_type, data))
+
+    def fake_notify(event_type, data=None):
+        emissions.append((event_type, data))
+
+    monkeypatch.setattr(events_mod, "broadcast_event", fake_broadcast)
+    monkeypatch.setattr(events_mod, "notify_event", fake_notify)
+
+    # La tâche de fond de création appelle create_snapshot : neutralisé (le
+    # test concerne les push SSE, pas le moteur de snapshot).
+    async def fake_create_snapshot(db, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.snapshot_engine.create_snapshot", fake_create_snapshot)
+
+    # Config snapshot minimale (pattern test_snapshots.py).
+    for key, value in {
+        "snapshot_cron": "",
+        "snapshot_retention_max": "3",
+        "snapshot_retention_min_age_hours": "0",
+        "s3_endpoint": "",
+        "s3_bucket": "test-bucket",
+        "s3_region": "eu-west-1",
+        "s3_access_key": "",
+        "s3_secret_key": "",
+        "s3_prefix": "test/",
+    }.items():
+        async_session.add(AppSetting(key=key, value=value))
+    await async_session.commit()
+
+    headers = get_auth_header(admin_token)
+
+    # 1) Création (site snapshot_created)
+    r_create = await client.post("/api/admin/snapshots/", headers=headers)
+    assert r_create.status_code == 202, r_create.text
+
+    # 2) Mise à jour de config (site snapshot_config_updated)
+    r_config = await client.put(
+        "/api/admin/snapshots/config",
+        headers=headers,
+        json={"snapshot_retention_max": 5},
+    )
+    assert r_config.status_code == 200, r_config.text
+
+    # 3) Suppression du snapshot créé (site snapshot_deleted)
+    sid = r_create.json()["snapshot_id"]
+    r_delete = await client.delete(f"/api/admin/snapshots/{sid}", headers=headers)
+    assert r_delete.status_code == 200, r_delete.text
+
+    leaked = [(t, d) for t, d in emissions if t in SNAPSHOT_EVENTS]
+    assert leaked == [], f"Événements snapshot_* encore émis : {leaked}"
