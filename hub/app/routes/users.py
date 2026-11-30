@@ -15,7 +15,7 @@ from datetime import timezone
 import io
 
 from app.database import get_db
-from app.routes.events import notify_event
+from app.routes.events import notify_event, send_to_user
 from app.models import (
     User, Application, UserAppRole, ServiceAccount,
     AppRole, DEFAULT_ROLES, Profile, ProfileAppRole, user_profiles, AuditLog,
@@ -706,8 +706,9 @@ async def update_user(
     # Si l'utilisateur est désactivé, révoquer tous ses tokens et notifier sa déconnexion forcée
     if is_being_deactivated:
         await revoke_all_user_tokens(db, user_id)
-        # Notifier via SSE pour forcer la déconnexion côté client
-        notify_event("force_logout", {"user_id": user_id, "username": user.username, "reason": "account_disabled"})
+        # Notifier via SSE pour forcer la déconnexion côté client (envoi ciblé :
+        # seul le user concerné doit recevoir son force_logout).
+        await send_to_user(user_id, "force_logout", {"user_id": user_id, "reason": "account_disabled"})
     elif password_changed:
         # Hygiène (chantier D) : reset admin du mot de passe → déconnexion partout.
         # (Si désactivation + password dans le même PATCH : seul le chemin
@@ -837,14 +838,10 @@ async def rename_user(
     for rt in result.scalars():
         rt.revoked_at = utcnow()
 
-    notify_event(
+    await send_to_user(
+        user_id,
         "force_logout",
-        {
-            "user_id": user_id,
-            "username": new_username,
-            "old_username": old_username,
-            "reason": "username_renamed",
-        },
+        {"user_id": user_id, "reason": "username_renamed"},
     )
 
     await log_action(
@@ -1217,13 +1214,8 @@ async def revoke_user_sessions(
     # Révoquer tous les tokens
     await revoke_all_user_tokens(db, user_id)
     
-    # Notifier via SSE pour forcer la déconnexion côté client
-    notify_event("force_logout", {
-        "user_id": user_id,
-        "username": user.username,
-        "reason": "admin_revoked",
-        "revoked_by": current_admin.username
-    })
+    # Notifier via SSE pour forcer la déconnexion côté client (envoi ciblé)
+    await send_to_user(user_id, "force_logout", {"user_id": user_id, "reason": "admin_revoked"})
     
     
     return {

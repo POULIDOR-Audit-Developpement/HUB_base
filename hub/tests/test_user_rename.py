@@ -61,15 +61,16 @@ async def test_rename_forbidden_for_non_admin(client, admin_user, test_user):
 
 @pytest.mark.asyncio
 async def test_rename_revokes_old_token_and_notifies(client, admin_user, test_user, monkeypatch):
-    """L'ancien JWT (sub=ancien username) devient invalide + event force_logout."""
+    """L'ancien JWT (sub=ancien username) devient invalide + force_logout ciblé
+    (send_to_user, payload {user_id, reason} sans username)."""
     events = []
 
     from app.routes import users as users_module
 
-    def fake_notify(event_type, data):
-        events.append((event_type, data))
+    async def fake_send(user_id, event_type, data=None):
+        events.append((event_type, data or {}))
 
-    monkeypatch.setattr(users_module, "notify_event", fake_notify)
+    monkeypatch.setattr(users_module, "send_to_user", fake_send)
 
     old_token, _, _ = create_access_token(username=test_user.username, apps={})
     admin_token, _, _ = create_access_token(username=admin_user.username, apps={})
@@ -90,7 +91,10 @@ async def test_rename_revokes_old_token_and_notifies(client, admin_user, test_us
     assert old_response.status_code == 401
 
     logout_events = [e for e in events if e[0] == "force_logout"]
-    assert logout_events and logout_events[0][1]["reason"] == "username_renamed"
+    assert logout_events and logout_events[0][1] == {
+        "user_id": test_user.id,
+        "reason": "username_renamed",
+    }
 
 
 @pytest.mark.asyncio
