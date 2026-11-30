@@ -2159,7 +2159,9 @@ source** (zéro émission restante). Un client ne doit plus les écouter :
 - `active_users_changed` (télémétrie de présence) ;
 - `stats_updated` (push périodique 5 s supprimé) ;
 - `snapshot_*` (progression des snapshots) ;
-- `profiles_updated` (aucun handler front existant).
+- `profiles_updated` (aucun handler front existant) ;
+- `users_updated` (type mort : plus émis, plus écouté — les vues admin se
+  rafraîchissent au chargement / bouton refresh).
 
 Le dashboard Hub a également purgé ses handlers `docker_status_changed` et
 `backup_clusters_updated` (orphelins avant la refonte).

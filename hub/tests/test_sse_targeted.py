@@ -714,6 +714,48 @@ async def test_invalidate_user_sessions_force_logout_cible_sans_username(
     assert [e for e in notified if e[0] == "force_logout"] == []
 
 
+# ===========================================================================
+# Task B (groupe C, extension G) : fan-out admin pour
+# account_request_notification_admins_updated (fin du broadcast — payload
+# inchangé, déjà sans identité de tiers)
+# ===========================================================================
+
+@pytest.mark.asyncio
+async def test_notification_admins_updated_fan_out_admins_sans_broadcast(
+    client, admin_user, admin_token, monkeypatch
+):
+    """PUT /api/account-requests/notification-admins → send_to_admins
+    ("account_request_notification_admins_updated", {action: "updated"}) :
+    payload inchangé (sans identité), aucun broadcast."""
+    import app.routes.events as events_mod
+
+    sent, broadcasted = [], []
+
+    async def fake_send_to_admins(event_type, data=None):
+        sent.append((event_type, data))
+        return len(sent)
+
+    async def fake_broadcast(event_type, data=None):
+        broadcasted.append((event_type, data))
+
+    # Le module émetteur importe broadcast_event en différé (import local à
+    # l'appel) : les espions se posent sur le namespace events.
+    monkeypatch.setattr(events_mod, "send_to_admins", fake_send_to_admins)
+    monkeypatch.setattr(events_mod, "broadcast_event", fake_broadcast)
+
+    response = await client.put(
+        "/api/account-requests/notification-admins",
+        json={"admin_ids": [admin_user.id]},
+        headers=get_auth_header(admin_token),
+    )
+
+    assert response.status_code == 200
+    assert sent == [
+        ("account_request_notification_admins_updated", {"action": "updated"})
+    ]
+    assert broadcasted == []
+
+
 @pytest.mark.asyncio
 async def test_ack_errors_cible_les_admins_sans_broadcast(
     client, admin_user, admin_token, monkeypatch

@@ -345,8 +345,8 @@ async def update_notification_admins(
     await db.commit()
 
     try:
-        from app.routes.events import broadcast_event
-        await broadcast_event("account_request_notification_admins_updated", {"action": "updated"})
+        from app.routes.events import send_to_admins
+        await send_to_admins("account_request_notification_admins_updated", {"action": "updated"})
     except ImportError:
         pass
 
