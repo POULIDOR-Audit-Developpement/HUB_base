@@ -163,6 +163,251 @@ async def test_force_logout_multi_onglets():
         assert event["data"] == {"user_id": user_id, "reason": "admin_revoked"}
 
 
+# ===========================================================================
+# Task 6 : user_permissions_changed + user_tags_changed/user_tag_ack ciblés
+# ===========================================================================
+
+@pytest.mark.asyncio
+async def test_user_permissions_changed_cible_sans_username(
+    client, admin_user, test_user, test_app, admin_token, monkeypatch
+):
+    """POST /api/users/{id}/apps → send_to_user(T, "user_permissions_changed",
+    {user_id, apps_count}) : garde user_id (le front se reconnaît), perd
+    username, aucun broadcast."""
+    import app.routes.users as users_mod
+
+    sent, broadcasted, notified = _spy_sse(monkeypatch, users_mod)
+
+    response = await client.post(
+        f"/api/users/{test_user.id}/apps",
+        json={"assignments": [{"app_id": test_app.id, "role": "user"}]},
+        headers=get_auth_header(admin_token),
+    )
+
+    assert response.status_code == 200
+    assert sent == [
+        (test_user.id, "user_permissions_changed", {"user_id": test_user.id, "apps_count": 1})
+    ]
+    assert broadcasted == []
+    assert [e for e in notified if e[0] == "user_permissions_changed"] == []
+
+
+@pytest.mark.asyncio
+async def test_user_permissions_changed_app_approuvee_cible_sans_username(
+    client, admin_user, test_user, async_session, admin_token, monkeypatch
+):
+    """POST /api/apps/{slug}/approve → chaque user ayant déjà un rôle sur l'app
+    reçoit send_to_user(T, "user_permissions_changed", {user_id, app_slug,
+    action}) : sans username, aucun broadcast."""
+    import app.routes.apps as apps_mod
+    from app.models import Application, ApprovalStatus, UserAppRole
+
+    sent, broadcasted, notified = _spy_sse(monkeypatch, apps_mod)
+
+    pending = Application(
+        name="App Pending", slug="app-pending", description="En attente",
+        icon="bi-box", color="#123456",
+        api_url="http://pending:8000", frontend_url="http://pending:3000",
+        callback_url="http://pending:3000/callback",
+        is_active=False, requires_auth=True,
+        approval_status=ApprovalStatus.pending,
+    )
+    async_session.add(pending)
+    await async_session.commit()
+    await async_session.refresh(pending)
+    # Rôle posé AVANT l'approbation : ce user doit voir l'app apparaître
+    async_session.add(UserAppRole(user_id=test_user.id, app_id=pending.id, role="user"))
+    await async_session.commit()
+
+    response = await client.post(
+        "/api/apps/app-pending/approve",
+        json={"approve": True},
+        headers=get_auth_header(admin_token),
+    )
+
+    assert response.status_code == 200
+    assert sent == [
+        (
+            test_user.id,
+            "user_permissions_changed",
+            {"user_id": test_user.id, "app_slug": "app-pending", "action": "app_approved"},
+        )
+    ]
+    assert broadcasted == []
+    assert [e for e in notified if e[0] == "user_permissions_changed"] == []
+
+
+async def _tag_category(async_session):
+    """Catégorie de tags active (pré-requis des routes /my et /user/{username})."""
+    from app.models import TagCategory
+
+    cat = TagCategory(
+        slug="secteur", label="Secteur", is_multiple=True,
+        source="csv", values=["aero", "rail"],
+    )
+    async_session.add(cat)
+    await async_session.commit()
+    return cat
+
+
+@pytest.mark.asyncio
+async def test_my_tags_changed_cible_sans_username(
+    client, test_user, user_token, async_session, monkeypatch
+):
+    """PUT /api/tags/my (autosave user) → send_to_user(T, "tags_updated",
+    {action: user_tags_changed, user_id}) : sans username, aucun broadcast."""
+    import app.routes.tags as tags_mod
+
+    await _tag_category(async_session)
+    sent, broadcasted, notified = _spy_sse(monkeypatch, tags_mod)
+
+    response = await client.put(
+        "/api/tags/my",
+        json={"tags": {"secteur": ["aero"]}},
+        headers=get_auth_header(user_token),
+    )
+
+    assert response.status_code == 200
+    assert sent == [
+        (
+            test_user.id,
+            "tags_updated",
+            {"action": "user_tags_changed", "user_id": test_user.id},
+        )
+    ]
+    assert broadcasted == []
+    assert [
+        e for e in notified if (e[1] or {}).get("action") == "user_tags_changed"
+    ] == []
+
+
+@pytest.mark.asyncio
+async def test_my_tag_ack_cible_sans_username(
+    client, test_user, user_token, async_session, monkeypatch
+):
+    """POST /api/tags/my/acknowledge → send_to_user(T, "tags_updated",
+    {action: user_tag_ack, user_id}) : sans username, aucun broadcast."""
+    import app.routes.tags as tags_mod
+
+    await _tag_category(async_session)
+    sent, broadcasted, notified = _spy_sse(monkeypatch, tags_mod)
+
+    response = await client.post(
+        "/api/tags/my/acknowledge",
+        json={"categories": ["secteur"]},
+        headers=get_auth_header(user_token),
+    )
+
+    assert response.status_code == 200
+    assert sent == [
+        (
+            test_user.id,
+            "tags_updated",
+            {"action": "user_tag_ack", "user_id": test_user.id},
+        )
+    ]
+    assert broadcasted == []
+    assert [
+        e for e in notified if (e[1] or {}).get("action") == "user_tag_ack"
+    ] == []
+
+
+@pytest.mark.asyncio
+async def test_admin_user_tags_changed_cible_sans_username(
+    client, admin_user, test_user, async_session, admin_token, monkeypatch
+):
+    """PUT /api/tags/user/{username} (admin) → le user CIBLÉ reçoit
+    send_to_user(T, "tags_updated", {action, user_id}) : l'admin ne reçoit pas
+    l'événement d'un autre (fan-out ≠ fuite), sans username, aucun broadcast."""
+    import app.routes.tags as tags_mod
+
+    await _tag_category(async_session)
+    sent, broadcasted, notified = _spy_sse(monkeypatch, tags_mod)
+
+    response = await client.put(
+        f"/api/tags/user/{test_user.username}",
+        json={"tags": {"secteur": ["rail"]}},
+        headers=get_auth_header(admin_token),
+    )
+
+    assert response.status_code == 200
+    assert sent == [
+        (
+            test_user.id,
+            "tags_updated",
+            {"action": "user_tags_changed", "user_id": test_user.id},
+        )
+    ]
+    assert broadcasted == []
+    assert [
+        e for e in notified if (e[1] or {}).get("action") == "user_tags_changed"
+    ] == []
+
+
+@pytest.mark.asyncio
+async def test_user_group_tags_changed_cible_sans_broadcast(
+    client, admin_user, test_user, admin_token, monkeypatch
+):
+    """Membres de groupe (user_groups.py :113 via _notify_members + :461) :
+    un user_tags_changed CIBLÉ par utilisateur touché, sans username et sans
+    broadcast ; groups_updated, lui, reste en broadcast (contrainte globale)."""
+    import app.routes.user_groups as groups_mod
+
+    sent, broadcasted, notified = _spy_sse(monkeypatch, groups_mod)
+    headers = get_auth_header(admin_token)
+
+    assert (
+        await client.post(
+            "/api/user-groups", json={"name": "G", "slug": "g"}, headers=headers
+        )
+    ).status_code == 201
+
+    # Site :461 — remplacement des membres
+    first = await client.put(
+        "/api/user-groups/g/members",
+        json={"user_ids": [test_user.id]},
+        headers=headers,
+    )
+    assert first.status_code == 200
+    assert sent == [
+        (
+            test_user.id,
+            "tags_updated",
+            {
+                "action": "user_tags_changed",
+                "user_id": test_user.id,
+                "group_slug": "g",
+            },
+        )
+    ]
+
+    # Site :113 (_notify_members) — suppression du groupe : chaque membre perd
+    # les droits hérités, son jeton doit se rafraîchir.
+    sent.clear()
+    assert (
+        await client.delete("/api/user-groups/g", headers=headers)
+    ).status_code == 204
+    assert sent == [
+        (
+            test_user.id,
+            "tags_updated",
+            {"action": "user_tags_changed", "user_id": test_user.id},
+        )
+    ]
+
+    # Aucun user_tags_changed/user_tag_ack ne repasse par le broadcast ;
+    # groups_updated reste lui un notify_event (conservé, contrainte globale).
+    assert [
+        e
+        for e in notified
+        if (e[1] or {}).get("action") in ("user_tags_changed", "user_tag_ack")
+    ] == []
+    assert any(
+        (e[1] or {}).get("action") == "groups_updated" for e in notified
+    )
+    assert broadcasted == []
+
+
 @pytest.mark.asyncio
 async def test_ack_errors_cible_les_admins_sans_broadcast(
     client, admin_user, admin_token, monkeypatch

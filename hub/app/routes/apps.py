@@ -18,7 +18,7 @@ import io
 from pathlib import Path
 import logging
 
-from app.routes.events import notify_event
+from app.routes.events import notify_event, send_to_user
 from app.routes.app_backups import reassociate_orphan_backups
 
 from app.database import get_db
@@ -3416,10 +3416,9 @@ async def approve_or_reject_app(
             .join(User, User.id == UserAppRole.user_id)
             .where(UserAppRole.app_id == app.id)
         )
-        for uid, uname in affected_users.all():
-            notify_event("user_permissions_changed", {
+        for uid, _username in affected_users.all():
+            await send_to_user(uid, "user_permissions_changed", {
                 "user_id": uid,
-                "username": uname,
                 "app_slug": slug,
                 "action": "app_approved"
             })

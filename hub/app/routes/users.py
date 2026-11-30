@@ -1108,9 +1108,9 @@ async def set_user_apps(
 
     # Notifier SSE que les droits de l'utilisateur ont changé
     # Permet au frontend de rafraîchir automatiquement le token
-    notify_event("user_permissions_changed", {
+    # (envoi ciblé : seul le user concerné doit rafraîchir son jeton)
+    await send_to_user(user_id, "user_permissions_changed", {
         "user_id": user_id,
-        "username": user.username,
         "apps_count": len(result_assignments),
         **({"workshop_access_count": workshop_changed}
            if workshop_changed is not None else {})
