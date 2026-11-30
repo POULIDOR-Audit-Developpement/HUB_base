@@ -49,15 +49,6 @@ router = APIRouter(prefix="/api/audit", tags=["Audit"])
 settings = get_settings()
 
 
-def _notify_active_users():
-    """Notifie un changement de présence (session/segment). Cooldown géré côté events."""
-    try:
-        from app.routes.events import notify_active_users_changed
-        notify_active_users_changed()
-    except ImportError:
-        pass
-
-
 # =============================================================================
 # FONCTIONS UTILITAIRES POUR AUDIT LOG
 # =============================================================================
@@ -257,9 +248,6 @@ async def start_session(
     )
     db.add(new_session)
 
-    # Notifier les clients SSE
-    _notify_active_users()
-
     return new_session
 
 
@@ -351,8 +339,6 @@ async def end_session(
                 await close_segments_for_session(
                     db, session, SEGMENT_REASON_MAP.get(reason, "logout")
                 )
-            # Notifier les clients SSE
-            _notify_active_users()
         else:
             # Déjà fermée sous verrou par un writer concurrent : no-op
             session = None

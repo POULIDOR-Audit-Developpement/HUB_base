@@ -105,11 +105,6 @@ async def touch_app_presence(db: AsyncSession, session: UserSession, app_slug: s
         app_slug=app_slug,
         started_at=utcnow(),
     ))
-    try:
-        from app.routes.events import notify_active_users_changed
-        notify_active_users_changed()
-    except ImportError:
-        pass
     return True
 
 

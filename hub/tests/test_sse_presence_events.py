@@ -15,36 +15,6 @@ from app.models import ErrorLog, UserSession, utcnow
 from app.usage_tracking import touch_app_presence
 
 
-@pytest.fixture(autouse=True)
-def _reset_presence_cooldown():
-    """Réinitialise le cooldown du helper entre les tests."""
-    import app.routes.events as events_mod
-    events_mod._active_users_last_notify = 0.0
-    yield
-    events_mod._active_users_last_notify = 0.0
-
-
-@pytest.fixture
-def captured_notify(monkeypatch):
-    """Capture les appels à notify_event du module events."""
-    import app.routes.events as events_mod
-    calls = []
-    monkeypatch.setattr(events_mod, "notify_event", lambda t, d=None: calls.append((t, d)))
-    return calls
-
-
-@pytest.mark.asyncio
-async def test_notify_active_users_changed_cooldown(captured_notify):
-    from app.routes.events import notify_active_users_changed
-    notify_active_users_changed()
-    notify_active_users_changed()
-    notify_active_users_changed()
-    assert len(captured_notify) == 1
-    event_type, data = captured_notify[0]
-    assert event_type == "active_users_changed"
-    assert data == {}
-
-
 @pytest.mark.asyncio
 async def test_touch_app_presence_opens_once(async_session, test_user):
     session = UserSession(user_id=test_user.id, login_at=utcnow(), last_activity_at=utcnow())
