@@ -44,6 +44,7 @@ from app.usage_tracking import (
     close_segments_for_session,
     touch_app_presence,
 )
+from app.routes.events import send_to_admins
 
 router = APIRouter(prefix="/api/audit", tags=["Audit"])
 settings = get_settings()
@@ -1947,15 +1948,10 @@ async def acknowledge_errors(
     
     now = utcnow()
     
-    # Notifier les clients SSE que les erreurs ont été acquittées
-    try:
-        from app.routes.events import notify_event
-        notify_event("errors_acknowledged", {
-            "acknowledged_at": now.isoformat(),
-            "acknowledged_by": current_user.username
-        })
-    except ImportError:
-        pass
+    # Notifier uniquement les admins connectés (envoi ciblé — plus de broadcast
+    # global, payload sans identité de tiers : l'admin destinataire sait qui a
+    # acquitté)
+    await send_to_admins("errors_acknowledged", {"acknowledged_at": now.isoformat()})
     
     return {
         "acknowledged_at": now.isoformat(),
