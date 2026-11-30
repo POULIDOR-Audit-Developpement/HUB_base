@@ -5,6 +5,33 @@
 
 ---
 
+## [3.122.0] - 30 novembre 2026
+
+### 📣 Pour les utilisateurs
+- **Sécurité renforcée** : le flux temps réel ne contient plus les actions des autres utilisateurs (connexions, accès aux apps) — plus aucune identité d'autrui n'est visible depuis une session.
+- **Notifications ciblées** : ne sont plus reçus que les événements qui vous concernent (messages, déconnexion forcée par un administrateur, mise à jour de vos permissions).
+- **Stabilité et performance** : fin des rechargements en continu côté navigateur — les sessions administrateurs (notamment sur bureaux distants/RDS) sont plus légères en réseau et plus stables.
+- **Pages d'administration** : les vues Audit, Statistiques et Sessions ne se mettent plus à jour « en direct » ; utilisez le bouton d'actualisation (ou rechargez la page) pour afficher les dernières données.
+
+
+### 🆕 Nouvelle version
+
+> ⚠️ Cette entrée a été créée automatiquement par `sync_version.py`.
+> Veuillez compléter les détails des modifications.
+
+| Fonctionnalité | Description |
+|----------------|-------------|
+| **### ⚡ SSE : suppression à la source de la télémétrie + ciblage serveur
+- Suppression des émissions broadcast : `audit_updated` (login/logout/password_changed/password_recovered, log_added, error_logged), `active_users_changed`, `stats_updated` (throttle 5 s), `snapshot_created/config_updated/deleted`, `profiles_updated`, `users_updated` (11 sites).
+- Basculés en envoi ciblé `send_to_user` (payloads sans `username`, `user_id` conservé) : `force_logout` ×4, `user_permissions_changed` ×9 (users/apps/profiles/bulk), `user_tags_changed`/`user_tag_ack` ×5, `backup_*` à l'émetteur (routage émetteur/admins via `_emit_backup_event`).
+- Fan-out admins via nouveau helper `send_to_admins` : `errors_acknowledged`, `account_request_notification_admins_updated`, `backup_*` système/push M2M.
+- `apps_updated` conservé en broadcast avec payload assaini (`approved_by`/`rejected_by`/`registered_from_ip`/`user` retirés).
+- Front : purge de 6 handlers SSE morts, fin du refresh token global sur `apps_updated`, épinglage de la branche apps-admin au test.
+- Nettoyage des induits : `compute_dashboard_stats` + `test_stats.py`, orphelines `updateStatsDisplay`/`updateDashboardStats`, `updateAppDockerStatusInTable`, `success_count` bulk, jointure User approbation.
+- Documentation contractuelle : INTEGRATION.md § Événements SSE (broadcast/ciblés user/ciblés admins/supprimés + garantie anti-fuite + 3 transports) et docstring `/stream` à jour.** | Décrivez les changements de cette version |
+
+---
+
 ## [3.121.0] - 30 novembre 2026
 
 ### ⚡ Portail : grisage et blocage du clic des apps offline/down sur « Mes Applications »
