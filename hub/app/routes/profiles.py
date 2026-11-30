@@ -8,7 +8,7 @@ from sqlalchemy.orm import selectinload
 from typing import List
 
 from app.database import get_db
-from app.routes.events import notify_event, send_to_user
+from app.routes.events import send_to_user
 from app.models import (
     Profile, ProfileAppRole, User, UserAppRole, Application,
     user_profiles, highest_role
@@ -260,7 +260,6 @@ async def create_profile(
     )
     profile = result.scalar_one()
 
-    notify_event("profiles_updated", {"action": "created", "profile_id": profile.id, "name": profile.name})
     logger.info(f"✅ Profil créé: {profile.name} ({len(profile_data.app_roles)} apps)")
 
     return _build_profile_response(profile, 0)
@@ -391,7 +390,6 @@ async def update_profile(
     )
     user_count = count_result.scalar() or 0
 
-    notify_event("profiles_updated", {"action": "updated", "profile_id": profile.id, "name": profile.name})
     logger.info(f"✅ Profil modifié: {profile.name}")
 
     return _build_profile_response(profile, user_count)
@@ -440,7 +438,6 @@ async def delete_profile(
             "action": "profile_deleted"
         })
 
-    notify_event("profiles_updated", {"action": "deleted", "profile_id": profile_id, "name": profile_name})
     logger.info(f"🗑️ Profil supprimé: {profile_name}")
 
 

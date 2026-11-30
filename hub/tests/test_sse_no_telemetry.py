@@ -198,3 +198,61 @@ async def test_routes_snapshots_n_emettent_plus_aucun_evenement(
 
     leaked = [(t, d) for t, d in emissions if t in SNAPSHOT_EVENTS]
     assert leaked == [], f"Événements snapshot_* encore émis : {leaked}"
+
+
+# ===========================================================================
+# Task 11 : événement profiles_updated supprimé (aucun handler front —
+# design §5). Les user_permissions_changed ciblés (groupe C) ne sont PAS
+# concernés et restent en place dans profiles.py.
+# ===========================================================================
+
+@pytest.mark.asyncio
+async def test_crud_profil_n_emet_plus_profiles_updated(
+    client, admin_token, monkeypatch
+):
+    """Cycle complet CRUD profil (création, mise à jour, suppression) :
+    aucun push SSE profiles_updated ne part (spy sur la référence locale de
+    app.routes.profiles + le filet app.routes.events)."""
+    import app.routes.events as events_mod
+    import app.routes.profiles as profiles_mod
+
+    emissions = []
+
+    def fake_notify(event_type, data=None):
+        emissions.append((event_type, data))
+
+    async def fake_broadcast(event_type, data=None):
+        emissions.append((event_type, data))
+
+    # profiles.py importait notify_event au chargement : patcher sa référence
+    # locale tant qu'elle existe (raising=False : après suppression des sites,
+    # profiles n'importe plus le symbole) + la source.
+    monkeypatch.setattr(profiles_mod, "notify_event", fake_notify, raising=False)
+    monkeypatch.setattr(events_mod, "broadcast_event", fake_broadcast)
+    monkeypatch.setattr(events_mod, "notify_event", fake_notify)
+
+    headers = get_auth_header(admin_token)
+
+    # Création (site profiles_updated action=created)
+    r_create = await client.post(
+        "/api/profiles/",
+        headers=headers,
+        json={"name": "Profil SSE T11", "description": "Cycle CRUD"},
+    )
+    assert r_create.status_code == 201, r_create.text
+    profile_id = r_create.json()["id"]
+
+    # Mise à jour (site profiles_updated action=updated)
+    r_update = await client.put(
+        f"/api/profiles/{profile_id}",
+        headers=headers,
+        json={"description": "Mise a jour"},
+    )
+    assert r_update.status_code == 200, r_update.text
+
+    # Suppression (site profiles_updated action=deleted)
+    r_delete = await client.delete(f"/api/profiles/{profile_id}", headers=headers)
+    assert r_delete.status_code == 204, r_delete.text
+
+    leaked = [(t, d) for t, d in emissions if t == "profiles_updated"]
+    assert leaked == [], f"profiles_updated encore émis : {leaked}"
