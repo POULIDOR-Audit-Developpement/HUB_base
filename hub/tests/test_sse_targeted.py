@@ -483,6 +483,199 @@ async def test_profile_auto_sync_user_permissions_changed_cible_sans_username(
 
 
 # ===========================================================================
+# Task 10 : apps_updated sans identité de tiers (approved_by / rejected_by /
+# user / registered_from_ip retirés — le front switch(action) ne voit aucune
+# rupture, toutes les autres clés restent)
+# ===========================================================================
+
+def _apps_updated_payloads(notified):
+    """Payloads apps_updated capturés par le spy notify_event (filet events)."""
+    return [payload for event_type, payload in notified if event_type == "apps_updated"]
+
+
+@pytest.mark.asyncio
+async def test_apps_updated_approuve_sans_identite(
+    client, admin_user, test_user, async_session, admin_token, monkeypatch
+):
+    """POST /api/apps/{slug}/approve (approve) → le payload apps_updated est
+    EXACTEMENT {"action": "approved", "app_slug": slug} : sans approved_by
+    (identité de tiers), aucune autre clé ajoutée."""
+    import app.routes.apps as apps_mod
+    from app.models import Application, ApprovalStatus
+
+    sent, broadcasted, notified = _spy_sse(monkeypatch, apps_mod)
+
+    pending = Application(
+        name="App Approve SSE", slug="app-approve-sse", description="En attente",
+        icon="bi-box", color="#123456",
+        api_url="http://approve-sse:8000", frontend_url="http://approve-sse:3000",
+        callback_url="http://approve-sse:3000/callback",
+        is_active=False, requires_auth=True,
+        approval_status=ApprovalStatus.pending,
+    )
+    async_session.add(pending)
+    await async_session.commit()
+
+    response = await client.post(
+        "/api/apps/app-approve-sse/approve",
+        json={"approve": True},
+        headers=get_auth_header(admin_token),
+    )
+
+    assert response.status_code == 200, response.text
+    payloads = _apps_updated_payloads(notified)
+    assert payloads == [{"action": "approved", "app_slug": "app-approve-sse"}]
+    assert broadcasted == []
+
+
+@pytest.mark.asyncio
+async def test_apps_updated_rejete_sans_identite(
+    client, admin_user, async_session, admin_token, monkeypatch
+):
+    """POST /api/apps/{slug}/approve (reject) → payload EXACTEMENT
+    {"action": "rejected", "app_slug": slug} : sans rejected_by."""
+    import app.routes.apps as apps_mod
+    from app.models import Application, ApprovalStatus
+
+    sent, broadcasted, notified = _spy_sse(monkeypatch, apps_mod)
+
+    pending = Application(
+        name="App Reject SSE", slug="app-reject-sse", description="En attente",
+        icon="bi-box", color="#123456",
+        api_url="http://reject-sse:8000", frontend_url="http://reject-sse:3000",
+        callback_url="http://reject-sse:3000/callback",
+        is_active=False, requires_auth=True,
+        approval_status=ApprovalStatus.pending,
+    )
+    async_session.add(pending)
+    await async_session.commit()
+
+    response = await client.post(
+        "/api/apps/app-reject-sse/approve",
+        json={"approve": False, "reason": "Non conforme"},
+        headers=get_auth_header(admin_token),
+    )
+
+    assert response.status_code == 200, response.text
+    payloads = _apps_updated_payloads(notified)
+    assert payloads == [{"action": "rejected", "app_slug": "app-reject-sse"}]
+    assert broadcasted == []
+
+
+@pytest.mark.asyncio
+async def test_apps_updated_toggle_sans_user(
+    client, admin_user, async_session, admin_token, monkeypatch
+):
+    """PATCH /api/apps/{id}/toggle-active → payload apps_updated garde
+    {action, app_slug, app_name, is_active} mais PERD la clé user."""
+    import app.routes.apps as apps_mod
+    from app.models import Application
+
+    sent, broadcasted, notified = _spy_sse(monkeypatch, apps_mod)
+
+    app = Application(
+        name="App Toggle SSE", slug="app-toggle-sse", description="Toggle",
+        icon="bi-box", color="#123456",
+        api_url="http://toggle-sse:8000", frontend_url="http://toggle-sse:3000",
+        callback_url="http://toggle-sse:3000/callback",
+        is_active=True, requires_auth=True,
+    )
+    async_session.add(app)
+    await async_session.commit()
+    await async_session.refresh(app)
+
+    response = await client.patch(
+        f"/api/apps/{app.id}/toggle-active",
+        headers=get_auth_header(admin_token),
+    )
+
+    assert response.status_code == 200, response.text
+    payloads = _apps_updated_payloads(notified)
+    assert len(payloads) == 1
+    assert payloads[0] == {
+        "action": "toggled",
+        "app_slug": "app-toggle-sse",
+        "app_name": "App Toggle SSE",
+        "is_active": False,
+    }
+    assert "user" not in payloads[0]
+    assert broadcasted == []
+
+
+@pytest.mark.asyncio
+async def test_apps_updated_batch_import_sans_user(
+    client, admin_user, async_session, admin_token, tmp_path, monkeypatch
+):
+    """POST /api/apps/batch-import → payload garde {action, created, updated,
+    source} mais PERD la clé user."""
+    from unittest.mock import patch
+
+    import app.routes.apps as apps_mod
+    import app.routes.service_accounts as sa_mod
+
+    sent, broadcasted, notified = _spy_sse(monkeypatch, apps_mod)
+
+    with patch.object(sa_mod, "SECRETS_DIR", tmp_path):
+        response = await client.post(
+            "/api/apps/batch-import",
+            json={"apps": [{
+                "base_slug": "app-batch-sse", "name": "App Batch SSE",
+                "api_port": 19901, "frontend_port": 19902,
+            }]},
+            headers=get_auth_header(admin_token),
+        )
+
+    assert response.status_code == 200, response.text
+    payloads = _apps_updated_payloads(notified)
+    assert len(payloads) == 1
+    assert payloads[0] == {
+        "action": "batch_import",
+        "created": 1,
+        "updated": 0,
+        "source": "batch-import",
+    }
+    assert "user" not in payloads[0]
+    assert broadcasted == []
+
+
+@pytest.mark.asyncio
+async def test_apps_updated_auto_register_sans_registered_from_ip(
+    client, admin_user, async_session, admin_token, tmp_path, monkeypatch
+):
+    """POST /api/apps/register (auto-enregistrement Docker) → payload garde
+    {action, app_slug, app_name, source, is_remote} mais PERD la clé
+    registered_from_ip."""
+    from unittest.mock import patch
+
+    import app.routes.apps as apps_mod
+    import app.routes.service_accounts as sa_mod
+
+    sent, broadcasted, notified = _spy_sse(monkeypatch, apps_mod)
+    monkeypatch.setattr(apps_mod, "is_docker_network_ip", lambda ip: True)
+
+    with patch.object(sa_mod, "SECRETS_DIR", tmp_path):
+        response = await client.post(
+            "/api/apps/register",
+            json={"slug": "app-autoreg-sse", "name": "App AutoReg SSE",
+                  "api_port": 19911},
+        )
+
+    assert response.status_code == 200, response.text
+    payloads = _apps_updated_payloads(notified)
+    assert len(payloads) == 1
+    # Contrat exact : la clé registered_from_ip a disparu, toutes les autres
+    # restent (is_remote vaut None sans custom_host — logique route inchangée).
+    assert set(payloads[0].keys()) == {
+        "action", "app_slug", "app_name", "source", "is_remote"
+    }
+    assert payloads[0]["action"] == "created"
+    assert payloads[0]["app_slug"] == "app-autoreg-sse"
+    assert payloads[0]["app_name"] == "App AutoReg SSE"
+    assert payloads[0]["source"] == "auto-register"
+    assert broadcasted == []
+
+
+# ===========================================================================
 # Task 5 (extension) : force_logout d'invalidate_user_sessions (auth.py)
 # ===========================================================================
 

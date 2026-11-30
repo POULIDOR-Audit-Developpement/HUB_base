@@ -2161,8 +2161,7 @@ async def register_app(
         "app_slug": app.slug, 
         "app_name": app.name, 
         "source": "auto-register",
-        "is_remote": is_remote,
-        "registered_from_ip": client_ip
+        "is_remote": is_remote
     })
     
     # Sauvegarder les credentials dans le fichier (backup)
@@ -2630,8 +2629,7 @@ async def batch_import_apps(
             "action": "batch_import",
             "created": created,
             "updated": updated,
-            "source": "batch-import",
-            "user": current_user.username
+            "source": "batch-import"
         })
     
     logger.info(f"✅ Import lot terminé: {created} créées, {updated} mises à jour, {errors} erreur(s)")
@@ -2695,8 +2693,7 @@ async def toggle_app_active(
         "action": "toggled",
         "app_slug": app.slug,
         "app_name": app.name,
-        "is_active": app.is_active,
-        "user": current_user.username
+        "is_active": app.is_active
     })
     
     return {
@@ -3407,7 +3404,7 @@ async def approve_or_reject_app(
         )
         
         # Notifier SSE
-        notify_event("apps_updated", {"action": "approved", "app_slug": slug, "approved_by": admin.username})
+        notify_event("apps_updated", {"action": "approved", "app_slug": slug})
         
         # Notifier les utilisateurs ayant déjà des rôles sur cette app
         # (rôles assignés avant l'approbation → ils doivent voir l'app apparaître)
@@ -3457,7 +3454,7 @@ async def approve_or_reject_app(
         )
         
         # Notifier SSE
-        notify_event("apps_updated", {"action": "rejected", "app_slug": slug, "rejected_by": admin.username})
+        notify_event("apps_updated", {"action": "rejected", "app_slug": slug})
         
         message = f"❌ Application '{slug}' rejetée. Raison: {approval.reason}"
         logger.info(f"❌ Application '{slug}' rejetée par {admin.username}: {approval.reason}")
