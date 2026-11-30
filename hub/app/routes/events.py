@@ -117,6 +117,22 @@ async def send_to_user(user_id: int, event_type: str, data: Optional[dict] = Non
             pass
 
 
+async def send_to_admins(event_type: str, data: Optional[dict] = None) -> int:
+    """Notifie tous les admins actifs connectés. Renvoie le nombre notifiés."""
+    from app.database import async_session_maker
+
+    async with async_session_maker() as db:
+        admins = (
+            await db.execute(
+                select(User).where(User.is_admin == True, User.is_active == True)  # noqa: E712
+            )
+        ).scalars().all()
+
+    for admin in admins:
+        await send_to_user(admin.id, event_type, data)
+    return len(admins)
+
+
 async def compute_dashboard_stats(db) -> dict:
     """Compteurs du dashboard en UNE seule requête (scalar subqueries)."""
     from app.models import Application, User, ServiceAccount, UserSession
