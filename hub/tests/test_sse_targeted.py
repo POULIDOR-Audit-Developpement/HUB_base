@@ -482,6 +482,45 @@ async def test_profile_auto_sync_user_permissions_changed_cible_sans_username(
     assert [e for e in notified if e[0] == "user_permissions_changed"] == []
 
 
+# ===========================================================================
+# Task 5 (extension) : force_logout d'invalidate_user_sessions (auth.py)
+# ===========================================================================
+
+@pytest.mark.asyncio
+async def test_invalidate_user_sessions_force_logout_cible_sans_username(
+    test_user, async_session, monkeypatch
+):
+    """invalidate_user_sessions (auth.py — reset/change de mot de passe) émet
+    un force_logout CIBLÉ {user_id, reason} : plus de broadcast ni username.
+    L'import de send_to_user est local (évite un cycle) : l'espion se pose sur
+    le namespace events, résolu à l'appel."""
+    import app.routes.events as events_mod
+
+    sent, broadcasted, notified = [], [], []
+
+    async def fake_send(user_id, event_type, data=None):
+        sent.append((user_id, event_type, data))
+
+    async def fake_broadcast(event_type, data=None):
+        broadcasted.append((event_type, data))
+
+    def fake_notify(event_type, data=None):
+        notified.append((event_type, data))
+
+    monkeypatch.setattr(events_mod, "send_to_user", fake_send)
+    monkeypatch.setattr(events_mod, "broadcast_event", fake_broadcast)
+    monkeypatch.setattr(events_mod, "notify_event", fake_notify)
+
+    from app.auth import invalidate_user_sessions
+    await invalidate_user_sessions(async_session, test_user.id, "password_changed")
+
+    assert sent == [
+        (test_user.id, "force_logout", {"user_id": test_user.id, "reason": "password_changed"})
+    ]
+    assert broadcasted == []
+    assert [e for e in notified if e[0] == "force_logout"] == []
+
+
 @pytest.mark.asyncio
 async def test_ack_errors_cible_les_admins_sans_broadcast(
     client, admin_user, admin_token, monkeypatch

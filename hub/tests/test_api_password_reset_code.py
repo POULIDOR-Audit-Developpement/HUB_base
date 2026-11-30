@@ -152,9 +152,14 @@ async def test_verify_rate_limit_dedicated(client, test_user, admin_token):
 
 
 async def _capture_sse(monkeypatch):
+    """Espionne send_to_user : le force_logout part désormais en envoi ciblé
+    (payload {user_id, reason}), plus aucun broadcast."""
     events = []
-    monkeypatch.setattr("app.routes.events.notify_event",
-                        lambda t, d=None: events.append((t, d or {})))
+
+    async def fake_send(user_id, event_type, data=None):
+        events.append((event_type, data or {}))
+
+    monkeypatch.setattr("app.routes.events.send_to_user", fake_send)
     return events
 
 

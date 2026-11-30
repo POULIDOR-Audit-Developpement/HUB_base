@@ -713,7 +713,7 @@ async def update_user(
         # Hygiène (chantier D) : reset admin du mot de passe → déconnexion partout.
         # (Si désactivation + password dans le même PATCH : seul le chemin
         # account_disabled s'applique — pas de double déconnexion.)
-        await invalidate_user_sessions(db, user_id, "password_reset", username=user.username)
+        await invalidate_user_sessions(db, user_id, "password_reset")
     
     # Recharger avec les relations
     result = await db.execute(

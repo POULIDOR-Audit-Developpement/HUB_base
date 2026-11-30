@@ -724,8 +724,7 @@ async def change_password(
     # Hygiène (chantier D) : le changement volontaire de mot de passe déconnecte
     # toutes les sessions de l'utilisateur (standard OWASP) — il se reconnecte
     # avec le nouveau mot de passe.
-    await invalidate_user_sessions(db, current_user.id, "password_changed",
-                                   username=current_user.username)
+    await invalidate_user_sessions(db, current_user.id, "password_changed")
 
     return {"message": "Mot de passe modifié avec succès"}
 
@@ -917,7 +916,7 @@ async def recover_reset(
     await db.commit()
 
     # Hygiène (chantier D) : recover TOTP ou code de reset → déconnexion partout.
-    await invalidate_user_sessions(db, user.id, "password_reset", username=user.username)
+    await invalidate_user_sessions(db, user.id, "password_reset")
 
     return {"message": "Mot de passe réinitialisé avec succès"}
 
