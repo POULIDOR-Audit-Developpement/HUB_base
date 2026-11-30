@@ -254,7 +254,6 @@ async def auto_login_with_token(
         target=f"user:{user.username}",
         details=f"Connexion automatique après approbation"
             f" (demande #{req.id})",
-        notify_sse=False
     )
     await db.commit()
 
@@ -557,7 +556,6 @@ async def approve_account_request(
             db, current_admin.id, "account_request_approved",
             target=f"user:{request.username}",
             details=f"Demande #{request_id} approuvée, user #{user.id} créé",
-            notify_sse=False
         )
         await db.commit()
     except Exception:
@@ -615,7 +613,6 @@ async def reject_account_request(
             db, current_admin.id, "account_request_rejected",
             target=f"user:{request.username}",
             details=f"Demande #{request_id} refusée: {request.rejection_reason}",
-            notify_sse=False
         )
         await db.commit()
     except Exception:

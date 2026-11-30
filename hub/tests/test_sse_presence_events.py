@@ -3,9 +3,9 @@
 
 """
 Tests SSE présence/erreurs :
-- notify_active_users_changed : cooldown 2 s
 - touch_app_presence : True à l'ouverture, False si segment déjà ouvert
-- _log_error_to_db : écrit un ErrorLog et émet audit_updated(action=error_logged)
+- _log_error_to_db : écrit un ErrorLog (visibilité via compteurs mémoire,
+  plus aucun push SSE — cf. test_sse_no_telemetry.py)
 """
 import pytest
 from unittest.mock import MagicMock
@@ -57,13 +57,8 @@ async def test_touch_app_presence_opens_once(async_session, test_user):
 
 
 @pytest.mark.asyncio
-async def test_log_error_to_db_emits_error_logged(async_session, monkeypatch):
+async def test_log_error_to_db_writes_error_log(async_session):
     from app import main as main_mod
-    import app.routes.audit as audit_mod
-
-    calls = []
-    monkeypatch.setattr(audit_mod, "_notify_audit",
-                        lambda extra=None: calls.append(extra))
 
     request = MagicMock()
     request.state.request_id = "req-123"
@@ -80,5 +75,3 @@ async def test_log_error_to_db_emits_error_logged(async_session, monkeypatch):
     )).scalar_one()
     assert row.error_code == 500
     assert row.source_app_slug == "test-app"
-    assert len(calls) == 1
-    assert calls[0] == {"action": "error_logged", "error_code": 500, "source_app_slug": "test-app"}

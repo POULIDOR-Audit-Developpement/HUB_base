@@ -25,7 +25,6 @@ import anyio
 import csv
 import io
 import math
-import time
 
 from app.database import get_db
 from app.models import User, UserSession, AuditLog, Application, AppUsageSegment, ServiceAccount, utcnow
@@ -49,35 +48,6 @@ from app.routes.events import send_to_admins
 router = APIRouter(prefix="/api/audit", tags=["Audit"])
 settings = get_settings()
 
-# Cooldown pour les notifications SSE d'audit (évite le spam lors de changements fréquents)
-_audit_last_notify = 0.0
-
-
-# Import différé pour éviter les imports circulaires
-def _notify_audit(extra: Optional[dict] = None):
-    """
-    Notifie les clients SSE d'une mise à jour d'audit.
-    Utilise un cooldown configurable (AUDIT_SSE_COOLDOWN dans .env)
-    pour éviter les notifications trop fréquentes.
-    extra: champs additionnels fusionnés dans le payload (ex. error_logged).
-    """
-    global _audit_last_notify
-
-    current_time = time.time()
-    if current_time - _audit_last_notify < settings.audit_sse_cooldown:
-        return  # Cooldown actif, on skip la notification
-
-    _audit_last_notify = current_time
-
-    try:
-        from app.routes.events import notify_event
-        payload = {"action": "log_added"}
-        if extra:
-            payload.update(extra)
-        notify_event("audit_updated", payload)
-    except ImportError:
-        pass  # Module events pas encore chargé
-
 
 def _notify_active_users():
     """Notifie un changement de présence (session/segment). Cooldown géré côté events."""
@@ -100,7 +70,6 @@ async def log_action(
     ip_address: str = None,
     user_agent: str = None,
     details: str = None,
-    notify_sse: bool = True,
     # Nouveaux paramètres de traçabilité
     request: "Request" = None,  # Objet Request pour extraire le contexte
     service_account_id: Optional[int] = None,
@@ -113,7 +82,6 @@ async def log_action(
     
     Args:
         user_id: ID de l'utilisateur (None pour actions système/auto-registration)
-        notify_sse: Si True, notifie les clients SSE de la nouvelle entrée
         request: Objet Request FastAPI pour extraire automatiquement:
             - request_id (UUID généré par middleware)
             - source_app_slug (header X-Slug)
@@ -174,10 +142,6 @@ async def log_action(
         details=details
     )
     db.add(log_entry)
-    
-    # Notifier les clients SSE (sauf si désactivé pour éviter les doublons)
-    if notify_sse:
-        _notify_audit()
     
     return log_entry
 
@@ -294,7 +258,6 @@ async def start_session(
     db.add(new_session)
 
     # Notifier les clients SSE
-    _notify_audit()
     _notify_active_users()
 
     return new_session
@@ -389,7 +352,6 @@ async def end_session(
                     db, session, SEGMENT_REASON_MAP.get(reason, "logout")
                 )
             # Notifier les clients SSE
-            _notify_audit()
             _notify_active_users()
         else:
             # Déjà fermée sous verrou par un writer concurrent : no-op
@@ -515,7 +477,6 @@ async def cleanup_stale_sessions(db: AsyncSession) -> int:
 
     if stale_sessions or duplicate_closed:
         await db.commit()
-        _notify_audit()
 
     return len(stale_sessions) + duplicate_closed
 
@@ -611,8 +572,6 @@ async def revoke_session(
     session.current_app_slug = None
     await close_segments_for_session(db, session, "forced")
     await db.commit()
-
-    _notify_audit()
 
     return {
         "message": "Session révoquée",
@@ -1919,12 +1878,8 @@ async def purge_error_logs(
     await log_action(
         db, current_user.id, "purge_errors",
         details=f"Purgé {deleted_count} erreurs (filtres: hours={hours}, code={error_code})",
-        notify_sse=False
     )
     await db.commit()
-    
-    # Notifier les clients SSE
-    _notify_audit()
     
     return {
         "deleted": deleted_count,

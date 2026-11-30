@@ -23,7 +23,7 @@ from app.schemas import (
     TotpSetupResponse, TotpConfirmRequest, TotpDisableRequest,
     RecoverVerifyRequest, RecoverVerifyResponse, RecoverResetRequest,
 )
-from app.routes.events import notify_stats_update, notify_event
+from app.routes.events import notify_stats_update
 from app.auth import (
     verify_password_async,
     create_access_token,
@@ -476,7 +476,6 @@ async def login_for_token(
     
     # Notifier SSE des stats mises à jour (nouvelle session)
     notify_stats_update()
-    notify_event("audit_updated", {"action": "login", "username": user.username})
 
     # SLO poste partagé : lire l'ancien cookie AVANT de l'écraser.
     # Si un autre user était connecté sur ce poste, on collecte ses apps OIDC
@@ -732,9 +731,6 @@ async def change_password(
     await invalidate_user_sessions(db, current_user.id, "password_changed",
                                    username=current_user.username)
 
-    # Notifier via SSE
-    notify_event("audit_updated", {"action": "password_changed", "username": current_user.username})
-
     return {"message": "Mot de passe modifié avec succès"}
 
 
@@ -927,7 +923,6 @@ async def recover_reset(
     # Hygiène (chantier D) : recover TOTP ou code de reset → déconnexion partout.
     await invalidate_user_sessions(db, user.id, "password_reset", username=user.username)
 
-    notify_event("audit_updated", {"action": "password_recovered", "username": user.username})
     return {"message": "Mot de passe réinitialisé avec succès"}
 
 
@@ -989,7 +984,6 @@ async def logout(
     
     # Notifier SSE des stats mises à jour (session terminée)
     notify_stats_update()
-    notify_event("audit_updated", {"action": "logout", "username": current_user.username})
     
     return {"message": "Déconnexion réussie"}
 
