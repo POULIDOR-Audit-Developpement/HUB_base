@@ -15,6 +15,8 @@
  *     mais ne déclenche JAMAIS refreshTokenAfterAppChange.
  *  3. force_logout ciblé sur un autre user : aucun logout (pas de fuite).
  *  4. force_logout ciblé sur soi : logout appelé une fois.
+ *  5. apps_updated sur la vue apps-admin : loadAdminData (branche admin),
+ *     pas loadApps.
  *
  * Usage : node frontend/tests/test_sse_handlers.mjs
  */
@@ -81,10 +83,6 @@ for (const name of Object.keys(dead)) {
 const handleSSEEvent = globalThis.__sseTest.handleSSEEvent;
 assert.equal(typeof handleSSEEvent, 'function', 'handleSSEEvent doit être une fonction après chargement du module');
 
-// updateStatsDisplay est déclarée PAR sse.js : l'eval vient de la reposer sur
-// globalThis — on la re-stubbe pour compter les appels du handler stats_updated.
-globalThis.updateStatsDisplay = () => { dead.updateStatsDisplay++; };
-
 // Les events SSE arrivent à handleSSEEvent sous la forme { type, data: payload }
 const dispatch = (type, payload, page) => {
     try {
@@ -146,6 +144,16 @@ check('force_logout autre user : aucun logout (pas de fuite)', () => {
 
 dispatch('force_logout', { user_id: ME, reason: 'session invalidée' });
 check('force_logout sur moi : logout appelé une fois', () => assert.equal(kept.forceLogout, 1));
+
+// ===== Cas 5 : apps_updated sur la vue apps-admin — branche loadAdminData =====
+
+kept.loadAdminData = 0; kept.loadApps = 0;
+dispatch('apps_updated', { action: 'updated', app_name: 'App Y' }, 'apps-admin');
+await drain();
+check('apps_updated vue apps-admin : loadAdminData une fois, pas loadApps', () => {
+    assert.equal(kept.loadAdminData, 1);
+    assert.equal(kept.loadApps, 0);
+});
 
 check('aucun fetch sur l\'ensemble du scénario', () => assert.equal(fetchCalls, 0));
 

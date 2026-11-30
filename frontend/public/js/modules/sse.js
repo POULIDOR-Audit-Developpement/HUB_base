@@ -529,59 +529,5 @@ function handleSSEEvent(data) {
 }
 
 /**
- * Met à jour l'affichage des statistiques en temps réel (sans recharger depuis l'API)
- */
-function updateStatsDisplay(stats) {
-    // Mettre à jour les compteurs si les éléments existent sur la page
-    const statsElements = {
-        'stat-total-apps': stats.total_apps,
-        'stat-active-apps': stats.active_apps,
-        'stat-total-users': stats.total_users,
-        'stat-total-sa': stats.total_service_accounts,
-        'stat-active-sessions': stats.active_sessions,
-        'stat-sse-clients': stats.connected_sse_clients
-    };
-    
-    for (const [elementId, value] of Object.entries(statsElements)) {
-        const element = document.getElementById(elementId);
-        if (element && value !== undefined) {
-            // Animation de mise à jour
-            element.classList.add('stats-updating');
-            element.textContent = value;
-            setTimeout(() => element.classList.remove('stats-updating'), 300);
-        }
-    }
-    
-    // Mettre à jour aussi les cartes de stats du dashboard si présentes
-    updateDashboardStats(stats);
-}
-
-/**
- * Met à jour les cartes de statistiques du dashboard
- */
-function updateDashboardStats(stats) {
-    // Stats des applications sur le dashboard
-    const appsCountEl = document.querySelector('[data-stat="apps-count"]');
-    if (appsCountEl) {
-        appsCountEl.textContent = stats.total_apps || 0;
-    }
-    
-    const activeAppsEl = document.querySelector('[data-stat="active-apps"]');
-    if (activeAppsEl) {
-        activeAppsEl.textContent = stats.active_apps || 0;
-    }
-    
-    const usersCountEl = document.querySelector('[data-stat="users-count"]');
-    if (usersCountEl) {
-        usersCountEl.textContent = stats.total_users || 0;
-    }
-    
-    const sessionsEl = document.querySelector('[data-stat="active-sessions"]');
-    if (sessionsEl) {
-        sessionsEl.textContent = stats.active_sessions || 0;
-    }
-}
-
-/**
  * Gestion du callback SSO - persisté en sessionStorage pour survivre aux reloads
  */
