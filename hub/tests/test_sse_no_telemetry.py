@@ -25,13 +25,19 @@ FORBIDDEN = TELEMETRY_TYPES
 
 
 def make_spy(monkeypatch):
-    """Capture toute émission notify_event, où que le module l'importe."""
+    """Capture toute émission notify_event OU broadcast_event, où que le
+    module l'importe (filet anti-broadcast : un push direct en broadcast ne
+    doit pas échapper aux tests de non-émission)."""
     emissions = []
+
+    async def _spy_broadcast(event_type, data=None):
+        emissions.append((event_type, data))
 
     def _spy(event_type, data=None):
         emissions.append((event_type, data))
 
     monkeypatch.setattr("app.routes.events.notify_event", _spy)
+    monkeypatch.setattr("app.routes.events.broadcast_event", _spy_broadcast)
     # auth.py importait notify_event au chargement du module : patcher aussi sa
     # référence locale tant qu'elle existe (raising=False : après suppression
     # des sites directs, auth n'importe plus le symbole).
@@ -256,3 +262,22 @@ async def test_crud_profil_n_emet_plus_profiles_updated(
 
     leaked = [(t, d) for t, d in emissions if t == "profiles_updated"]
     assert leaked == [], f"profiles_updated encore émis : {leaked}"
+
+
+# ===========================================================================
+# Filet anti-broadcast (ledger, revue groupe B) : le spy doit aussi brancher
+# broadcast_event à la source — un futur broadcast_event("audit_updated", …)
+# direct ne doit pas échapper aux tests de non-émission.
+# ===========================================================================
+
+@pytest.mark.asyncio
+async def test_filet_capture_les_broadcast_event_directs(monkeypatch):
+    """Meta-test du filet : un broadcast_event("audit_updated") direct doit
+    atterrir dans le spy et être signalé par assert_no_telemetry."""
+    import app.routes.events as events_mod
+
+    emissions = make_spy(monkeypatch)
+    await events_mod.broadcast_event("audit_updated", {"app_slug": "x"})
+
+    with pytest.raises(AssertionError, match="audit_updated"):
+        assert_no_telemetry(emissions)

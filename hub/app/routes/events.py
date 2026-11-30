@@ -116,28 +116,6 @@ async def send_to_admins(event_type: str, data: Optional[dict] = None) -> int:
     return len(admins)
 
 
-async def compute_dashboard_stats(db) -> dict:
-    """Compteurs du dashboard en UNE seule requête (scalar subqueries)."""
-    from app.models import Application, User, ServiceAccount, UserSession
-    from sqlalchemy import select, func
-
-    row = (await db.execute(select(
-        select(func.count(Application.id)).scalar_subquery(),
-        select(func.count(Application.id)).where(Application.is_active == True).scalar_subquery(),
-        select(func.count(User.id)).scalar_subquery(),
-        select(func.count(ServiceAccount.id)).scalar_subquery(),
-        select(func.count(UserSession.id)).where(UserSession.logout_at.is_(None)).scalar_subquery(),
-    ))).one()
-    apps_count, active_apps, users_count, sa_count, active_sessions = row
-    return {
-        "total_apps": apps_count or 0,
-        "active_apps": active_apps or 0,
-        "total_users": users_count or 0,
-        "total_service_accounts": sa_count or 0,
-        "active_sessions": active_sessions or 0,
-    }
-
-
 # =============================================================================
 # CLEANUP PÉRIODIQUE DES SESSIONS
 # =============================================================================
