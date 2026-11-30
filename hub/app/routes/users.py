@@ -15,7 +15,7 @@ from datetime import timezone
 import io
 
 from app.database import get_db
-from app.routes.events import notify_event, send_to_user
+from app.routes.events import send_to_user
 from app.models import (
     User, Application, UserAppRole, ServiceAccount,
     AppRole, DEFAULT_ROLES, Profile, ProfileAppRole, user_profiles, AuditLog,
@@ -402,9 +402,6 @@ async def create_user(
     )
     user = result.scalar_one()
     
-    # Notifier les clients SSE du nouvel utilisateur
-    notify_event("users_updated", {"action": "created", "user_id": user.id, "username": user.username})
-    
     return UserResponse.from_orm_model(user)
 
 
@@ -726,9 +723,6 @@ async def update_user(
     )
     user = result.scalar_one()
     
-    # Notifier les clients SSE de la modification
-    notify_event("users_updated", {"action": "updated", "user_id": user.id, "username": user.username})
-
     return UserResponse.from_orm_model(user)
 
 
@@ -855,11 +849,6 @@ async def rename_user(
     )
     await db.commit()
 
-    notify_event(
-        "users_updated",
-        {"action": "updated", "user_id": user.id, "username": user.username},
-    )
-
     # Recharger avec les relations pour la réponse
     result = await db.execute(
         select(User)
@@ -898,9 +887,6 @@ async def delete_user(
     username = user.username  # Sauvegarder avant suppression
     await db.delete(user)
     await db.commit()
-    
-    # Notifier les clients SSE de la suppression
-    notify_event("users_updated", {"action": "deleted", "user_id": user_id, "username": username})
 
 
 def _best_profile_roles_by_app(user: User) -> Dict[int, Dict]:
@@ -1401,10 +1387,6 @@ async def bulk_create_users(
     
     await db.commit()
     
-    # Notifier les clients SSE
-    if created_count > 0:
-        notify_event("users_updated", {"action": "bulk_created", "count": created_count})
-    
     return BulkUsersCreateResponse(
         total_requested=len(request.users),
         total_created=created_count,
@@ -1515,9 +1497,6 @@ async def bulk_update_user_roles(
     
     await db.commit()
     
-    if updated_count > 0:
-        notify_event("users_updated", {"action": "bulk_roles_updated", "count": updated_count})
-    
     return BulkUsersRolesUpdateResponse(
         total_requested=len(request_body.updates),
         total_updated=updated_count,
@@ -1603,9 +1582,6 @@ async def bulk_delete_users(
             ))
     
     await db.commit()
-    
-    if deleted_count > 0:
-        notify_event("users_updated", {"action": "bulk_deleted", "count": deleted_count})
     
     return BulkUsersDeleteResponse(
         total_requested=len(request.user_ids),
@@ -1763,9 +1739,6 @@ async def bulk_assign_app_roles(
     
     await db.commit()
     
-    if success_count > 0:
-        notify_event("users_updated", {"action": "bulk_app_roles_assigned", "count": success_count})
-    
     failed_count = len([r for r in results if not r.success])
     return BulkAppRolesAssignResponse(
         total_assignments=len(results),
@@ -1881,9 +1854,6 @@ async def bulk_remove_app_access(
     
     await db.commit()
     
-    if success_count > 0:
-        notify_event("users_updated", {"action": "bulk_app_access_removed", "count": success_count})
-    
     failed_count = len([r for r in results if not r.success])
     return BulkRemoveAppAccessResponse(
         total_removals=len(results),
@@ -1919,5 +1889,4 @@ async def admin_disable_user_totp(
         user_agent=request.headers.get("user-agent", "")[:255],
     ))
     await db.commit()
-    notify_event("users_updated", {"action": "totp_disabled", "user_id": user.id})
     return {"message": "Authentification par token désactivée pour l'utilisateur"}

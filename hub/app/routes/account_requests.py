@@ -566,8 +566,6 @@ async def approve_account_request(
         await _send_account_requests_updated_to_notification_admins(db, {
             "action": "reviewed", "request_id": request_id, "status": "approved"
         })
-        from app.routes.events import notify_event
-        notify_event("users_updated", {"action": "created", "user_id": user.id, "username": user.username})
     except ImportError:
         pass
 

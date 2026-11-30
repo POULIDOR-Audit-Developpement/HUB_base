@@ -499,9 +499,9 @@ async def event_stream(request: Request):
     - `account_requests_updated` : aux admins-notificateurs sélectionnés.
 
     **Supprimés (zéro émission restante) :** `audit_updated`,
-    `active_users_changed`, `stats_updated`, `snapshot_*`, `profiles_updated`.
-    Hors garantie, en fin de vie : `users_updated` (plus écouté par le
-    dashboard), `account_request_form_config_updated`.
+    `active_users_changed`, `stats_updated`, `snapshot_*`, `profiles_updated`,
+    `users_updated`.
+    Hors garantie, en fin de vie : `account_request_form_config_updated`.
 
     Transport :
     - `ping` : Keep-alive (toutes les 15s)

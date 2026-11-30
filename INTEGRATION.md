@@ -2173,8 +2173,6 @@ autre utilisateur ne rafraîchit plus la page d'un admin connecté.
 Émis aujourd'hui mais **non couverts par la garantie payload** ni par la liste
 contractuelle — ne pas les intégrer dans du nouveau code, retrait prévu :
 
-- `users_updated` — encore émis en broadcast par des actions d'administration
-  historiques (payload contenant `username`) ; le dashboard Hub ne l'écoute plus.
 - `account_request_form_config_updated` — broadcast `{action: "updated"}` après
   modification du formulaire de demande de compte ; aucun consommateur côté
   dashboard (les pages concernées rechargent leur configuration à l'affichage).

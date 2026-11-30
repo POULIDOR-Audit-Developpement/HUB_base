@@ -20,8 +20,12 @@ from tests.conftest import get_auth_header
 
 TELEMETRY_TYPES = {"audit_updated", "active_users_changed", "stats_updated"}
 
-# Contrat complet du chantier : aucun type de TELEMETRY_TYPES émis nulle part.
-FORBIDDEN = TELEMETRY_TYPES
+# users_updated : type supprimé (design §5 « SUPPRIMER », front purgé par le
+# groupe F — zéro handler) : plus aucune émission, ni broadcast ni ciblé.
+REMOVED_TYPES = {"users_updated"}
+
+# Contrat complet du chantier : aucun type supprimé émis nulle part.
+FORBIDDEN = TELEMETRY_TYPES | REMOVED_TYPES
 
 
 def make_spy(monkeypatch):
@@ -281,3 +285,61 @@ async def test_filet_capture_les_broadcast_event_directs(monkeypatch):
 
     with pytest.raises(AssertionError, match="audit_updated"):
         assert_no_telemetry(emissions)
+
+
+# ===========================================================================
+# Task A (groupe C, extension G) : users_updated supprimé à la source.
+# Les 10 sites d'émission (users.py ×9, account_requests.py ×1) disparaissent ;
+# la vue users se rafraîchit au chargement / bouton refresh (anti-goal zéro
+# polling). Le compteur users_updated de schemas.py est un champ distinct,
+# hors périmètre.
+# ===========================================================================
+
+@pytest.mark.asyncio
+async def test_crud_user_n_emet_plus_users_updated(client, admin_token, monkeypatch):
+    """Cycle admin utilisateur (création, mise à jour, suppression) : aucun
+    push SSE users_updated ne part — ni broadcast, ni import orphelin qui
+    réintroduirait le type."""
+    import app.routes.users as users_mod
+    import app.routes.events as events_mod
+
+    emissions = []
+
+    def fake_notify(event_type, data=None):
+        emissions.append((event_type, data))
+
+    async def fake_broadcast(event_type, data=None):
+        emissions.append((event_type, data))
+
+    # users.py référence locale tant qu'elle existe (raising=False : après
+    # suppression des sites, le module n'importe plus le symbole) + la source.
+    monkeypatch.setattr(users_mod, "notify_event", fake_notify, raising=False)
+    monkeypatch.setattr(events_mod, "notify_event", fake_notify)
+    monkeypatch.setattr(events_mod, "broadcast_event", fake_broadcast)
+
+    headers = get_auth_header(admin_token)
+
+    r_create = await client.post(
+        "/api/users/",
+        headers=headers,
+        json={
+            "username": "sseuser",
+            "email": "sseuser@example.com",
+            "password": "passw0rd123",
+        },
+    )
+    assert r_create.status_code == 201, r_create.text
+    user_id = r_create.json()["id"]
+
+    r_update = await client.patch(
+        f"/api/users/{user_id}",
+        headers=headers,
+        json={"prenom": "SSE"},
+    )
+    assert r_update.status_code == 200, r_update.text
+
+    r_delete = await client.delete(f"/api/users/{user_id}", headers=headers)
+    assert r_delete.status_code == 204, r_delete.text
+
+    leaked = [(t, d) for t, d in emissions if t == "users_updated"]
+    assert leaked == [], f"users_updated encore émis : {leaked}"
