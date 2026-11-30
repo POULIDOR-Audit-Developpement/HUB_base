@@ -20,9 +20,8 @@ from tests.conftest import get_auth_header
 
 TELEMETRY_TYPES = {"audit_updated", "active_users_changed", "stats_updated"}
 
-# Périmètre interdit à cette étape du chantier (élargi tâche après tâche,
-# jusqu'au contrat complet : aucun type de TELEMETRY_TYPES émis nulle part).
-FORBIDDEN = {"audit_updated", "active_users_changed"}
+# Contrat complet du chantier : aucun type de TELEMETRY_TYPES émis nulle part.
+FORBIDDEN = TELEMETRY_TYPES
 
 
 def make_spy(monkeypatch):
@@ -115,12 +114,6 @@ async def test_touch_app_presence_n_emet_pas_active_users_changed(
     aucun push SSE active_users_changed ne part (design §5)."""
     from app.models import UserSession, utcnow
     from app.usage_tracking import touch_app_presence
-
-    # Un test antérieur a pu armer le cooldown global (2 s) : le remettre à
-    # zéro pour que l'émission (encore vivante en phase rouge) soit
-    # déterministe. raising=False : l'attribut disparaît avec le helper.
-    import app.routes.events as events_mod
-    monkeypatch.setattr(events_mod, "_active_users_last_notify", 0.0, raising=False)
 
     emissions = make_spy(monkeypatch)
     session = UserSession(user_id=test_user.id, login_at=utcnow(), last_activity_at=utcnow())

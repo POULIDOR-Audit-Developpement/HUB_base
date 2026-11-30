@@ -15,7 +15,7 @@ import logging
 import base64
 
 from app.database import get_db
-from app.routes.events import notify_event, notify_stats_update
+from app.routes.events import notify_event
 from app.routes.audit import log_action
 from app.m2m_scope import grant_shared_apps_to_sa
 from app.models import ServiceAccount, Application, utcnow
@@ -368,7 +368,6 @@ async def create_service_account(
     
     # Notifier les clients SSE du nouveau service account
     notify_event("service_accounts_updated", {"action": "created", "sa_id": sa.id, "sa_name": sa.name})
-    notify_stats_update()
     
     # Retourner avec le secret en clair (une seule fois!)
     return ServiceAccountCreated(
@@ -480,7 +479,6 @@ async def delete_service_account(
     
     # Notifier les clients SSE de la suppression
     notify_event("service_accounts_updated", {"action": "deleted", "sa_id": service_account_id, "sa_name": sa_name})
-    notify_stats_update()
 
 
 @router.post("/{service_account_id}/regenerate-secret", response_model=ServiceAccountCreated)

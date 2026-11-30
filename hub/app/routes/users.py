@@ -15,7 +15,7 @@ from datetime import timezone
 import io
 
 from app.database import get_db
-from app.routes.events import notify_event, notify_stats_update
+from app.routes.events import notify_event
 from app.models import (
     User, Application, UserAppRole, ServiceAccount,
     AppRole, DEFAULT_ROLES, Profile, ProfileAppRole, user_profiles, AuditLog,
@@ -404,7 +404,6 @@ async def create_user(
     
     # Notifier les clients SSE du nouvel utilisateur
     notify_event("users_updated", {"action": "created", "user_id": user.id, "username": user.username})
-    notify_stats_update()
     
     return UserResponse.from_orm_model(user)
 
@@ -863,7 +862,6 @@ async def rename_user(
         "users_updated",
         {"action": "updated", "user_id": user.id, "username": user.username},
     )
-    notify_stats_update()
 
     # Recharger avec les relations pour la réponse
     result = await db.execute(
@@ -906,7 +904,6 @@ async def delete_user(
     
     # Notifier les clients SSE de la suppression
     notify_event("users_updated", {"action": "deleted", "user_id": user_id, "username": username})
-    notify_stats_update()
 
 
 def _best_profile_roles_by_app(user: User) -> Dict[int, Dict]:
@@ -1228,7 +1225,6 @@ async def revoke_user_sessions(
         "revoked_by": current_admin.username
     })
     
-    notify_stats_update()
     
     return {
         "message": f"Sessions révoquées pour {user.username}",
@@ -1416,7 +1412,6 @@ async def bulk_create_users(
     # Notifier les clients SSE
     if created_count > 0:
         notify_event("users_updated", {"action": "bulk_created", "count": created_count})
-        notify_stats_update()
     
     return BulkUsersCreateResponse(
         total_requested=len(request.users),
@@ -1620,7 +1615,6 @@ async def bulk_delete_users(
     
     if deleted_count > 0:
         notify_event("users_updated", {"action": "bulk_deleted", "count": deleted_count})
-        notify_stats_update()
     
     return BulkUsersDeleteResponse(
         total_requested=len(request.user_ids),

@@ -23,7 +23,6 @@ from app.schemas import (
     TotpSetupResponse, TotpConfirmRequest, TotpDisableRequest,
     RecoverVerifyRequest, RecoverVerifyResponse, RecoverResetRequest,
 )
-from app.routes.events import notify_stats_update
 from app.auth import (
     verify_password_async,
     create_access_token,
@@ -474,8 +473,6 @@ async def login_for_token(
     )
     await db.commit()
     
-    # Notifier SSE des stats mises à jour (nouvelle session)
-    notify_stats_update()
 
     # SLO poste partagé : lire l'ancien cookie AVANT de l'écraser.
     # Si un autre user était connecté sur ce poste, on collecte ses apps OIDC
@@ -654,7 +651,6 @@ async def get_current_user_info(
             user_agent=request.headers.get("user-agent", "")
         )
         await db.commit()
-        notify_stats_update()
     
     return {
         "id": current_user.id,
@@ -982,8 +978,6 @@ async def logout(
     db.add(audit)
     await db.commit()
     
-    # Notifier SSE des stats mises à jour (session terminée)
-    notify_stats_update()
     
     return {"message": "Déconnexion réussie"}
 
@@ -1024,7 +1018,6 @@ async def beacon_logout(
         
         if session:
             await db.commit()
-            notify_stats_update()
             return {"message": "Session fermée", "user_id": user_id}
         
         return {"message": "Pas de session active"}

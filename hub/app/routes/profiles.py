@@ -8,7 +8,7 @@ from sqlalchemy.orm import selectinload
 from typing import List
 
 from app.database import get_db
-from app.routes.events import notify_event, notify_stats_update
+from app.routes.events import notify_event
 from app.models import (
     Profile, ProfileAppRole, User, UserAppRole, Application,
     user_profiles, highest_role
@@ -512,7 +512,6 @@ async def apply_profile(
             "profile_name": profile.name
         })
 
-    notify_stats_update()
     logger.info(f"✅ Profil '{profile.name}' appliqué à {updated_count} utilisateur(s)")
 
     return {
@@ -571,7 +570,6 @@ async def sync_profile(
             "action": "sync"
         })
 
-    notify_stats_update()
     logger.info(f"🔄 Profil '{profile.name}' synchronisé pour {synced_count} utilisateur(s)")
 
     return {
