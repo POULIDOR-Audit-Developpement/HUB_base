@@ -68,14 +68,6 @@ async def _get_snapshot_or_404(db: AsyncSession, snapshot_id: str) -> HubSnapsho
     return snap
 
 
-async def _broadcast(event_type: str, payload: dict):
-    try:
-        from app.routes.events import broadcast_event
-        await broadcast_event(event_type, payload)
-    except ImportError:
-        pass
-
-
 @router.get("/", response_model=HubSnapshotListResponse)
 async def list_snapshots(
     db: AsyncSession = Depends(get_db),
@@ -126,8 +118,6 @@ async def create_snapshot_endpoint(
                 logger.error(f"Snapshot background echoue: {e}")
 
     background_tasks.add_task(_run)
-
-    await _broadcast("snapshot_created", {"snapshot_id": sid, "status": "pending"})
 
     logger.info(f"[SNAPSHOT] {sid}: cree par {current_admin.username}")
 
@@ -192,7 +182,6 @@ async def update_snapshot_config_endpoint(
 ):
     updates = payload.model_dump(exclude_unset=True)
     config = await update_snapshot_config(db, updates)
-    await _broadcast("snapshot_config_updated", {})
     return HubSnapshotConfigResponse(
         snapshot_cron=config["snapshot_cron"],
         snapshot_retention_max=config["snapshot_retention_max"],
@@ -239,7 +228,6 @@ async def delete_snapshot(
     await db.delete(snap)
     await db.commit()
 
-    await _broadcast("snapshot_deleted", {"snapshot_id": snapshot_id})
     logger.info(f"[SNAPSHOT] {snapshot_id}: supprime")
     return {"detail": "Snapshot supprime"}
 

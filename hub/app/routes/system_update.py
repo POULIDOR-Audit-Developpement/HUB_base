@@ -196,7 +196,7 @@ async def run_system_update(
             target="system-update",
             details=f"déclenchement mise à jour Hub+socle via service "
                     f"hôte (state={state})",
-            notify_sse=False, request=request,
+            request=request,
             response_status=resp.status_code)
         await db.commit()
     except Exception as e:

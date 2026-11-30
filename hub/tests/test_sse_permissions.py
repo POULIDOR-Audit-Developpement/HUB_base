@@ -8,8 +8,6 @@ import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
 from httpx import AsyncClient
 
-from app.routes.events import notify_event, broadcast_event
-
 
 class TestUserPermissionsSSE:
     """Tests pour l'émission SSE lors de la modification des permissions."""
@@ -20,10 +18,11 @@ class TestUserPermissionsSSE:
     ):
         """
         Vérifie que la modification des applications d'un utilisateur
-        émet un événement SSE 'user_permissions_changed'.
+        émet un événement SSE CIBLÉ 'user_permissions_changed' (send_to_user,
+        sans broadcast ni username).
         """
-        # Mock de notify_event pour capturer l'appel
-        with patch('app.routes.users.notify_event') as mock_notify:
+        # Spy de send_to_user pour capturer l'envoi ciblé
+        with patch('app.routes.users.send_to_user', new_callable=AsyncMock) as mock_send:
             # Faire une requête pour modifier les apps de l'utilisateur
             response = await client.post(
                 f"/api/users/{test_user.id}/apps",
@@ -37,21 +36,19 @@ class TestUserPermissionsSSE:
             
             assert response.status_code == 200
             
-            # Vérifier que notify_event a été appelé avec les bons paramètres
-            mock_notify.assert_called()
-            
-            # Trouver l'appel avec 'user_permissions_changed'
+            # Vérifier que send_to_user a été appelé avec les bons paramètres
             permission_calls = [
-                call for call in mock_notify.call_args_list
-                if call[0][0] == "user_permissions_changed"
+                call for call in mock_send.await_args_list
+                if call.args[1] == "user_permissions_changed"
             ]
             
             assert len(permission_calls) >= 1, "L'événement 'user_permissions_changed' devrait être émis"
             
-            # Vérifier le contenu de l'événement
-            event_data = permission_calls[0][0][1]
+            # Vérifier le contenu de l'événement ciblé (destinataire + payload sans username)
+            assert permission_calls[0].args[0] == test_user.id
+            event_data = permission_calls[0].args[2]
             assert event_data["user_id"] == test_user.id
-            assert event_data["username"] == test_user.username
+            assert "username" not in event_data
             assert "apps_count" in event_data
     
     @pytest.mark.asyncio
@@ -73,7 +70,7 @@ class TestUserPermissionsSSE:
         await async_session.commit()
         await async_session.refresh(app2)
         
-        with patch('app.routes.users.notify_event') as mock_notify:
+        with patch('app.routes.users.send_to_user', new_callable=AsyncMock) as mock_send:
             # Assigner 2 applications
             response = await client.post(
                 f"/api/users/{test_user.id}/apps",
@@ -88,14 +85,14 @@ class TestUserPermissionsSSE:
             
             assert response.status_code == 200
             
-            # Vérifier le nombre d'apps dans l'événement
+            # Vérifier le nombre d'apps dans l'événement ciblé
             permission_calls = [
-                call for call in mock_notify.call_args_list
-                if call[0][0] == "user_permissions_changed"
+                call for call in mock_send.await_args_list
+                if call.args[1] == "user_permissions_changed"
             ]
             
             assert len(permission_calls) >= 1
-            event_data = permission_calls[0][0][1]
+            event_data = permission_calls[0].args[2]
             assert event_data["apps_count"] == 2
     
     @pytest.mark.asyncio
@@ -106,7 +103,7 @@ class TestUserPermissionsSSE:
         Vérifie que la suppression de toutes les applications
         émet également un événement SSE avec apps_count=0.
         """
-        with patch('app.routes.users.notify_event') as mock_notify:
+        with patch('app.routes.users.send_to_user', new_callable=AsyncMock) as mock_send:
             # Supprimer toutes les applications (assignments vide)
             response = await client.post(
                 f"/api/users/{test_user.id}/apps",
@@ -116,14 +113,14 @@ class TestUserPermissionsSSE:
             
             assert response.status_code == 200
             
-            # Vérifier l'événement
+            # Vérifier l'événement ciblé
             permission_calls = [
-                call for call in mock_notify.call_args_list
-                if call[0][0] == "user_permissions_changed"
+                call for call in mock_send.await_args_list
+                if call.args[1] == "user_permissions_changed"
             ]
             
             assert len(permission_calls) >= 1
-            event_data = permission_calls[0][0][1]
+            event_data = permission_calls[0].args[2]
             assert event_data["apps_count"] == 0
 
 

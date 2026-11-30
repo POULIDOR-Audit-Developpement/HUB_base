@@ -254,7 +254,6 @@ async def auto_login_with_token(
         target=f"user:{user.username}",
         details=f"Connexion automatique après approbation"
             f" (demande #{req.id})",
-        notify_sse=False
     )
     await db.commit()
 
@@ -346,8 +345,8 @@ async def update_notification_admins(
     await db.commit()
 
     try:
-        from app.routes.events import broadcast_event
-        await broadcast_event("account_request_notification_admins_updated", {"action": "updated"})
+        from app.routes.events import send_to_admins
+        await send_to_admins("account_request_notification_admins_updated", {"action": "updated"})
     except ImportError:
         pass
 
@@ -383,12 +382,6 @@ async def update_account_request_form_config(
     setting.updated_at = utcnow()
     setting.updated_by_id = current_admin.id
     await db.commit()
-
-    try:
-        from app.routes.events import broadcast_event
-        await broadcast_event("account_request_form_config_updated", {"action": "updated"})
-    except ImportError:
-        pass
 
     return payload
 
@@ -557,7 +550,6 @@ async def approve_account_request(
             db, current_admin.id, "account_request_approved",
             target=f"user:{request.username}",
             details=f"Demande #{request_id} approuvée, user #{user.id} créé",
-            notify_sse=False
         )
         await db.commit()
     except Exception:
@@ -565,13 +557,9 @@ async def approve_account_request(
 
     # SSE : notifier le rafraîchissement aux admins selectionnes
     try:
-        from app.routes.events import notify_stats_update
         await _send_account_requests_updated_to_notification_admins(db, {
             "action": "reviewed", "request_id": request_id, "status": "approved"
         })
-        from app.routes.events import notify_event
-        notify_event("users_updated", {"action": "created", "user_id": user.id, "username": user.username})
-        notify_stats_update()
     except ImportError:
         pass
 
@@ -615,7 +603,6 @@ async def reject_account_request(
             db, current_admin.id, "account_request_rejected",
             target=f"user:{request.username}",
             details=f"Demande #{request_id} refusée: {request.rejection_reason}",
-            notify_sse=False
         )
         await db.commit()
     except Exception:

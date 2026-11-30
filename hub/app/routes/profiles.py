@@ -8,7 +8,7 @@ from sqlalchemy.orm import selectinload
 from typing import List
 
 from app.database import get_db
-from app.routes.events import notify_event, notify_stats_update
+from app.routes.events import send_to_user
 from app.models import (
     Profile, ProfileAppRole, User, UserAppRole, Application,
     user_profiles, highest_role
@@ -260,7 +260,6 @@ async def create_profile(
     )
     profile = result.scalar_one()
 
-    notify_event("profiles_updated", {"action": "created", "profile_id": profile.id, "name": profile.name})
     logger.info(f"✅ Profil créé: {profile.name} ({len(profile_data.app_roles)} apps)")
 
     return _build_profile_response(profile, 0)
@@ -368,9 +367,9 @@ async def update_profile(
 
         if profile_users:
             for user in profile_users:
-                notify_event("user_permissions_changed", {
+                # Envoi ciblé : seul le user du profil doit rafraîchir son jeton.
+                await send_to_user(user.id, "user_permissions_changed", {
                     "user_id": user.id,
-                    "username": user.username,
                     "profile_id": profile_id,
                     "action": "auto_sync"
                 })
@@ -391,7 +390,6 @@ async def update_profile(
     )
     user_count = count_result.scalar() or 0
 
-    notify_event("profiles_updated", {"action": "updated", "profile_id": profile.id, "name": profile.name})
     logger.info(f"✅ Profil modifié: {profile.name}")
 
     return _build_profile_response(profile, user_count)
@@ -434,13 +432,12 @@ async def delete_profile(
     await db.commit()
 
     for user in users:
-        notify_event("user_permissions_changed", {
+        # Envoi ciblé : seul le user du profil doit rafraîchir son jeton.
+        await send_to_user(user.id, "user_permissions_changed", {
             "user_id": user.id,
-            "username": user.username,
             "action": "profile_deleted"
         })
 
-    notify_event("profiles_updated", {"action": "deleted", "profile_id": profile_id, "name": profile_name})
     logger.info(f"🗑️ Profil supprimé: {profile_name}")
 
 
@@ -503,16 +500,14 @@ async def apply_profile(
 
     await db.commit()
 
-    # Notifier les changements
+    # Notifier les changements (envoi ciblé par utilisateur appliqué)
     for user in users:
-        notify_event("user_permissions_changed", {
+        await send_to_user(user.id, "user_permissions_changed", {
             "user_id": user.id,
-            "username": user.username,
             "profile_id": profile_id,
             "profile_name": profile.name
         })
 
-    notify_stats_update()
     logger.info(f"✅ Profil '{profile.name}' appliqué à {updated_count} utilisateur(s)")
 
     return {
@@ -563,15 +558,14 @@ async def sync_profile(
     await db.commit()
 
     for user in users:
-        notify_event("user_permissions_changed", {
+        # Envoi ciblé : seul le user du profil doit rafraîchir son jeton.
+        await send_to_user(user.id, "user_permissions_changed", {
             "user_id": user.id,
-            "username": user.username,
             "profile_id": profile_id,
             "profile_name": profile.name,
             "action": "sync"
         })
 
-    notify_stats_update()
     logger.info(f"🔄 Profil '{profile.name}' synchronisé pour {synced_count} utilisateur(s)")
 
     return {
@@ -626,9 +620,9 @@ async def detach_profile(
     await db.commit()
 
     for user in users:
-        notify_event("user_permissions_changed", {
+        # Envoi ciblé : seul le user détaché doit rafraîchir son jeton.
+        await send_to_user(user.id, "user_permissions_changed", {
             "user_id": user.id,
-            "username": user.username,
             "action": "profile_detached"
         })
 

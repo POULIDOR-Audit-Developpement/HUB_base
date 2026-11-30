@@ -332,20 +332,6 @@ async function refreshAppsStatus() {
 }
 
 /**
- * Met à jour le statut Docker d'une app dans le tableau admin (hook SSE
- * docker_status_changed) : alimente runtimeStates puis re-rend la pastille
- * composite (Docker visible dans le title).
- */
-function updateAppDockerStatusInTable(slug, dockerStatus) {
-    if (!slug) return;
-
-    runtimeStates[slug] = { ...(runtimeStates[slug] || {}), docker: dockerStatus || null };
-    renderAppRuntimeState(slug);
-
-    console.log(`🔄 Docker status mis à jour pour ${slug}: ${dockerStatus}`);
-}
-
-/**
  * Met à jour le statut de santé (health check) d'une app dans le tableau
  * admin (hook SSE app_health_changed) : alimente runtimeStates puis re-rend
  * la pastille composite (la santé est prioritaire visuellement).

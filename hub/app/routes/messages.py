@@ -334,7 +334,6 @@ async def send_message(
         db, current_user.id, "send_message",
         target=f"{payload.target_type}:{len(messages_created)} message(s)" + (" [differe]" if is_scheduled else ""),
         details=f"title={payload.title}, priority={payload.priority.value}" + (f", scheduled_at={payload.scheduled_at.isoformat()}" if is_scheduled else ""),
-        notify_sse=False
     )
     await db.commit()
 
@@ -1656,7 +1655,6 @@ async def archive_message(
         db, current_user.id, "archive_message",
         target=f"message:{message_id}",
         details=f"title={msg.title}, affected={affected} (groupe deduplique)",
-        notify_sse=False,
     )
     await db.commit()
     _notify_message("messages_updated", {"action": "archived", "id": message_id, "affected": affected})
@@ -1693,7 +1691,6 @@ async def restore_message(
         db, current_user.id, "restore_message",
         target=f"message:{message_id}",
         details=f"title={msg.title}, affected={affected} (groupe deduplique)",
-        notify_sse=False,
     )
     await db.commit()
     _notify_message("messages_updated", {"action": "restored", "id": message_id, "affected": affected})
@@ -1726,7 +1723,6 @@ async def hard_delete_message(
         db, current_user.id, "hard_delete_message",
         target=f"message:{message_id}",
         details=f"title={title}, affected={affected} (groupe deduplique)",
-        notify_sse=False,
     )
     await db.commit()
     _notify_message("messages_updated", {"action": "hard_deleted", "id": message_id, "affected": affected})
@@ -1811,7 +1807,6 @@ async def purge_messages(
     await log_action(
         db, current_user.id, action,
         details=f"affected={affected}, hours={hours}, priority={priority}, app={sender_app}, hard={hard}, read_only={read_only}, expired_only={expired_only}, exclude_urgent_unread={exclude_urgent_unread}",
-        notify_sse=False
     )
     await db.commit()
 
@@ -1879,7 +1874,6 @@ async def delete_messages_batch(
     await log_action(
         db, current_user.id, action,
         details=f"affected={affected}, ids={ids[:10]}{'...' if len(ids) > 10 else ''}, hard={hard}",
-        notify_sse=False
     )
     await db.commit()
 

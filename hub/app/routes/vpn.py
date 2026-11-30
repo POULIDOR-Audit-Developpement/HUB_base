@@ -618,7 +618,6 @@ async def toggle_vpn(
         await log_action(
             db, current_admin.id, action, target="vpn",
             details=f"VPN {'activé' if payload.enabled else 'désactivé'}",
-            notify_sse=False,
         )
         await db.commit()
     except Exception:
@@ -697,7 +696,6 @@ async def init_server(
         await log_action(
             db, current_admin.id, "VPN_SERVER_INITIALIZED", target="vpn",
             details=f"Serveur VPN initialisé: endpoint={payload.endpoint}",
-            notify_sse=False,
         )
         await db.commit()
     except Exception:
@@ -824,7 +822,6 @@ async def create_peer(
         await log_action(
             db, current_admin.id, "VPN_PEER_CREATED", target="vpn",
             details=f"Peer créé: {user.username}/{payload.name} ({vpn_ip})",
-            notify_sse=False,
         )
         await db.commit()
     except Exception:

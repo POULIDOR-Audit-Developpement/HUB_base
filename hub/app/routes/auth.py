@@ -23,7 +23,6 @@ from app.schemas import (
     TotpSetupResponse, TotpConfirmRequest, TotpDisableRequest,
     RecoverVerifyRequest, RecoverVerifyResponse, RecoverResetRequest,
 )
-from app.routes.events import notify_stats_update, notify_event
 from app.auth import (
     verify_password_async,
     create_access_token,
@@ -474,9 +473,6 @@ async def login_for_token(
     )
     await db.commit()
     
-    # Notifier SSE des stats mises à jour (nouvelle session)
-    notify_stats_update()
-    notify_event("audit_updated", {"action": "login", "username": user.username})
 
     # SLO poste partagé : lire l'ancien cookie AVANT de l'écraser.
     # Si un autre user était connecté sur ce poste, on collecte ses apps OIDC
@@ -655,7 +651,6 @@ async def get_current_user_info(
             user_agent=request.headers.get("user-agent", "")
         )
         await db.commit()
-        notify_stats_update()
     
     return {
         "id": current_user.id,
@@ -729,11 +724,7 @@ async def change_password(
     # Hygiène (chantier D) : le changement volontaire de mot de passe déconnecte
     # toutes les sessions de l'utilisateur (standard OWASP) — il se reconnecte
     # avec le nouveau mot de passe.
-    await invalidate_user_sessions(db, current_user.id, "password_changed",
-                                   username=current_user.username)
-
-    # Notifier via SSE
-    notify_event("audit_updated", {"action": "password_changed", "username": current_user.username})
+    await invalidate_user_sessions(db, current_user.id, "password_changed")
 
     return {"message": "Mot de passe modifié avec succès"}
 
@@ -925,9 +916,8 @@ async def recover_reset(
     await db.commit()
 
     # Hygiène (chantier D) : recover TOTP ou code de reset → déconnexion partout.
-    await invalidate_user_sessions(db, user.id, "password_reset", username=user.username)
+    await invalidate_user_sessions(db, user.id, "password_reset")
 
-    notify_event("audit_updated", {"action": "password_recovered", "username": user.username})
     return {"message": "Mot de passe réinitialisé avec succès"}
 
 
@@ -987,9 +977,6 @@ async def logout(
     db.add(audit)
     await db.commit()
     
-    # Notifier SSE des stats mises à jour (session terminée)
-    notify_stats_update()
-    notify_event("audit_updated", {"action": "logout", "username": current_user.username})
     
     return {"message": "Déconnexion réussie"}
 
@@ -1030,7 +1017,6 @@ async def beacon_logout(
         
         if session:
             await db.commit()
-            notify_stats_update()
             return {"message": "Session fermée", "user_id": user_id}
         
         return {"message": "Pas de session active"}

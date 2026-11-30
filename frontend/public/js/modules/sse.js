@@ -251,10 +251,6 @@ function handleSSEEvent(data) {
                     toastType = 'warning';
                     loadPendingAppsCount();  // Mettre à jour le badge
                     break;
-                case 'docker_status_changed':
-                    appAction = `Docker: ${data.data?.new_status || 'mis à jour'}`;
-                    toastType = data.data?.new_status === 'running' ? 'success' : 'warning';
-                    break;
                 case 'toggled':
                     appAction = data.data?.is_active ? 'activée' : 'désactivée';
                     toastType = data.data?.is_active ? 'success' : 'warning';
@@ -273,34 +269,18 @@ function handleSSEEvent(data) {
             _sseAppsUpdateTimer = setTimeout(() => {
                 _sseAppsUpdateTimer = null;
                 
-                const needsTokenRefresh = ['created', 'updated', 'approved', 'toggled', 'batch_import'].includes(data.data?.action);
-                
-                const refreshUI = () => {
-                    if (currentPage === 'apps-admin') {
-                        loadAdminData();
-                    } else {
-                        loadApps();
-                    }
-                };
-                
-                if (needsTokenRefresh && !api._refreshPromise) {
-                    refreshTokenAfterAppChange(null, true).then(refreshUI).catch(refreshUI);
+                // Fin du refresh token ici : le JWT ne dépend plus des apps, et les
+                // changements de droits/tags arrivent via les événements ciblés
+                // user_permissions_changed / tags_updated (cf. dashboard.js).
+                if (currentPage === 'apps-admin') {
+                    loadAdminData();
                 } else {
-                    refreshUI();
+                    loadApps();
                 }
             }, SSE_DEBOUNCE_DELAY);
             break;
         }
             
-        case 'docker_status_changed':
-            // Événement dédié pour les changements de statut Docker
-            if (currentPage === 'apps-admin') {
-                updateAppDockerStatusInTable(data.data?.slug, data.data?.status);
-            }
-            // Aussi mettre à jour sur le dashboard
-            updateAppCardStatus(data.data?.slug, data.data?.status, null);
-            break;
-        
         case 'app_health_changed':
             // Événement pour les changements de santé (health check)
             const healthAppSlug = data.data?.slug;
@@ -347,78 +327,12 @@ function handleSSEEvent(data) {
             }
             break;
             
-        case 'users_updated':
-            // Rafraîchir la liste des utilisateurs si on est sur cette page
-            if (currentPage === 'users') {
-                loadUsersPageData();
-                allProfiles = [];
-                loadProfilesTab(); // Mettre à jour les compteurs de profils
-            }
-            break;
-            
         case 'service_accounts_updated':
             // Rafraîchir la liste des service accounts si on est sur cette page
             if (currentPage === 'service-accounts') {
                 loadServiceAccounts();
             }
             break;
-            
-        case 'stats_updated':
-            // Mettre à jour les statistiques affichées en temps réel
-            updateStatsDisplay(data.data);
-            break;
-
-        case 'active_users_changed': {
-            // Présence users/apps : rafraîchir les vues Audit visibles qui
-            // affichent sessions/usage. Le dashboard (compteurs) passe déjà
-            // par stats_updated — aucun fetch en arrière-plan.
-            if (_sseActiveUsersTimer) clearTimeout(_sseActiveUsersTimer);
-            _sseActiveUsersTimer = setTimeout(() => {
-                _sseActiveUsersTimer = null;
-                if (currentPage === 'audit') {
-                    loadAuditPageData();
-                }
-            }, SSE_DEBOUNCE_DELAY);
-            break;
-        }
-
-        case 'audit_updated': {
-            const isErrorEvent = data.data?.action === 'error_logged';
-            if (isErrorEvent) {
-                // Erreur HTTP loguée : badge navbar (debounce) + liste Erreurs si visible
-                if (currentUser?.is_admin) {
-                    if (_sseErrorBadgeTimer) clearTimeout(_sseErrorBadgeTimer);
-                    _sseErrorBadgeTimer = setTimeout(() => {
-                        _sseErrorBadgeTimer = null;
-                        updateErrorNotificationBadge();
-                    }, SSE_DEBOUNCE_DELAY);
-                }
-                if (currentPage === 'audit') {
-                    const activeTarget = document.querySelector('#auditPageTabs .nav-link.active')?.getAttribute('data-bs-target');
-                    if (activeTarget === '#auditPageErrors') {
-                        if (_sseErrorsListTimer) clearTimeout(_sseErrorsListTimer);
-                        _sseErrorsListTimer = setTimeout(() => {
-                            _sseErrorsListTimer = null;
-                            loadAuditPageErrors();
-                        }, SSE_DEBOUNCE_DELAY);
-                    }
-                    // Les autres sous-onglets n'affichent pas d'erreurs HTTP : pas de reload
-                }
-            } else {
-                // Comportement historique (actions d'audit classiques, log_added)
-                if (currentPage === 'audit') {
-                    loadAuditPageData();
-                }
-                if (currentUser?.is_admin) {
-                    updateErrorNotificationBadge();
-                }
-            }
-            // Mettre à jour aussi les stats si disponibles
-            if (data.data?.stats) {
-                updateStatsDisplay(data.data.stats);
-            }
-            break;
-        }
 
         case 'user_permissions_changed': {
             // Droits modifiés pour un utilisateur — rafraîchir token + apps si c'est nous
@@ -523,12 +437,6 @@ function handleSSEEvent(data) {
             break;
         }
 
-        case 'backup_clusters_updated':
-            if (currentPage === 'app-backups') {
-                loadBackupClusters();
-            }
-            break;
-
         case 'force_logout':
             // Vérifier si c'est l'utilisateur courant qui doit être déconnecté
             if (currentUser && data.data?.user_id === currentUser.id) {
@@ -617,60 +525,6 @@ function handleSSEEvent(data) {
                 }
             }
             break;
-    }
-}
-
-/**
- * Met à jour l'affichage des statistiques en temps réel (sans recharger depuis l'API)
- */
-function updateStatsDisplay(stats) {
-    // Mettre à jour les compteurs si les éléments existent sur la page
-    const statsElements = {
-        'stat-total-apps': stats.total_apps,
-        'stat-active-apps': stats.active_apps,
-        'stat-total-users': stats.total_users,
-        'stat-total-sa': stats.total_service_accounts,
-        'stat-active-sessions': stats.active_sessions,
-        'stat-sse-clients': stats.connected_sse_clients
-    };
-    
-    for (const [elementId, value] of Object.entries(statsElements)) {
-        const element = document.getElementById(elementId);
-        if (element && value !== undefined) {
-            // Animation de mise à jour
-            element.classList.add('stats-updating');
-            element.textContent = value;
-            setTimeout(() => element.classList.remove('stats-updating'), 300);
-        }
-    }
-    
-    // Mettre à jour aussi les cartes de stats du dashboard si présentes
-    updateDashboardStats(stats);
-}
-
-/**
- * Met à jour les cartes de statistiques du dashboard
- */
-function updateDashboardStats(stats) {
-    // Stats des applications sur le dashboard
-    const appsCountEl = document.querySelector('[data-stat="apps-count"]');
-    if (appsCountEl) {
-        appsCountEl.textContent = stats.total_apps || 0;
-    }
-    
-    const activeAppsEl = document.querySelector('[data-stat="active-apps"]');
-    if (activeAppsEl) {
-        activeAppsEl.textContent = stats.active_apps || 0;
-    }
-    
-    const usersCountEl = document.querySelector('[data-stat="users-count"]');
-    if (usersCountEl) {
-        usersCountEl.textContent = stats.total_users || 0;
-    }
-    
-    const sessionsEl = document.querySelector('[data-stat="active-sessions"]');
-    if (sessionsEl) {
-        sessionsEl.textContent = stats.active_sessions || 0;
     }
 }
 

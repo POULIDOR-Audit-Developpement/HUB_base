@@ -44,7 +44,7 @@ from app.schemas import (
     UserGroupMembersUpdate,
     UserGroupMembersResult,
 )
-from app.routes.events import notify_event
+from app.routes.events import notify_event, send_to_user
 from app.routes.audit import log_action
 
 router = APIRouter(prefix="/api/user-groups", tags=["UserGroups"])
@@ -106,14 +106,13 @@ async def _member_users(db: AsyncSession, group_id: int) -> list[tuple[int, str]
     return [(row[0], row[1]) for row in result.all()]
 
 
-def _notify_members(members: list[tuple[int, str]]) -> None:
-    """Un événement par membre : son jeton porte les droits hérités, il doit
-    le rafraîchir (spec §13)."""
-    for user_id, username in members:
-        notify_event("tags_updated", {
+async def _notify_members(members: list[tuple[int, str]]) -> None:
+    """Un événement ciblé par membre : son jeton porte les droits hérités, il
+    doit le rafraîchir (spec §13)."""
+    for user_id, _username in members:
+        await send_to_user(user_id, "tags_updated", {
             "action": "user_tags_changed",
             "user_id": user_id,
-            "username": username,
         })
 
 
@@ -383,7 +382,7 @@ async def update_user_group(
     await db.refresh(group)
 
     notify_event("tags_updated", {"action": "groups_updated", "slug": group.slug})
-    _notify_members(members_touched)
+    await _notify_members(members_touched)
 
     return await _build_response(db, group)
 
@@ -407,7 +406,7 @@ async def delete_user_group(
     await db.commit()
 
     notify_event("tags_updated", {"action": "groups_updated", "slug": slug})
-    _notify_members(members)
+    await _notify_members(members)
 
 
 @router.put("/{slug}/members", response_model=UserGroupMembersResult)
@@ -455,10 +454,10 @@ async def set_user_group_members(
     )
     await db.commit()
 
-    # Un user_tags_changed par utilisateur touché (rafraîchit son jeton), puis
-    # groups_updated pour la page d'administration.
+    # Un user_tags_changed ciblé par utilisateur touché (rafraîchit son jeton),
+    # puis groups_updated pour la page d'administration (broadcast conservé).
     for user_id in added_ids + removed_ids:
-        notify_event("tags_updated", {
+        await send_to_user(user_id, "tags_updated", {
             "action": "user_tags_changed",
             "user_id": user_id,
             "group_slug": group.slug,

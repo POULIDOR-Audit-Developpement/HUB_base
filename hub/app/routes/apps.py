@@ -18,7 +18,7 @@ import io
 from pathlib import Path
 import logging
 
-from app.routes.events import notify_event, notify_stats_update
+from app.routes.events import notify_event, send_to_user
 from app.routes.app_backups import reassociate_orphan_backups
 
 from app.database import get_db
@@ -1286,7 +1286,6 @@ async def create_app(
     
     # Notifier les clients SSE de la nouvelle application
     notify_event("apps_updated", {"action": "created", "app_slug": app.slug, "app_name": app.name})
-    notify_stats_update()
     
     response = {
         "application": {
@@ -2162,10 +2161,8 @@ async def register_app(
         "app_slug": app.slug, 
         "app_name": app.name, 
         "source": "auto-register",
-        "is_remote": is_remote,
-        "registered_from_ip": client_ip
+        "is_remote": is_remote
     })
-    notify_stats_update()
     
     # Sauvegarder les credentials dans le fichier (backup)
     all_app_slugs = [app_data.slug] + shared_slugs
@@ -2417,7 +2414,6 @@ async def admin_auto_register_app(
     
     # Notifier les clients SSE (admin auto-register)
     notify_event("apps_updated", {"action": "created", "app_slug": app.slug, "app_name": app.name, "source": "admin-register"})
-    notify_stats_update()
     
     # Sauvegarder les credentials dans le fichier
     all_app_slugs = [app_data.slug] + shared_slugs
@@ -2633,10 +2629,8 @@ async def batch_import_apps(
             "action": "batch_import",
             "created": created,
             "updated": updated,
-            "source": "batch-import",
-            "user": current_user.username
+            "source": "batch-import"
         })
-        notify_stats_update()
     
     logger.info(f"✅ Import lot terminé: {created} créées, {updated} mises à jour, {errors} erreur(s)")
     
@@ -2699,8 +2693,7 @@ async def toggle_app_active(
         "action": "toggled",
         "app_slug": app.slug,
         "app_name": app.name,
-        "is_active": app.is_active,
-        "user": current_user.username
+        "is_active": app.is_active
     })
     
     return {
@@ -3069,8 +3062,6 @@ async def update_app_shared(
         "is_shared_service": is_shared,
         "auto_approved": auto_approved
     })
-    if auto_approved:
-        notify_stats_update()
 
     return {
         "message": message,
@@ -3413,20 +3404,17 @@ async def approve_or_reject_app(
         )
         
         # Notifier SSE
-        notify_event("apps_updated", {"action": "approved", "app_slug": slug, "approved_by": admin.username})
-        notify_stats_update()
+        notify_event("apps_updated", {"action": "approved", "app_slug": slug})
         
         # Notifier les utilisateurs ayant déjà des rôles sur cette app
         # (rôles assignés avant l'approbation → ils doivent voir l'app apparaître)
         affected_users = await db.execute(
-            select(UserAppRole.user_id, User.username)
-            .join(User, User.id == UserAppRole.user_id)
+            select(UserAppRole.user_id)
             .where(UserAppRole.app_id == app.id)
         )
-        for uid, uname in affected_users.all():
-            notify_event("user_permissions_changed", {
+        for (uid,) in affected_users.all():
+            await send_to_user(uid, "user_permissions_changed", {
                 "user_id": uid,
-                "username": uname,
                 "app_slug": slug,
                 "action": "app_approved"
             })
@@ -3465,7 +3453,7 @@ async def approve_or_reject_app(
         )
         
         # Notifier SSE
-        notify_event("apps_updated", {"action": "rejected", "app_slug": slug, "rejected_by": admin.username})
+        notify_event("apps_updated", {"action": "rejected", "app_slug": slug})
         
         message = f"❌ Application '{slug}' rejetée. Raison: {approval.reason}"
         logger.info(f"❌ Application '{slug}' rejetée par {admin.username}: {approval.reason}")
@@ -3542,7 +3530,6 @@ async def delete_pending_app(
     )
     
     notify_event("apps_updated", {"action": "deleted", "app_slug": slug})
-    notify_stats_update()
     
     logger.info(f"🗑️ Application en attente '{slug}' supprimée par {admin.username}")
     
@@ -3789,7 +3776,6 @@ async def delete_app(
     
     # Notifier les clients SSE de la suppression
     notify_event("apps_updated", {"action": "deleted", "app_slug": app_slug, "app_name": app_name})
-    notify_stats_update()
 
     # Chantier B : retirer l'app de la zone de routage (publication automatique)
     try:

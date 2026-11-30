@@ -333,10 +333,6 @@ class Settings(BaseSettings):
     # La file d'attente reste en DB (statut 'pending' jusqu'à l'acquisition d'un slot).
     max_concurrent_deployments: int = 3
 
-    # Cooldown pour les notifications SSE d'audit (en secondes)
-    # Évite les rafraîchissements trop fréquents de la page audit
-    audit_sse_cooldown: float = 5.0
-    
     # Rétention des logs d'audit (en jours) - 0 = pas de purge automatique
     audit_retention_days: int = 90
     

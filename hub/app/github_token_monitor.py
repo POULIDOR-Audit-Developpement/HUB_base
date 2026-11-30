@@ -98,7 +98,6 @@ async def _notify_admins_invalid(db, admins_count: int) -> None:
     await log_action(
         db, None, "github_token_invalid", target="github",
         details=f"token refusé par GitHub (401/403) — {admins_count} admin(s) alerté(s)",
-        notify_sse=False,
     )
 
 

@@ -65,15 +65,21 @@ curl http://hub:8000/api/docs/integration/version
    - [Client M2M complet (`hub_client.py`)](#client-m2m-complet-hub_clientpy)
    - [Checklist d'intégration inter-API](#checklist-dintégration-inter-api)
 
+9. [🆕 Événements SSE (temps réel)](#9-événements-sse-temps-réel)
+   - [Endpoint et authentification](#endpoint-et-authentification)
+   - [Format des événements](#format-des-événements)
+   - [Liste contractuelle des événements](#liste-contractuelle-des-événements)
+   - [Exemple d'abonnement](#exemple-dabonnement)
+
 ### Sécurité et rôles
-9. [Gestion des rôles](#9-gestion-des-rôles)
+10. [Gestion des rôles](#10-gestion-des-rôles)
    - [Structure du token JWT](#structure-du-token-jwt)
    - [Rôles disponibles](#rôles-disponibles)
    - [Vérification des rôles côté backend](#vérification-des-rôles-côté-backend)
    - [Vérification des rôles côté frontend](#vérification-des-rôles-côté-frontend)
 
 ### Référence API
-10. [Endpoints du Hub](#10-endpoints-du-hub)
+11. [Endpoints du Hub](#11-endpoints-du-hub)
     - [Authentification](#authentification)
     - [Auto-enregistrement](#auto-enregistrement)
     - [Documentation et Changelog](#documentation-et-changelog)
@@ -81,7 +87,7 @@ curl http://hub:8000/api/docs/integration/version
     - [Format des réponses](#format-des-réponses)
 
 ### Troubleshooting
-11. [🆕 Troubleshooting M2M (Erreurs courantes)](#11-troubleshooting-m2m-erreurs-courantes)
+12. [🆕 Troubleshooting M2M (Erreurs courantes)](#12-troubleshooting-m2m-erreurs-courantes)
     - [Erreur 401 - Not Authenticated](#-erreur-401---not-authenticated)
     - [🆕 Resync Automatique M2M](#-resync-automatique-m2m-v252)
     - [Erreur 403 - Forbidden (Token reconnu mais accès refusé)](#-erreur-403---forbidden-token-reconnu-mais-accès-refusé)
@@ -89,18 +95,18 @@ curl http://hub:8000/api/docs/integration/version
     - [Tableau récapitulatif des erreurs M2M](#-tableau-récapitulatif-des-erreurs-m2m)
 
 ### Déploiement
-12. [Configuration du Dockerfile](#12-configuration-du-dockerfile)
+13. [Configuration du Dockerfile](#13-configuration-du-dockerfile)
     - [Fichiers requis](#fichiers-requis)
     - [Exemple de Dockerfile](#exemple-de-dockerfile)
     - [Avec Docker Compose (volumes)](#avec-docker-compose-volumes)
 
 
 ### Annexes
-13. [Résumé](#13-résumé)
+14. [Résumé](#14-résumé)
     - [Ce que l'application DOIT faire](#ce-que-lapplication-doit-faire)
     - [Ce que l'application NE DOIT PAS faire](#ce-que-lapplication-ne-doit-pas-faire)
 
-14. [Contact Hub](#14-contact-hub)
+15. [Contact Hub](#15-contact-hub)
 
 ---
 
@@ -2062,7 +2068,137 @@ networks:
 
 ---
 
-## 9. Gestion des rôles
+## 9. 🆕 Événements SSE (temps réel)
+
+Le Hub pousse les mises à jour en temps réel via un flux **Server-Sent Events (SSE)**.
+Une application cliente (dashboard, back-office, outil d'exploitation) s'abonne une
+seule fois puis reçoit les notifications de rafraîchissement — **sans aucun polling**
+(le Hub n'émet plus aucune télémétrie d'activité périodique).
+
+### Endpoint et authentification
+
+```
+GET /api/events/stream
+```
+
+L'authentification est **obligatoire** (sinon `401 Unauthorized`). Trois modes acceptés,
+testés dans l'ordre :
+
+| Mode | Comment | Cas d'usage |
+|------|---------|-------------|
+| Bearer | Header `Authorization: Bearer <JWT>` | Clients pilotés par du code qui peut poser un header |
+| Query token | `?token=<JWT>` | `EventSource` natif (qui ne peut pas poser de header) |
+| Beacon | `?user_id=<id>&beacon_token=<jeton>` | Reconnexion beacon avec jeton court (vérifié par le Hub) |
+
+Paramètre optionnel : `?app=<slug>` — déclare la présence du user dans l'application
+(le slug doit correspondre à une app active du Hub, sinon il est ignoré sans erreur).
+
+Un même utilisateur peut avoir plusieurs connexions simultanées (multi-onglets) :
+chaque événement ciblé lui parvient sur **toutes** ses connexions.
+
+### Format des événements
+
+Chaque message SSE transporte une enveloppe JSON :
+
+```json
+{"type": "apps_updated", "data": {"action": "approved", "app_slug": "mon-app"}, "timestamp": "2026-11-30T12:00:00+00:00"}
+```
+
+Trois types de transport, toujours présents :
+
+- `connected` — envoyé en tête de flux, dès l'établissement de la connexion :
+  accusé de réception côté client (flux prêt à recevoir) — aucune donnée métier.
+- `ping` — keep-alive toutes les ~15 s (maintient proxies/navigateurs ; rester < ~25 s :
+  Firefox coupe une connexion SSE sans octets pendant 25-29 s). Ne pas filtrer.
+- `shutdown` — envoyé sur toutes les connexions à l'arrêt du Hub : le client doit
+  se reconnecter avec backoff.
+
+### Liste contractuelle des événements
+
+> **Garantie payload** : aucun événement **broadcast** ne porte d'identité de tiers —
+> ni `username` d'un autre utilisateur, ni `approved_by`/`rejected_by`, ni
+> `registered_from_ip`, ni champ `user`. Les événements personnels ne partent qu'au
+> user concerné (`send_to_user`) ou en fan-out aux admins connectés (`send_to_admins`).
+
+#### a) Broadcast conservés — reçus par tous les clients connectés
+
+| Événement | Payload (clés principales) | Usage côté client |
+|-----------|---------------------------|-------------------|
+| `apps_updated` | `action` (`created`/`updated`/`deleted`/`approved`/`rejected`/`toggled`/`batch_import`), `app_slug`, `app_name`, parfois `reason` (`backup_received`/`backup_completed`) + `slug` | Recharger listes/vignettes d'apps, badge des demandes d'enregistrement |
+| `app_health_changed` | `slug`, `name`, `health_status`, `previous_status`, `error` | Rafraîchir l'état de santé affiché d'une app |
+| `messages_updated` | `action` (`sent`/`archived`/`restored`/`hard_deleted`/`dispatched`/`m2m_sent`/…), `count`/`affected` | Rafraîchir badges et listes de messagerie |
+| `service_accounts_updated` | `action` (`created`/`updated`/`deleted`), `sa_id`, `sa_name` | Rafraîchir la liste des service accounts |
+| `settings_updated` | `key`, `value` (omis si la clé est secrète) | Rafraîchir le paramétrage affiché |
+| `tags_updated` | `action` : `category_created`/`category_updated`/`category_deleted`/`category_csv_import`/`category_m2m_import`/`groups_updated` + `slug` | Rafraîchir l'admin des catégories de tags et groupes |
+| `user_message` | brief du message (`id`, `title`, `priority`, …) | Toast + badge — broadcast admin → tous les users |
+
+#### b) Ciblés user — uniquement au user concerné (tous ses onglets)
+
+| Événement | Payload | Usage côté client |
+|-----------|---------|-------------------|
+| `force_logout` | `user_id`, `reason` (`account_disabled`, `username_renamed`, `admin_revoked`, `password_changed`, `password_reset`) | Déconnexion immédiate — ne réagir que si `data.user_id` est le sien |
+| `user_permissions_changed` | `user_id` + clés selon l'origine : `apps_count` (+ `workshop_access_count` optionnel) depuis users.py ; `profile_id`/`profile_name` (parfois `action` : `sync`/`auto_sync`/`profile_deleted`/`profile_detached`) depuis profiles.py ; `app_slug`/`action` depuis apps.py | Rafraîchir le token JWT (droits applicatifs modifiés) |
+| `tags_updated` | `action` : `user_tags_changed` (`user_id`, `group_slug` ?) ou `user_tag_ack` (`user_id`) | Rafraîchir le jeton de tags / acquitter la popup de nouveautés |
+| `user_message` | brief du message | Toast + badge — message ciblé |
+| `backup_started` / `backup_progress` / `backup_completed` / `backup_failed` | état de l'opération de backup | Barre de progression — reçu par l'**émetteur** de l'opération |
+
+#### c) Ciblés admins — fan-out aux admins connectés
+
+| Événement | Payload | Usage côté client |
+|-----------|---------|-------------------|
+| `errors_acknowledged` | `acknowledged_at` | Rafraîchir le badge d'erreurs de l'Audit |
+| `backup_started` / `backup_progress` / `backup_completed` / `backup_failed` | état de l'opération | Même contrat que ci-dessus — opérations **sans émetteur humain** (scheduler, snapshot, push M2M d'une app) |
+| `account_requests_updated` | `action` (`new_request`/`reviewed`), `request_id`, `status` (`approved`/`rejected`) | Rafraîchir la liste des demandes de compte — envoyé **uniquement aux admins-notificateurs sélectionnés** |
+| `account_request_notification_admins_updated` | `action` : `updated` | Rafraîchir le badge des demandes de compte — fan-out `send_to_admins` à **tous** les admins connectés |
+
+#### d) Événements supprimés — plus aucun push émis
+
+Ces événements étaient émis avant la refonte du 30/11/2026 ; ils sont **supprimés à la
+source** (zéro émission restante). Un client ne doit plus les écouter :
+
+- `audit_updated` (télémétrie d'audit, y compris sa branche `error_logged`) ;
+- `active_users_changed` (télémétrie de présence) ;
+- `stats_updated` (push périodique 5 s supprimé) ;
+- `snapshot_*` (progression des snapshots) ;
+- `profiles_updated` (aucun handler front existant) ;
+- `users_updated` (type mort : plus émis, plus écouté — les vues admin se
+  rafraîchissent au chargement / bouton refresh) ;
+- `account_request_form_config_updated` (zéro consommateur côté dashboard —
+  les pages concernées rechargent leur configuration à l'affichage).
+
+Le dashboard Hub a également purgé ses handlers `docker_status_changed` et
+`backup_clusters_updated` (orphelins avant la refonte).
+
+**Conséquence produit voulue** : aucun polling de remplacement. Les vues admin se
+rafraîchissent au chargement ou via leur bouton refresh existant ; une action sur un
+autre utilisateur ne rafraîchit plus la page d'un admin connecté.
+
+### Exemple d'abonnement
+
+```javascript
+const es = new EventSource('/api/events/stream?token=' + encodeURIComponent(token));
+es.onmessage = (event) => {
+    const msg = JSON.parse(event.data);
+    switch (msg.type) {
+        case 'apps_updated':
+            loadApps();                              // recharger vos listes d'apps
+            break;
+        case 'force_logout':
+            if (msg.data.user_id === CURRENT_USER_ID) {
+                location.href = '/logout';
+            }
+            break;
+        case 'user_permissions_changed':
+            refreshToken();                          // re-télécharger votre JWT
+            break;
+        // `connected`, `ping` et `shutdown` : gérés par la couche de transport
+    }
+};
+```
+
+---
+
+## 10. Gestion des rôles
 
 ### Structure du token JWT
 
@@ -2231,7 +2367,7 @@ if (role === 'viewer') {
 
 ---
 
-## 10. Endpoints du Hub
+## 11. Endpoints du Hub
 
 ### Authentification
 
@@ -2460,7 +2596,7 @@ curl "http://hub:8000/api/docs/changelog?format=json"
 
 ---
 
-## 11. Troubleshooting M2M (Erreurs courantes)
+## 12. Troubleshooting M2M (Erreurs courantes)
 
 ### 🔴 Erreur 401 - Not Authenticated
 
@@ -2648,7 +2784,7 @@ docker restart mon-app
 
 ---
 
-## 12. Configuration du Dockerfile
+## 13. Configuration du Dockerfile
 
 > **IMPORTANT** : Le Dockerfile de votre application doit copier les fichiers nécessaires à l'authentification !
 
@@ -2712,7 +2848,7 @@ cp /chemin/vers/HUB/secrets/jwt_public_key.pem ./secrets/
 
 ---
 
-## 13. Résumé
+## 14. Résumé
 
 ### Ce que l'application DOIT faire
 
@@ -2734,7 +2870,7 @@ cp /chemin/vers/HUB/secrets/jwt_public_key.pem ./secrets/
 
 ---
 
-## 14. Contact Hub
+## 15. Contact Hub
 
 - **URL Hub API** : \`http://[IP_SERVEUR]:8000\`
 - **URL Hub Frontend** : \`http://[IP_SERVEUR]:80\`

@@ -41,7 +41,7 @@ from app.schemas import (
     UserTagsAcknowledge,
     UserTagsAcknowledgeResponse,
 )
-from app.routes.events import notify_event
+from app.routes.events import notify_event, send_to_user
 from app.routes.audit import log_action
 
 router = APIRouter(prefix="/api/tags", tags=["Tags"])
@@ -964,10 +964,10 @@ async def update_my_tags(
     primary = await _get_user_primary(db, current_user.id)
     seen = await _get_user_seen(db, current_user.id)
 
-    notify_event("tags_updated", {
+    # Envoi ciblé : l'autosave ne concerne que son auteur (rafraîchit son jeton).
+    await send_to_user(current_user.id, "tags_updated", {
         "action": "user_tags_changed",
         "user_id": current_user.id,
-        "username": current_user.username,
     })
 
     return UserTagsResponse(
@@ -1009,10 +1009,10 @@ async def acknowledge_my_tags(
 
     await db.commit()
 
-    notify_event("tags_updated", {
+    # Envoi ciblé : l'acquittement popup ne concerne que son auteur.
+    await send_to_user(current_user.id, "tags_updated", {
         "action": "user_tag_ack",
         "user_id": current_user.id,
-        "username": current_user.username,
     })
 
     return UserTagsAcknowledgeResponse(acknowledged=inserted_slugs)
@@ -1302,10 +1302,10 @@ async def set_user_tags(
     tags = await _get_user_tags(db, user.id)
     primary = await _get_user_primary(db, user.id)
 
-    notify_event("tags_updated", {
+    # Envoi ciblé : seul l'utilisateur modifié doit rafraîchir son jeton.
+    await send_to_user(user.id, "tags_updated", {
         "action": "user_tags_changed",
         "user_id": user.id,
-        "username": user.username,
     })
 
     return UserTagsResponse(tags=tags, primary=primary, ignored=ignored)

@@ -790,16 +790,6 @@ async def _log_error_to_db(
             db.add(error_log)
             await db.commit()
             logger.debug(f"📝 Erreur {error_code} loggée: {request.url.path}")
-            # Temps réel : badge erreurs navbar + liste Audit "Erreurs"
-            try:
-                from app.routes.audit import _notify_audit
-                _notify_audit(extra={
-                    "action": "error_logged",
-                    "error_code": error_code,
-                    "source_app_slug": source_app_slug,
-                })
-            except ImportError:
-                pass
     except Exception as log_error:
         logger.warning(f"⚠️ Erreur lors du logging d'erreur: {log_error}")
 

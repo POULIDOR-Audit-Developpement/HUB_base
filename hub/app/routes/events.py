@@ -48,7 +48,7 @@ async def broadcast_event(event_type: str, data: Optional[dict] = None):
     Diffuse un événement à tous les clients SSE connectés.
     
     Args:
-        event_type: Type d'événement (apps_updated, users_updated, etc.)
+        event_type: Type d'événement (apps_updated, settings_updated, etc.)
         data: Données optionnelles de l'événement
     """
     event = {
@@ -79,23 +79,6 @@ def notify_event(event_type: str, data: Optional[dict] = None):
         pass
 
 
-# Cooldown pour l'événement de présence (évite les rafales login/logout/segments)
-ACTIVE_USERS_COOLDOWN_S = 2.0
-_active_users_last_notify = 0.0
-
-
-def notify_active_users_changed():
-    """Diffuse 'active_users_changed' (changement de présence users/apps) avec
-    cooldown 2 s. Payload volontairement vide : le client rafraîchit ses vues
-    visibles (Audit vue d'ensemble / Uptime / Par Application / Sessions)."""
-    global _active_users_last_notify
-    current_time = time.monotonic()
-    if current_time - _active_users_last_notify < ACTIVE_USERS_COOLDOWN_S:
-        return
-    _active_users_last_notify = current_time
-    notify_event("active_users_changed", {})
-
-
 async def send_to_user(user_id: int, event_type: str, data: Optional[dict] = None):
     """
     Envoie un événement SSE à un utilisateur spécifique (toutes ses connexions).
@@ -117,133 +100,23 @@ async def send_to_user(user_id: int, event_type: str, data: Optional[dict] = Non
             pass
 
 
-async def compute_dashboard_stats(db) -> dict:
-    """Compteurs du dashboard en UNE seule requête (scalar subqueries)."""
-    from app.models import Application, User, ServiceAccount, UserSession
-    from sqlalchemy import select, func
-
-    row = (await db.execute(select(
-        select(func.count(Application.id)).scalar_subquery(),
-        select(func.count(Application.id)).where(Application.is_active == True).scalar_subquery(),
-        select(func.count(User.id)).scalar_subquery(),
-        select(func.count(ServiceAccount.id)).scalar_subquery(),
-        select(func.count(UserSession.id)).where(UserSession.logout_at.is_(None)).scalar_subquery(),
-    ))).one()
-    apps_count, active_apps, users_count, sa_count, active_sessions = row
-    return {
-        "total_apps": apps_count or 0,
-        "active_apps": active_apps or 0,
-        "total_users": users_count or 0,
-        "total_service_accounts": sa_count or 0,
-        "active_sessions": active_sessions or 0,
-    }
-
-
-# =============================================================================
-# THROTTLE DU BROADCAST stats_updated (anti-tempête SSE)
-# =============================================================================
-# Chaque notify_stats_update (login/logout/cleanup en série) déclenchait un
-# recalcul SQL + un broadcast stats_updated : tempêtes SSE mesurées en heure
-# de pointe. Fenêtre glissante : au plus 1 diffusion par 5 s ; les appels
-# tombés dans la fenêtre marquent `pending` et une tâche différée re-diffuse
-# à la fin — le DERNIER événement d'une rafale est toujours diffusé.
-# Les événements ciblés (send_to_user) et les autres types (broadcast_event)
-# ne sont PAS throttlés.
-STATS_BROADCAST_WINDOW_S = 5.0
-_FLUSH_POLL_S = 0.05  # granularité du sommeil du flush (réévalue l'horloge)
-
-_last_stats_broadcast: float = 0.0
-_stats_pending: bool = False
-_stats_flush_task: Optional[asyncio.Task] = None
-_stats_lock = asyncio.Lock()
-
-
-def _now() -> float:
-    """Horloge du throttle stats (monotonic) — isolée pour être
-    monkeypatchable dans les tests (avancer la fenêtre sans dormir 5 s)."""
-    return time.monotonic()
-
-
-async def _do_broadcast_stats() -> None:
-    """Calcule et diffuse les statistiques légères à tous les clients SSE."""
+async def send_to_admins(event_type: str, data: Optional[dict] = None) -> int:
+    """Cible tous les admins actifs (is_admin + is_active) connectés au flux ;
+    ne délivre qu'aux connexions présentes. Le retour compte les admins ciblés,
+    pas les connexions atteintes — ne pas consommer comme un compteur de livraison.
+    """
     from app.database import async_session_maker
 
-    try:
-        async with async_session_maker() as db:
-            stats = await compute_dashboard_stats(db)
-            stats["connected_sse_clients"] = len(_connected_clients)
-            stats["sse_auth_failures_1h"] = sse_auth_failures_last_hour()
-            await broadcast_event("stats_updated", stats)
-    except Exception as e:
-        logger.warning(f"⚠️ Erreur calcul stats SSE: {e}")
+    async with async_session_maker() as db:
+        admins = (
+            await db.execute(
+                select(User).where(User.is_admin == True, User.is_active == True)  # noqa: E712
+            )
+        ).scalars().all()
 
-
-async def _flush_pending_stats() -> None:
-    """Flush final du throttle : à la fin de la fenêtre, re-diffuse les stats
-    si des événements ont été supprimés pendant celle-ci. Garantit que le
-    DERNIER événement d'une rafale est toujours diffusé."""
-    global _stats_pending, _stats_flush_task, _last_stats_broadcast
-    try:
-        while True:
-            async with _stats_lock:
-                if not _stats_pending:
-                    _stats_flush_task = None
-                    return
-                wait = max(
-                    0.0,
-                    _last_stats_broadcast + STATS_BROADCAST_WINDOW_S - _now(),
-                )
-            if wait > 0:
-                # Sommeil par tranches courtes : réévalue l'horloge (tests)
-                # et reste réactif à un reset du pending.
-                await asyncio.sleep(min(wait, _FLUSH_POLL_S))
-                continue
-            async with _stats_lock:
-                if not _stats_pending:
-                    _stats_flush_task = None
-                    return
-                _stats_pending = False
-                _last_stats_broadcast = _now()
-            await _do_broadcast_stats()
-            # Boucle : si du pending est arrivé pendant la diffusion,
-            # la fenêtre fraîchement ouverte sera flushée à son tour.
-    except asyncio.CancelledError:
-        raise
-
-
-async def broadcast_stats_update() -> None:
-    """Calcule et diffuse les statistiques légères à tous les clients.
-
-    Throttle 5 s : le premier appel hors fenêtre diffuse immédiatement, les
-    suivants marquent `pending` ; une tâche différée re-diffuse à la fin de
-    la fenêtre (flush final — le dernier événement d'une rafale n'est jamais
-    perdu). Signature inchangée.
-    """
-    global _last_stats_broadcast, _stats_pending, _stats_flush_task
-    async with _stats_lock:
-        now = _now()
-        if now - _last_stats_broadcast < STATS_BROADCAST_WINDOW_S:
-            # Fenêtre ouverte : pas de diffusion immédiate, flush final armé
-            _stats_pending = True
-            if _stats_flush_task is None or _stats_flush_task.done():
-                _stats_flush_task = asyncio.get_running_loop().create_task(
-                    _flush_pending_stats()
-                )
-            return
-        _last_stats_broadcast = now
-    await _do_broadcast_stats()
-
-
-def notify_stats_update():
-    """
-    Version synchrone pour déclencher une mise à jour des statistiques.
-    Appelée après login, logout, création/suppression d'entités.
-    """
-    try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(broadcast_stats_update())
-    except RuntimeError:
-        pass
+    for admin in admins:
+        await send_to_user(admin.id, event_type, data)
+    return len(admins)
 
 
 # =============================================================================
@@ -269,9 +142,6 @@ async def periodic_session_cleanup():
                 await db.commit()
                 if cleaned > 0:
                     logger.info(f"🧹 Cleanup périodique: {cleaned} session(s) expirée(s) fermée(s)")
-                    # Mettre à jour les stats après cleanup
-                    await broadcast_stats_update()
-                    notify_active_users_changed()
                 elif flushed > 0:
                     logger.debug(f"💾 Flush présence SSE: {flushed} utilisateur(s)")
         except asyncio.CancelledError:
@@ -475,14 +345,12 @@ async def handle_app_disconnect(user_id: int, app_slug: str):
                 session = await lock_session_for_close(db, session.id)
                 if session is not None and session.logout_at is None:
                     with db.no_autoflush:
-                        closed = await close_app_segment(
+                        await close_app_segment(
                             db, session.id, app_slug, utcnow(), "disconnect"
                         )
                     if session.current_app_slug == app_slug:
                         session.current_app_slug = None
                     await db.commit()
-                    if closed > 0:
-                        notify_active_users_changed()
     except Exception as e:
         record_db_write_error()
         logger.warning(f"⚠️ Fermeture segment app {app_slug} user {user_id}: {e}")
@@ -512,7 +380,6 @@ async def handle_user_disconnect(user_id: int):
                 await db.commit()
                 _last_seen.pop(user_id, None)
                 _last_app_slug.pop(user_id, None)
-                await broadcast_stats_update()
     except Exception as e:
         record_db_write_error()
         logger.warning(f"⚠️ Erreur fermeture session SSE: {e}")
@@ -600,25 +467,62 @@ async def event_generator(request: Request, queue: asyncio.Queue, user_id: Optio
 async def event_stream(request: Request):
     """
     Endpoint SSE pour recevoir les mises à jour en temps réel.
-    
-    Événements disponibles :
-    - `apps_updated` : Une application a été créée, modifiée ou supprimée
-    - `users_updated` : Un utilisateur a été créé, modifié ou supprimé
-    - `service_accounts_updated` : Un service account a été modifié
-    - `stats_updated` : Statistiques mises à jour
+
+    Authentification obligatoire (401 sinon), 3 modes acceptés :
+    - Header `Authorization: Bearer <JWT>` ;
+    - Query param `?token=<JWT>` (compatibilité EventSource natif) ;
+    - Query params `?user_id=<id>&beacon_token=<jeton court>` (reconnexion beacon).
+    Paramètre optionnel : `?app=<slug>` (présence par app, slug actif sinon ignoré).
+
+    Liste contractuelle des événements (refonte 30/11/2026 — garantie :
+    aucun payload broadcast ne porte d'identité de tiers : username,
+    approved_by/rejected_by, registered_from_ip, user) :
+
+    **Broadcast (tous les clients connectés) :**
+    - `apps_updated` : une app créée/modifiée/supprimée/approuvée/rejetée
+      (payload assaini, sans identité) ;
+    - `app_health_changed` : état de santé d'une app (slug, health_status) ;
+    - `messages_updated` : badges/listes de messagerie (action, count) ;
+    - `service_accounts_updated` : service account créé/modifié/supprimé ;
+    - `settings_updated` : un réglage a changé (key, value omise si secrète) ;
+    - `tags_updated` : actions `category_*` et `groups_updated` (admin) ;
+    - `user_message` : message admin→tous (broadcast) ;
+
+    **Ciblés user (send_to_user — toutes ses connexions/onglets) :**
+    - `force_logout` : session révoquée / compte désactivé / login renommé ;
+    - `user_permissions_changed` : le user doit rafraîchir son JWT ;
+    - `tags_updated` actions `user_tags_changed` / `user_tag_ack` (jeton tags) ;
+    - `user_message` : message ciblé ;
+    - `backup_started/progress/completed/failed` : à l'émetteur de l'opération.
+
+    **Ciblés admins (send_to_admins / liste ciblée) :**
+    - `errors_acknowledged` : badge d'erreurs Audit acquitté ;
+    - `backup_*` : opérations système sans émetteur humain (scheduler, push M2M) ;
+    - `account_requests_updated` : aux admins-notificateurs sélectionnés ;
+    - `account_request_notification_admins_updated` : badge demandes de compte
+      (fan-out `send_to_admins` — tous les admins actifs connectés).
+
+    **Supprimés (zéro émission restante) :** `audit_updated`,
+    `active_users_changed`, `stats_updated`, `snapshot_*`, `profiles_updated`,
+    `users_updated`, `account_request_form_config_updated` (zéro consommateur).
+
+    Transport (trois types, toujours présents) :
+    - `connected` : envoyé en tête de flux, dès l'établissement de la connexion
+      (accusé de réception côté client — aucune donnée métier).
     - `ping` : Keep-alive (toutes les 15s)
       Note : rester < ~25 s — Firefox coupe une connexion SSE ~25-29 s après
       le dernier octet reçu (sinon déconnexions toutes les ~55 s).
-    
+    - `shutdown` : envoyé à toutes les connexions à l'arrêt du Hub.
+
     Le ping SSE sert de keep-alive transport pour:
     - Maintenir la connexion active (proxy/navigateur)
     - Détecter les déconnexions (fermeture navigateur, etc.)
     L'activité utilisateur (last_activity_at) est tenue en mémoire à la même
     cadence et flushée en DB par le sweeper toutes les 120 s.
-    
+
     **Exemple d'utilisation JavaScript :**
     ```javascript
-    const eventSource = new EventSource('/api/events/stream');
+    const eventSource = new EventSource('/api/events/stream?token=' + token);
     eventSource.onmessage = (event) => {
         const data = JSON.parse(event.data);
         if (data.type === 'apps_updated') {

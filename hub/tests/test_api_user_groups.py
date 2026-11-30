@@ -144,6 +144,11 @@ class TestUserGroups:
     async def test_members_change_notifies_affected_users(self, client, async_session, admin_user, test_user, monkeypatch):
         from app.routes import user_groups as module
         sent = []
+        # user_tags_changed part désormais en envoi ciblé (send_to_user)…
+        async def fake_send(user_id, event_type, data=None):
+            sent.append((event_type, (data or {}).get("action"), (data or {}).get("user_id")))
+        monkeypatch.setattr(module, "send_to_user", fake_send)
+        # … groups_updated reste en broadcast (notify_event, contrainte globale).
         monkeypatch.setattr(module, "notify_event",
                             lambda kind, payload=None: sent.append((kind, (payload or {}).get("action"), (payload or {}).get("user_id"))))
         headers = _make_admin_headers(admin_user)
@@ -156,10 +161,13 @@ class TestUserGroups:
     @pytest.mark.asyncio
     async def test_rights_change_and_delete_notify_members(self, client, async_session, admin_user, test_user, monkeypatch):
         """Spec §13 : droits hérités modifiés ou groupe supprimé → un événement
-        user_tags_changed par membre (rafraîchissement immédiat du jeton)."""
+        user_tags_changed ciblé par membre (rafraîchissement immédiat du jeton)."""
         from app.routes import user_groups as module
         other = await _second_user(async_session)
         sent = []
+        async def fake_send(user_id, event_type, data=None):
+            sent.append((event_type, (data or {}).get("action"), (data or {}).get("user_id")))
+        monkeypatch.setattr(module, "send_to_user", fake_send)
         monkeypatch.setattr(module, "notify_event",
                             lambda kind, payload=None: sent.append((kind, (payload or {}).get("action"), (payload or {}).get("user_id"))))
         headers = _make_admin_headers(admin_user)

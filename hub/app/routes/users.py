@@ -15,7 +15,7 @@ from datetime import timezone
 import io
 
 from app.database import get_db
-from app.routes.events import notify_event, notify_stats_update
+from app.routes.events import send_to_user
 from app.models import (
     User, Application, UserAppRole, ServiceAccount,
     AppRole, DEFAULT_ROLES, Profile, ProfileAppRole, user_profiles, AuditLog,
@@ -402,10 +402,6 @@ async def create_user(
     )
     user = result.scalar_one()
     
-    # Notifier les clients SSE du nouvel utilisateur
-    notify_event("users_updated", {"action": "created", "user_id": user.id, "username": user.username})
-    notify_stats_update()
-    
     return UserResponse.from_orm_model(user)
 
 
@@ -707,13 +703,14 @@ async def update_user(
     # Si l'utilisateur est désactivé, révoquer tous ses tokens et notifier sa déconnexion forcée
     if is_being_deactivated:
         await revoke_all_user_tokens(db, user_id)
-        # Notifier via SSE pour forcer la déconnexion côté client
-        notify_event("force_logout", {"user_id": user_id, "username": user.username, "reason": "account_disabled"})
+        # Notifier via SSE pour forcer la déconnexion côté client (envoi ciblé :
+        # seul le user concerné doit recevoir son force_logout).
+        await send_to_user(user_id, "force_logout", {"user_id": user_id, "reason": "account_disabled"})
     elif password_changed:
         # Hygiène (chantier D) : reset admin du mot de passe → déconnexion partout.
         # (Si désactivation + password dans le même PATCH : seul le chemin
         # account_disabled s'applique — pas de double déconnexion.)
-        await invalidate_user_sessions(db, user_id, "password_reset", username=user.username)
+        await invalidate_user_sessions(db, user_id, "password_reset")
     
     # Recharger avec les relations
     result = await db.execute(
@@ -726,9 +723,6 @@ async def update_user(
     )
     user = result.scalar_one()
     
-    # Notifier les clients SSE de la modification
-    notify_event("users_updated", {"action": "updated", "user_id": user.id, "username": user.username})
-
     return UserResponse.from_orm_model(user)
 
 
@@ -838,14 +832,10 @@ async def rename_user(
     for rt in result.scalars():
         rt.revoked_at = utcnow()
 
-    notify_event(
+    await send_to_user(
+        user_id,
         "force_logout",
-        {
-            "user_id": user_id,
-            "username": new_username,
-            "old_username": old_username,
-            "reason": "username_renamed",
-        },
+        {"user_id": user_id, "reason": "username_renamed"},
     )
 
     await log_action(
@@ -858,12 +848,6 @@ async def rename_user(
         details=f"Renommage exceptionnel du login par {admin.username}",
     )
     await db.commit()
-
-    notify_event(
-        "users_updated",
-        {"action": "updated", "user_id": user.id, "username": user.username},
-    )
-    notify_stats_update()
 
     # Recharger avec les relations pour la réponse
     result = await db.execute(
@@ -903,10 +887,6 @@ async def delete_user(
     username = user.username  # Sauvegarder avant suppression
     await db.delete(user)
     await db.commit()
-    
-    # Notifier les clients SSE de la suppression
-    notify_event("users_updated", {"action": "deleted", "user_id": user_id, "username": username})
-    notify_stats_update()
 
 
 def _best_profile_roles_by_app(user: User) -> Dict[int, Dict]:
@@ -1114,9 +1094,9 @@ async def set_user_apps(
 
     # Notifier SSE que les droits de l'utilisateur ont changé
     # Permet au frontend de rafraîchir automatiquement le token
-    notify_event("user_permissions_changed", {
+    # (envoi ciblé : seul le user concerné doit rafraîchir son jeton)
+    await send_to_user(user_id, "user_permissions_changed", {
         "user_id": user_id,
-        "username": user.username,
         "apps_count": len(result_assignments),
         **({"workshop_access_count": workshop_changed}
            if workshop_changed is not None else {})
@@ -1220,15 +1200,9 @@ async def revoke_user_sessions(
     # Révoquer tous les tokens
     await revoke_all_user_tokens(db, user_id)
     
-    # Notifier via SSE pour forcer la déconnexion côté client
-    notify_event("force_logout", {
-        "user_id": user_id,
-        "username": user.username,
-        "reason": "admin_revoked",
-        "revoked_by": current_admin.username
-    })
+    # Notifier via SSE pour forcer la déconnexion côté client (envoi ciblé)
+    await send_to_user(user_id, "force_logout", {"user_id": user_id, "reason": "admin_revoked"})
     
-    notify_stats_update()
     
     return {
         "message": f"Sessions révoquées pour {user.username}",
@@ -1413,11 +1387,6 @@ async def bulk_create_users(
     
     await db.commit()
     
-    # Notifier les clients SSE
-    if created_count > 0:
-        notify_event("users_updated", {"action": "bulk_created", "count": created_count})
-        notify_stats_update()
-    
     return BulkUsersCreateResponse(
         total_requested=len(request.users),
         total_created=created_count,
@@ -1512,10 +1481,9 @@ async def bulk_update_user_roles(
             ))
             updated_count += 1
 
-            # Notifier le changement de permissions pour cet utilisateur
-            notify_event("user_permissions_changed", {
+            # Notifier le changement de permissions pour cet utilisateur (envoi ciblé)
+            await send_to_user(update.user_id, "user_permissions_changed", {
                 "user_id": update.user_id,
-                "username": user.username,
                 "apps_count": len(result_assignments)
             })
 
@@ -1528,9 +1496,6 @@ async def bulk_update_user_roles(
             ))
     
     await db.commit()
-    
-    if updated_count > 0:
-        notify_event("users_updated", {"action": "bulk_roles_updated", "count": updated_count})
     
     return BulkUsersRolesUpdateResponse(
         total_requested=len(request_body.updates),
@@ -1618,10 +1583,6 @@ async def bulk_delete_users(
     
     await db.commit()
     
-    if deleted_count > 0:
-        notify_event("users_updated", {"action": "bulk_deleted", "count": deleted_count})
-        notify_stats_update()
-    
     return BulkUsersDeleteResponse(
         total_requested=len(request.user_ids),
         total_deleted=deleted_count,
@@ -1660,7 +1621,6 @@ async def bulk_assign_app_roles(
     ```
     """
     results = []
-    success_count = 0
     
     # Pré-charger toutes les applications et utilisateurs nécessaires
     all_app_ids = {a.app_id for a in request.assignments}
@@ -1739,7 +1699,6 @@ async def bulk_assign_app_roles(
                             success=True,
                             action="updated"
                         ))
-                        success_count += 1
                 else:
                     # Créer un nouveau rôle
                     new_role = UserAppRole(
@@ -1758,14 +1717,12 @@ async def bulk_assign_app_roles(
                         success=True,
                         action="created"
                     ))
-                    success_count += 1
                 
-                # Notifier le changement de permissions
-                notify_event("user_permissions_changed", {
-                    "user_id": user_id,
-                    "username": user.username
+                # Notifier le changement de permissions (envoi ciblé)
+                await send_to_user(user_id, "user_permissions_changed", {
+                    "user_id": user_id
                 })
-                
+
             except Exception as e:
                 results.append(BulkAppRoleAssignResult(
                     app_id=assignment.app_id,
@@ -1778,9 +1735,6 @@ async def bulk_assign_app_roles(
                 ))
     
     await db.commit()
-    
-    if success_count > 0:
-        notify_event("users_updated", {"action": "bulk_app_roles_assigned", "count": success_count})
     
     failed_count = len([r for r in results if not r.success])
     return BulkAppRolesAssignResponse(
@@ -1817,7 +1771,6 @@ async def bulk_remove_app_access(
     ```
     """
     results = []
-    success_count = 0
     
     # Pré-charger toutes les applications et utilisateurs nécessaires
     all_app_ids = {r.app_id for r in request.removals}
@@ -1878,14 +1831,12 @@ async def bulk_remove_app_access(
                     username=user.username,
                     success=True
                 ))
-                success_count += 1
                 
-                # Notifier le changement de permissions
-                notify_event("user_permissions_changed", {
-                    "user_id": user_id,
-                    "username": user.username
+                # Notifier le changement de permissions (envoi ciblé)
+                await send_to_user(user_id, "user_permissions_changed", {
+                    "user_id": user_id
                 })
-                
+
             except Exception as e:
                 results.append(BulkRemoveAppAccessResult(
                     app_id=removal.app_id,
@@ -1897,9 +1848,6 @@ async def bulk_remove_app_access(
                 ))
     
     await db.commit()
-    
-    if success_count > 0:
-        notify_event("users_updated", {"action": "bulk_app_access_removed", "count": success_count})
     
     failed_count = len([r for r in results if not r.success])
     return BulkRemoveAppAccessResponse(
@@ -1936,5 +1884,4 @@ async def admin_disable_user_totp(
         user_agent=request.headers.get("user-agent", "")[:255],
     ))
     await db.commit()
-    notify_event("users_updated", {"action": "totp_disabled", "user_id": user.id})
     return {"message": "Authentification par token désactivée pour l'utilisateur"}

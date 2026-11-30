@@ -55,6 +55,7 @@ from app.models import Application, AppBackup, ServiceAccount, User, ApprovalSta
 from app.auth import get_admin_or_admin_sa, get_current_admin, get_current_entity, get_password_hash
 from app.config import get_settings
 from app.routes.audit import log_action
+from app.routes.events import broadcast_event, send_to_admins, send_to_user
 from app.schemas import (
     AppBackupConfig, AppBackupConfigUpdate, AppBackupReceive,
     AppBackupResponse, AppBackupListResponse, AppBackupStatusResponse,
@@ -879,9 +880,12 @@ async def receive_backup(
     if hasattr(current_user, 'client_id'):
         created_by = current_user.name
         created_by_type = "app"
+        # Push M2M : pas d'humain émetteur → fan-out admins à l'émission SSE
+        created_by_id = None
     else:
         created_by = current_user.username
         created_by_type = "user"
+        created_by_id = current_user.id
 
     # Compatibilité: avant l'usage explicite de Form(...), certains clients
     # pouvaient envoyer ces métadonnées en query params.
@@ -998,15 +1002,16 @@ async def receive_backup(
 
     logger.info(f"📦 Backup reçu pour {slug}: {backup_id} ({human_readable_size(file_size)})")
 
-    # Notifier les clients SSE qu'un backup a été reçu (rafraîchir la vue admin)
+    # Notifier les clients SSE qu'un backup a été reçu (rafraîchir la vue admin).
+    # backup_completed : ciblé à l'émetteur user, fan-out admins pour un push M2M ;
+    # apps_updated reste en broadcast inchangé.
     try:
-        from app.routes.events import broadcast_event
-        await broadcast_event("backup_completed", {
+        await _emit_backup_event("backup_completed", {
             "app_slug": slug,
             "backup_id": backup_id,
             "duration_seconds": 0,
             "source": "push",
-        })
+        }, notify_user_id=created_by_id)
         await broadcast_event("apps_updated", {"reason": "backup_received", "slug": slug})
     except Exception as exc:
         logger.warning(f"⚠️ Impossible de diffuser SSE backup_completed pour {slug}: {exc}")
@@ -1367,11 +1372,27 @@ PROGRESS_STEPS = {
 STALE_RUNNING_BACKUP_MAX_AGE_SECONDS = 30 * 60  # 30 minutes
 
 
-async def _emit_backup_event(event_type: str, payload: dict) -> None:
-    """Diffuse un événement SSE backup_* sans faire échouer l'opération en cas d'erreur."""
+async def _emit_backup_event(
+    event_type: str,
+    payload: dict,
+    notify_user_id: Optional[int] = None,
+) -> None:
+    """Émet un événement SSE d'opération de backup sans faire échouer l'opération.
+
+    Ciblage serveur : les événements `backup_*` partent à l'émetteur humain de
+    l'opération (`notify_user_id` = user_id du user qui a déclenché) ; sans
+    émetteur humain connu (scheduler, snapshot, push M2M d'une app, reprise
+    sans user_id disponible), fan-out aux admins connectés. Les événements non
+    `backup_*` (ex. `apps_updated`) restent en broadcast inchangé.
+    """
     try:
-        from app.routes.events import broadcast_event
-        await broadcast_event(event_type, payload)
+        if event_type.startswith("backup_"):
+            if notify_user_id is not None:
+                await send_to_user(notify_user_id, event_type, payload)
+            else:
+                await send_to_admins(event_type, payload)
+        else:
+            await broadcast_event(event_type, payload)
     except Exception as exc:
         logger.warning(f"⚠️ SSE {event_type} non diffusé: {exc}")
 
@@ -1382,8 +1403,9 @@ async def _update_backup_progress(
     step: str,
     *,
     extra_payload: Optional[dict] = None,
+    notify_user_id: Optional[int] = None,
 ) -> None:
-    """Met à jour la progression d'un backup en base et émet un événement SSE."""
+    """Met à jour la progression d'un backup en base et émet un événement SSE ciblé."""
     label, percent = PROGRESS_STEPS.get(step, (step, backup.progress_percent or 0))
     backup.progress_step = label
     backup.progress_percent = percent
@@ -1400,7 +1422,7 @@ async def _update_backup_progress(
     }
     if extra_payload:
         payload.update(extra_payload)
-    await _emit_backup_event("backup_progress", payload)
+    await _emit_backup_event("backup_progress", payload, notify_user_id=notify_user_id)
 
 
 async def cleanup_stale_running_backups() -> int:
@@ -1470,6 +1492,7 @@ async def perform_app_backup(
     *,
     created_by: str,
     created_by_type: str = "hub",
+    created_by_id: Optional[int] = None,
     description_prefix: Optional[str] = None,
     backup: Optional[AppBackup] = None,
 ) -> AppBackup:
@@ -1480,7 +1503,9 @@ async def perform_app_backup(
 
     La ligne `AppBackup` est créée immédiatement avec `status='running'` (si non
     fournie) afin d'exposer la progression. La progression est diffusée via SSE
-    (`backup_progress`, `backup_completed`, `backup_failed`).
+    (`backup_progress`, `backup_completed`, `backup_failed`), ciblée à
+    l'émetteur (`created_by_id`) ou en fan-out admins pour une opération
+    système (scheduler, snapshot, push M2M — `created_by_id=None`).
 
     Levée :
         BackupExecutionError en cas d'échec contrôlé (réseau, app, validation).
@@ -1550,7 +1575,7 @@ async def perform_app_backup(
             "status": kind,
             "error_message": backup.error_message,
             "duration_seconds": backup.duration_seconds,
-        })
+        }, notify_user_id=created_by_id)
         raise BackupExecutionError(message, status_code=status_code)
 
     try:
@@ -1561,7 +1586,7 @@ async def perform_app_backup(
             await _fail("Les sauvegardes sont désactivées pour cette application", status_code=400)
 
         if bool(getattr(app, "is_system_app", False)) and slug == "hub":
-            await _update_backup_progress(db, backup, "create")
+            await _update_backup_progress(db, backup, "create", notify_user_id=created_by_id)
             from app.hub_self_backup import create_hub_backup_archive
 
             try:
@@ -1579,8 +1604,8 @@ async def perform_app_backup(
             file_size = archive_info["total_size_bytes"]
             await _update_backup_progress(db, backup, "download_complete", extra_payload={
                 "total_size_bytes": file_size,
-            })
-            await _update_backup_progress(db, backup, "storing")
+            }, notify_user_id=created_by_id)
+            await _update_backup_progress(db, backup, "storing", notify_user_id=created_by_id)
 
             backup.app_version = "hub"
             backup.format_version = archive_info.get("format_version")
@@ -1629,7 +1654,7 @@ async def perform_app_backup(
                 "duration_seconds": backup.duration_seconds,
                 "total_size_bytes": file_size,
                 "status": "success",
-            })
+            }, notify_user_id=created_by_id)
             await _emit_backup_event("apps_updated", {"reason": "backup_completed", "slug": slug})
 
             return backup
@@ -1672,7 +1697,7 @@ async def perform_app_backup(
             )
 
         async with httpx.AsyncClient(timeout=120.0) as client:
-            await _update_backup_progress(db, backup, "create")
+            await _update_backup_progress(db, backup, "create", notify_user_id=created_by_id)
 
             try:
                 create_response = await client.post(
@@ -1731,7 +1756,7 @@ async def perform_app_backup(
 
             await _update_backup_progress(db, backup, "downloading", extra_payload={
                 "remote_backup_id": remote_backup_id,
-            })
+            }, notify_user_id=created_by_id)
 
             # 2. Télécharger le ZIP — avec un retry à timeout étendu si le premier
             # essai timeout (cas où l'app a bien créé le backup mais répond lentement).
@@ -1780,7 +1805,7 @@ async def perform_app_backup(
 
         await _update_backup_progress(db, backup, "download_complete", extra_payload={
             "total_size_bytes": file_size,
-        })
+        }, notify_user_id=created_by_id)
 
         # 3. Stocker le backup localement
         backup_id = str(remote_backup_id) if remote_backup_id else backup.backup_id
@@ -1799,7 +1824,7 @@ async def perform_app_backup(
         storage_path = f"{slug}/{filename}"
         full_path = app_dir / filename
 
-        await _update_backup_progress(db, backup, "storing")
+        await _update_backup_progress(db, backup, "storing", notify_user_id=created_by_id)
 
         try:
             with open(full_path, "wb") as f:
@@ -1889,7 +1914,7 @@ async def perform_app_backup(
             "duration_seconds": backup.duration_seconds,
             "total_size_bytes": file_size,
             "status": "success",
-        })
+        }, notify_user_id=created_by_id)
         await _emit_backup_event("apps_updated", {"reason": "backup_completed", "slug": slug})
 
         return backup
@@ -1907,11 +1932,17 @@ async def perform_app_backup(
         raise
 
 
-async def _run_backup_job(backup_pk: int, app_id: int, created_by: str) -> None:
+async def _run_backup_job(
+    backup_pk: int,
+    app_id: int,
+    created_by: str,
+    created_by_id: Optional[int] = None,
+) -> None:
     """Tâche de fond exécutant un backup déclenché manuellement.
 
     Ouvre sa propre session DB pour ne pas dépendre de la requête HTTP qui a
-    rendu 202 immédiatement.
+    rendu 202 immédiatement. `created_by_id` (primitives capturées au
+    déclenchement) permet de cibler la progression SSE sur l'émetteur.
     """
     from app.database import async_session_maker
 
@@ -1937,6 +1968,7 @@ async def _run_backup_job(backup_pk: int, app_id: int, created_by: str) -> None:
                 app,
                 created_by=created_by,
                 created_by_type="hub",
+                created_by_id=created_by_id,
                 description_prefix="Backup déclenché manuellement depuis le HUB",
                 backup=backup,
             )
@@ -2022,19 +2054,21 @@ async def trigger_backup(
     await db.commit()
     await db.refresh(backup)
 
-    # Émettre l'événement SSE 'backup_started'
+    # Émettre l'événement SSE 'backup_started' (ciblé à l'émetteur)
     await _emit_backup_event("backup_started", {
         "backup_id": backup.backup_id,
         "app_slug": slug,
         "app_name": app.name,
         "started_at": started_at.isoformat(),
         "created_by": current_user.username,
-    })
+    }, notify_user_id=current_user.id)
 
     # Lancer la tâche de fond (capturer les valeurs primitives, pas les ORM)
     backup_pk = backup.id
     app_id = app.id
-    asyncio.create_task(_run_backup_job(backup_pk, app_id, current_user.username))
+    created_by = current_user.username
+    created_by_id = current_user.id
+    asyncio.create_task(_run_backup_job(backup_pk, app_id, created_by, created_by_id))
 
     return BackupTriggerResponse(
         success=True,

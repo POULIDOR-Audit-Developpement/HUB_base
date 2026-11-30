@@ -267,7 +267,7 @@ async def reconcile_ateliers(
             db, current_admin.id, "ATELIER_RECONCILE", target="atelier",
             details=f"purge fantômes ateliers (purged={len(purged)}, "
                     f"skipped={len(skipped)}, errors={len(errors)})",
-            notify_sse=False, request=request)
+            request=request)
         await db.commit()
     except Exception as e:
         logger.warning(f"audit reconcile impossible : {e}")
@@ -357,7 +357,7 @@ async def close_all_ateliers(
             db, current_admin.id, "ATELIER_CLOSE_ALL", target="atelier",
             details=f"fermeture ateliers via service hôte "
                     f"(closed={closed}, failed={failed})",
-            notify_sse=False, request=request,
+            request=request,
             response_status=resp.status_code)
         await db.commit()
     except Exception as e:

@@ -168,7 +168,7 @@ async def vault_backup(
         await log_action(
             db, current_admin.id, "VAULT_BACKUP", target="vault",
             details=f"backup coffre via service hôte (status={status_label})",
-            notify_sse=False, request=request,
+            request=request,
             response_status=resp.status_code)
         await db.commit()
     except Exception as e:
