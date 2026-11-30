@@ -464,24 +464,60 @@ async def event_generator(request: Request, queue: asyncio.Queue, user_id: Optio
 async def event_stream(request: Request):
     """
     Endpoint SSE pour recevoir les mises à jour en temps réel.
-    
-    Événements disponibles :
-    - `apps_updated` : Une application a été créée, modifiée ou supprimée
-    - `users_updated` : Un utilisateur a été créé, modifié ou supprimé
-    - `service_accounts_updated` : Un service account a été modifié
+
+    Authentification obligatoire (401 sinon), 3 modes acceptés :
+    - Header `Authorization: Bearer <JWT>` ;
+    - Query param `?token=<JWT>` (compatibilité EventSource natif) ;
+    - Query params `?user_id=<id>&beacon_token=<jeton court>` (reconnexion beacon).
+    Paramètre optionnel : `?app=<slug>` (présence par app, slug actif sinon ignoré).
+
+    Liste contractuelle des événements (refonte 30/11/2026 — garantie :
+    aucun payload broadcast ne porte d'identité de tiers : username,
+    approved_by/rejected_by, registered_from_ip, user) :
+
+    **Broadcast (tous les clients connectés) :**
+    - `apps_updated` : une app créée/modifiée/supprimée/approuvée/rejetée
+      (payload assaini, sans identité) ;
+    - `app_health_changed` : état de santé d'une app (slug, health_status) ;
+    - `messages_updated` : badges/listes de messagerie (action, count) ;
+    - `service_accounts_updated` : service account créé/modifié/supprimé ;
+    - `settings_updated` : un réglage a changé (key, value omise si secrète) ;
+    - `tags_updated` : actions `category_*` et `groups_updated` (admin) ;
+    - `user_message` : message admin→tous (broadcast) ;
+    - `account_request_notification_admins_updated` : badge demandes de compte.
+
+    **Ciblés user (send_to_user — toutes ses connexions/onglets) :**
+    - `force_logout` : session révoquée / compte désactivé / login renommé ;
+    - `user_permissions_changed` : le user doit rafraîchir son JWT ;
+    - `tags_updated` actions `user_tags_changed` / `user_tag_ack` (jeton tags) ;
+    - `user_message` : message ciblé ;
+    - `backup_started/progress/completed/failed` : à l'émetteur de l'opération.
+
+    **Ciblés admins (send_to_admins / liste ciblée) :**
+    - `errors_acknowledged` : badge d'erreurs Audit acquitté ;
+    - `backup_*` : opérations système sans émetteur humain (scheduler, push M2M) ;
+    - `account_requests_updated` : aux admins-notificateurs sélectionnés.
+
+    **Supprimés (zéro émission restante) :** `audit_updated`,
+    `active_users_changed`, `stats_updated`, `snapshot_*`, `profiles_updated`.
+    Hors garantie, en fin de vie : `users_updated` (plus écouté par le
+    dashboard), `account_request_form_config_updated`.
+
+    Transport :
     - `ping` : Keep-alive (toutes les 15s)
       Note : rester < ~25 s — Firefox coupe une connexion SSE ~25-29 s après
       le dernier octet reçu (sinon déconnexions toutes les ~55 s).
-    
+    - `shutdown` : envoyé à toutes les connexions à l'arrêt du Hub.
+
     Le ping SSE sert de keep-alive transport pour:
     - Maintenir la connexion active (proxy/navigateur)
     - Détecter les déconnexions (fermeture navigateur, etc.)
     L'activité utilisateur (last_activity_at) est tenue en mémoire à la même
     cadence et flushée en DB par le sweeper toutes les 120 s.
-    
+
     **Exemple d'utilisation JavaScript :**
     ```javascript
-    const eventSource = new EventSource('/api/events/stream');
+    const eventSource = new EventSource('/api/events/stream?token=' + token);
     eventSource.onmessage = (event) => {
         const data = JSON.parse(event.data);
         if (data.type === 'apps_updated') {
