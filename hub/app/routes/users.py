@@ -1621,7 +1621,6 @@ async def bulk_assign_app_roles(
     ```
     """
     results = []
-    success_count = 0
     
     # Pré-charger toutes les applications et utilisateurs nécessaires
     all_app_ids = {a.app_id for a in request.assignments}
@@ -1700,7 +1699,6 @@ async def bulk_assign_app_roles(
                             success=True,
                             action="updated"
                         ))
-                        success_count += 1
                 else:
                     # Créer un nouveau rôle
                     new_role = UserAppRole(
@@ -1719,7 +1717,6 @@ async def bulk_assign_app_roles(
                         success=True,
                         action="created"
                     ))
-                    success_count += 1
                 
                 # Notifier le changement de permissions (envoi ciblé)
                 await send_to_user(user_id, "user_permissions_changed", {
@@ -1774,7 +1771,6 @@ async def bulk_remove_app_access(
     ```
     """
     results = []
-    success_count = 0
     
     # Pré-charger toutes les applications et utilisateurs nécessaires
     all_app_ids = {r.app_id for r in request.removals}
@@ -1835,7 +1831,6 @@ async def bulk_remove_app_access(
                     username=user.username,
                     success=True
                 ))
-                success_count += 1
                 
                 # Notifier le changement de permissions (envoi ciblé)
                 await send_to_user(user_id, "user_permissions_changed", {

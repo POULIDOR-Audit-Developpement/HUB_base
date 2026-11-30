@@ -3409,11 +3409,10 @@ async def approve_or_reject_app(
         # Notifier les utilisateurs ayant déjà des rôles sur cette app
         # (rôles assignés avant l'approbation → ils doivent voir l'app apparaître)
         affected_users = await db.execute(
-            select(UserAppRole.user_id, User.username)
-            .join(User, User.id == UserAppRole.user_id)
+            select(UserAppRole.user_id)
             .where(UserAppRole.app_id == app.id)
         )
-        for uid, _username in affected_users.all():
+        for (uid,) in affected_users.all():
             await send_to_user(uid, "user_permissions_changed", {
                 "user_id": uid,
                 "app_slug": slug,

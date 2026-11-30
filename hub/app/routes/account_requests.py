@@ -383,12 +383,6 @@ async def update_account_request_form_config(
     setting.updated_by_id = current_admin.id
     await db.commit()
 
-    try:
-        from app.routes.events import broadcast_event
-        await broadcast_event("account_request_form_config_updated", {"action": "updated"})
-    except ImportError:
-        pass
-
     return payload
 
 

@@ -48,7 +48,7 @@ async def broadcast_event(event_type: str, data: Optional[dict] = None):
     Diffuse un événement à tous les clients SSE connectés.
     
     Args:
-        event_type: Type d'événement (apps_updated, users_updated, etc.)
+        event_type: Type d'événement (apps_updated, settings_updated, etc.)
         data: Données optionnelles de l'événement
     """
     event = {
@@ -101,7 +101,10 @@ async def send_to_user(user_id: int, event_type: str, data: Optional[dict] = Non
 
 
 async def send_to_admins(event_type: str, data: Optional[dict] = None) -> int:
-    """Notifie tous les admins actifs connectés. Renvoie le nombre notifiés."""
+    """Cible tous les admins actifs (is_admin + is_active) connectés au flux ;
+    ne délivre qu'aux connexions présentes. Le retour compte les admins ciblés,
+    pas les connexions atteintes — ne pas consommer comme un compteur de livraison.
+    """
     from app.database import async_session_maker
 
     async with async_session_maker() as db:
@@ -484,7 +487,6 @@ async def event_stream(request: Request):
     - `settings_updated` : un réglage a changé (key, value omise si secrète) ;
     - `tags_updated` : actions `category_*` et `groups_updated` (admin) ;
     - `user_message` : message admin→tous (broadcast) ;
-    - `account_request_notification_admins_updated` : badge demandes de compte.
 
     **Ciblés user (send_to_user — toutes ses connexions/onglets) :**
     - `force_logout` : session révoquée / compte désactivé / login renommé ;
@@ -496,14 +498,17 @@ async def event_stream(request: Request):
     **Ciblés admins (send_to_admins / liste ciblée) :**
     - `errors_acknowledged` : badge d'erreurs Audit acquitté ;
     - `backup_*` : opérations système sans émetteur humain (scheduler, push M2M) ;
-    - `account_requests_updated` : aux admins-notificateurs sélectionnés.
+    - `account_requests_updated` : aux admins-notificateurs sélectionnés ;
+    - `account_request_notification_admins_updated` : badge demandes de compte
+      (fan-out `send_to_admins` — tous les admins actifs connectés).
 
     **Supprimés (zéro émission restante) :** `audit_updated`,
     `active_users_changed`, `stats_updated`, `snapshot_*`, `profiles_updated`,
-    `users_updated`.
-    Hors garantie, en fin de vie : `account_request_form_config_updated`.
+    `users_updated`, `account_request_form_config_updated` (zéro consommateur).
 
-    Transport :
+    Transport (trois types, toujours présents) :
+    - `connected` : envoyé en tête de flux, dès l'établissement de la connexion
+      (accusé de réception côté client — aucune donnée métier).
     - `ping` : Keep-alive (toutes les 15s)
       Note : rester < ~25 s — Firefox coupe une connexion SSE ~25-29 s après
       le dernier octet reçu (sinon déconnexions toutes les ~55 s).

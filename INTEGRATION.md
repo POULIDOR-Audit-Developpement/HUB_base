@@ -69,7 +69,6 @@ curl http://hub:8000/api/docs/integration/version
    - [Endpoint et authentification](#endpoint-et-authentification)
    - [Format des événements](#format-des-événements)
    - [Liste contractuelle des événements](#liste-contractuelle-des-événements)
-   - [Événements hérités (hors garantie, en fin de vie)](#événements-hérités-hors-garantie-en-fin-de-vie)
    - [Exemple d'abonnement](#exemple-dabonnement)
 
 ### Sécurité et rôles
@@ -2105,8 +2104,10 @@ Chaque message SSE transporte une enveloppe JSON :
 {"type": "apps_updated", "data": {"action": "approved", "app_slug": "mon-app"}, "timestamp": "2026-11-30T12:00:00+00:00"}
 ```
 
-Deux types de transport, toujours présents :
+Trois types de transport, toujours présents :
 
+- `connected` — envoyé en tête de flux, dès l'établissement de la connexion :
+  accusé de réception côté client (flux prêt à recevoir) — aucune donnée métier.
 - `ping` — keep-alive toutes les ~15 s (maintient proxies/navigateurs ; rester < ~25 s :
   Firefox coupe une connexion SSE sans octets pendant 25-29 s). Ne pas filtrer.
 - `shutdown` — envoyé sur toutes les connexions à l'arrêt du Hub : le client doit
@@ -2130,14 +2131,13 @@ Deux types de transport, toujours présents :
 | `settings_updated` | `key`, `value` (omis si la clé est secrète) | Rafraîchir le paramétrage affiché |
 | `tags_updated` | `action` : `category_created`/`category_updated`/`category_deleted`/`category_csv_import`/`category_m2m_import`/`groups_updated` + `slug` | Rafraîchir l'admin des catégories de tags et groupes |
 | `user_message` | brief du message (`id`, `title`, `priority`, …) | Toast + badge — broadcast admin → tous les users |
-| `account_request_notification_admins_updated` | `action` : `updated` | Rafraîchir le badge des demandes de compte |
 
 #### b) Ciblés user — uniquement au user concerné (tous ses onglets)
 
 | Événement | Payload | Usage côté client |
 |-----------|---------|-------------------|
-| `force_logout` | `user_id`, `reason` (`account_disabled`, `username_renamed`, `admin_revoked`, session révoquée) | Déconnexion immédiate — ne réagir que si `data.user_id` est le sien |
-| `user_permissions_changed` | `user_id`, `apps_count`, `workshop_access_count` (optionnel) | Rafraîchir le token JWT (droits applicatifs modifiés) |
+| `force_logout` | `user_id`, `reason` (`account_disabled`, `username_renamed`, `admin_revoked`, `password_changed`, `password_reset`) | Déconnexion immédiate — ne réagir que si `data.user_id` est le sien |
+| `user_permissions_changed` | `user_id` + clés selon l'origine : `apps_count` (+ `workshop_access_count` optionnel) depuis users.py ; `profile_id`/`profile_name` (parfois `action` : `sync`/`auto_sync`/`profile_deleted`/`profile_detached`) depuis profiles.py ; `app_slug`/`action` depuis apps.py | Rafraîchir le token JWT (droits applicatifs modifiés) |
 | `tags_updated` | `action` : `user_tags_changed` (`user_id`, `group_slug` ?) ou `user_tag_ack` (`user_id`) | Rafraîchir le jeton de tags / acquitter la popup de nouveautés |
 | `user_message` | brief du message | Toast + badge — message ciblé |
 | `backup_started` / `backup_progress` / `backup_completed` / `backup_failed` | état de l'opération de backup | Barre de progression — reçu par l'**émetteur** de l'opération |
@@ -2149,6 +2149,7 @@ Deux types de transport, toujours présents :
 | `errors_acknowledged` | `acknowledged_at` | Rafraîchir le badge d'erreurs de l'Audit |
 | `backup_started` / `backup_progress` / `backup_completed` / `backup_failed` | état de l'opération | Même contrat que ci-dessus — opérations **sans émetteur humain** (scheduler, snapshot, push M2M d'une app) |
 | `account_requests_updated` | `action` (`new_request`/`reviewed`), `request_id`, `status` (`approved`/`rejected`) | Rafraîchir la liste des demandes de compte — envoyé **uniquement aux admins-notificateurs sélectionnés** |
+| `account_request_notification_admins_updated` | `action` : `updated` | Rafraîchir le badge des demandes de compte — fan-out `send_to_admins` à **tous** les admins connectés |
 
 #### d) Événements supprimés — plus aucun push émis
 
@@ -2161,7 +2162,9 @@ source** (zéro émission restante). Un client ne doit plus les écouter :
 - `snapshot_*` (progression des snapshots) ;
 - `profiles_updated` (aucun handler front existant) ;
 - `users_updated` (type mort : plus émis, plus écouté — les vues admin se
-  rafraîchissent au chargement / bouton refresh).
+  rafraîchissent au chargement / bouton refresh) ;
+- `account_request_form_config_updated` (zéro consommateur côté dashboard —
+  les pages concernées rechargent leur configuration à l'affichage).
 
 Le dashboard Hub a également purgé ses handlers `docker_status_changed` et
 `backup_clusters_updated` (orphelins avant la refonte).
@@ -2169,15 +2172,6 @@ Le dashboard Hub a également purgé ses handlers `docker_status_changed` et
 **Conséquence produit voulue** : aucun polling de remplacement. Les vues admin se
 rafraîchissent au chargement ou via leur bouton refresh existant ; une action sur un
 autre utilisateur ne rafraîchit plus la page d'un admin connecté.
-
-### Événements hérités (hors garantie, en fin de vie)
-
-Émis aujourd'hui mais **non couverts par la garantie payload** ni par la liste
-contractuelle — ne pas les intégrer dans du nouveau code, retrait prévu :
-
-- `account_request_form_config_updated` — broadcast `{action: "updated"}` après
-  modification du formulaire de demande de compte ; aucun consommateur côté
-  dashboard (les pages concernées rechargent leur configuration à l'affichage).
 
 ### Exemple d'abonnement
 
@@ -2197,7 +2191,7 @@ es.onmessage = (event) => {
         case 'user_permissions_changed':
             refreshToken();                          // re-télécharger votre JWT
             break;
-        // `ping` et `shutdown` : gérés par la couche de transport
+        // `connected`, `ping` et `shutdown` : gérés par la couche de transport
     }
 };
 ```

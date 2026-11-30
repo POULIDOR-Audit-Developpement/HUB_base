@@ -289,7 +289,7 @@ async def test_filet_capture_les_broadcast_event_directs(monkeypatch):
 
 # ===========================================================================
 # Task A (groupe C, extension G) : users_updated supprimé à la source.
-# Les 10 sites d'émission (users.py ×9, account_requests.py ×1) disparaissent ;
+# Les 11 sites d'émission (users.py ×10, account_requests.py ×1) disparaissent ;
 # la vue users se rafraîchit au chargement / bouton refresh (anti-goal zéro
 # polling). Le compteur users_updated de schemas.py est un champ distinct,
 # hors périmètre.
