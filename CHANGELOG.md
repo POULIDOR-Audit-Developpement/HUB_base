@@ -5,6 +5,16 @@
 
 ---
 
+## [3.122.1] - 1 décembre 2026
+
+### ⚡ Préférences : contraste des badges « apps concernées »
+
+- Les badges d'applications ciblées (table Groupes, colonne « Apps concernées », modales Groupe / Catégorie / Utilisateur) rendaient un texte blanc sur fond blanc : `.badge` Bootstrap impose `color:#fff` et `bg-white` est `!important`.
+- Retrait de `bg-white` des 3 sites de rendu (`admin-user-groups.js`, `admin-user-tags.js` ×2) ; la classe `.pref-grp-app` porte désormais son couple fond+texte theme-aware (`--bs-secondary-bg` / `--bs-body-color`), aligné sur la famille `pref-badge-*`.
+- Garde CSS : commentaire d'interdiction de `bg-white` sur ces badges ; tests de rendu `test_user_groups_render` / `test_user_tags_modal_render` verts.
+
+---
+
 ## [3.122.0] - 30 novembre 2026
 
 ### 📣 Pour les utilisateurs
