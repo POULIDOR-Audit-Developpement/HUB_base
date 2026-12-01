@@ -2880,9 +2880,13 @@ body {
 /* Chip bleue d'un groupe (sur .pref-chip-mini) */
 .pref-chip-group { background: var(--bs-primary-bg-subtle); color: var(--bs-primary-text-emphasis); }
 
-/* Badge d'une application concernée (bg-white border, ton des pref-badge) */
+/* Badge d'une application concernée. Fond+texte explicites OBLIGATOIRES ici :
+   .badge Bootstrap impose color:#fff et .bg-white est !important → jamais de
+   bg-white dans le markup de ces badges (texte blanc sur fond blanc sinon). */
 .pref-grp-app {
     display: inline-block;
+    background: var(--bs-secondary-bg);
+    color: var(--bs-body-color);
     font-size: 10px;
     font-weight: 600;
     padding: 1px 7px;

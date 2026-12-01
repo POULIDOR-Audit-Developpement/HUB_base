@@ -192,7 +192,7 @@ function renderTagFormApps() {
     container.innerHTML = _tagFormAppIds.map(id => {
         const app = _tagFormAppOptions.find(a => String(a.id) === String(id));
         const name = app ? app.name : ('app #' + id);
-        return '<span class="badge bg-white border pref-grp-app">' + escapeHtml(name)
+        return '<span class="badge border pref-grp-app">' + escapeHtml(name)
             + '<button type="button" class="btn btn-link p-0 ms-1 align-baseline" data-action="removeTagFormApp" data-arg1="$el" data-arg2="' + escapeAttr(String(id)) + '" title="Retirer cette application" aria-label="Retirer l\'application ' + escapeAttr(name) + '"><i class="bi bi-x-lg" aria-hidden="true"></i></button></span>';
     }).join('');
 }
@@ -1223,7 +1223,7 @@ function _userDirectRightsBlockHtml(cat, selected) {
         : '';
     const apps = Array.isArray(cat.apps) ? cat.apps : [];
     const appBadges = apps.map(a =>
-        '<span class="badge bg-white border pref-grp-app">'
+        '<span class="badge border pref-grp-app">'
         + escapeHtml(String((a && (a.name || a.slug)) || '?')) + '</span>').join('');
     return '<div class="pref-grp-bloc">'
         + '<div class="pref-grp-bloc-head"><span class="pref-cat-name">' + escapeHtml(cat.label) + '</span>'
