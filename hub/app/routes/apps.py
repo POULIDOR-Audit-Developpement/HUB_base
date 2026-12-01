@@ -4,7 +4,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from typing import List, Optional, Union, Dict
@@ -371,6 +371,7 @@ async def delete_app_cascade(
     1. Les Service Accounts dont cette app est le "propriétaire" (SA créé lors de l'auto-registration)
     2. Les fichiers .env de credentials associés
     3. L'application elle-même (avec cascade sur user_roles, app_roles via ORM)
+    4. Les lignes de dépendances déclarées (app_dependencies) où l'app est source ou cible
     
     Args:
         db: Session de base de données
@@ -414,6 +415,19 @@ async def delete_app_cascade(
     # Libérer les ports alloués (rendre au pool)
     released_ports = await release_ports_for_app(db, app_slug)
 
+    # Purger les lignes de dépendances déclarées (source ou cible == ce slug).
+    # Pas de FK sur app_dependencies (slug String) : sans purge explicite, la
+    # suppression d'une fiche laisserait des liens orphelins dans le graphe.
+    dep_result = await db.execute(
+        delete(AppDependency).where(
+            or_(AppDependency.source_slug == app_slug,
+                AppDependency.target_slug == app_slug)
+        )
+    )
+    # Sentinel rowcount : un driver pathologique peut renvoyer -1 (« inconnu »)
+    # → jamais de compteur négatif dans le rapport d'audit.
+    deleted_dependency_links = max(dep_result.rowcount or 0, 0)
+
     # Supprimer l'application (cascade ORM sur user_roles et available_roles)
     await db.delete(app)
 
@@ -424,6 +438,7 @@ async def delete_app_cascade(
         "app_name": app_name,
         "deleted_service_accounts": deleted_service_accounts,
         "released_port_allocations": released_ports,
+        "deleted_dependency_links": deleted_dependency_links,
     }
 
 
@@ -3545,6 +3560,24 @@ async def get_app_dependencies(
 ):
     """Retourne le graphe complet des dépendances inter-apps (admin)."""
     rows = (await db.execute(select(AppDependency))).scalars().all()
+
+    # Graphe prod-only : jamais d'atelier. Une ligne est masquée si
+    # source_slug ou target_slug (a) joint une fiche Application.is_workshop=True,
+    # ou (b) finit par '-ws' (fallback lignes orphelines historiques dont la
+    # fiche a disparu). Sémantique left-join : une ligne dont un slug ne joint
+    # AUCUNE fiche reste visible si elle ne finit pas par '-ws'.
+    ws_slugs = set((await db.execute(
+        select(Application.slug).where(Application.is_workshop == True)  # noqa: E712
+    )).scalars().all())
+
+    def _is_ws_slug(slug: str) -> bool:
+        return slug in ws_slugs or slug.endswith("-ws")
+
+    rows = [
+        r for r in rows
+        if not _is_ws_slug(r.source_slug) and not _is_ws_slug(r.target_slug)
+    ]
+
     return DependenciesGraph(dependencies=[
         DependencyOut(
             source=r.source_slug,
