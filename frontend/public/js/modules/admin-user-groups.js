@@ -158,7 +158,7 @@ function userGroupAppsBadgesHtml(group) {
     if (!apps.length) return '<span class="pref-cat-none">—</span>';
     return apps.map(a => {
         const name = String((a && (a.name || a.slug)) || '?');
-        return '<span class="badge bg-white border pref-grp-app">' + escapeHtml(name) + '</span>';
+        return '<span class="badge border pref-grp-app">' + escapeHtml(name) + '</span>';
     }).join('');
 }
 
