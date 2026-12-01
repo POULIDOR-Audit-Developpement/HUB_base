@@ -20,10 +20,15 @@ True sans marqueur disque) : purged/skipped/errors, garde is_workshop=True,
 skip si le marqueur est (re)devenu présent.
 
 Shape de sortie du GET (contrat consommé par l'agent d'administration et l'UI admin) :
-{"ateliers": [{app, ws_slug, api_port, frontend_port, containers_state}],
+{"ateliers": [{app, ws_slug, api_port, frontend_port, containers_state,
+               missing_deps}],   # deps sans atelier actif (hors bulle)
  "ghosts":   [{slug, name, created_at ISO}],   # fiches DB sans marqueur
- "orphans":  [{project, containers, running}]} # projets compose sans marqueur
+ "orphans":  [{project, containers, running}], # projets compose sans marqueur
+ "groups":   [{root, mounted, reused, edges, ghost_root}], # manifeste hubctl
+ "warnings": [str]}                            # manifeste illisible/corrompu
 """
+import json
+
 import httpx
 import pytest
 import respx
@@ -52,6 +57,21 @@ def _write_ws_marker(app_dir, ws_slug="monapp-ws", api="10000", fe="5200"):
 
 def _use_apps_dir(monkeypatch, tmp_path):
     monkeypatch.setattr(get_settings(), "apps_host_path", str(tmp_path))
+
+
+def _write_manifest(apps_dir, groups):
+    """Écrit le manifeste des groupes atelier (schéma hubctl, contrat Task 3)."""
+    (apps_dir / ".workshop-groups.json").write_text(
+        json.dumps({"groups": groups}))
+
+
+def _write_depends(app_dir, slugs, backend=False):
+    """Écrit un depends.yaml fidèle au format socle (depends_on: [{slug}]) ;
+    à la racine du dossier app, ou dans backend/ (variante layout historique)."""
+    target = app_dir / "backend" if backend else app_dir
+    target.mkdir(parents=True, exist_ok=True)
+    entries = "".join(f"  - slug: {s}\n" for s in slugs)
+    (target / "depends.yaml").write_text(f"depends_on:\n{entries}")
 
 
 def _docker_unavailable(monkeypatch):
@@ -105,7 +125,8 @@ async def test_atelier_list_empty(client, admin_token, tmp_path, monkeypatch):
     r = await client.get("/api/admin/atelier",
                          headers=get_auth_header(admin_token))
     assert r.status_code == 200
-    assert r.json() == {"ateliers": [], "ghosts": [], "orphans": []}
+    assert r.json() == {"ateliers": [], "ghosts": [], "orphans": [],
+                        "groups": [], "warnings": []}
 
 
 # ── Un marker → 1 entrée, champs exacts ──
@@ -123,13 +144,17 @@ async def test_atelier_list_with_marker(client, admin_token, tmp_path,
                          headers=get_auth_header(admin_token))
     assert r.status_code == 200
     data = r.json()
-    assert list(data.keys()) == ["ateliers", "ghosts", "orphans"]
+    assert list(data.keys()) == ["ateliers", "ghosts", "orphans",
+                                 "groups", "warnings"]
+    assert data["groups"] == []  # pas de manifeste → aucun groupe, sans warning
+    assert data["warnings"] == []
     assert data["ateliers"] == [{
         "app": "monapp",
         "ws_slug": "monapp-ws",
         "api_port": 10000,
         "frontend_port": 5200,
         "containers_state": "inconnu",  # Docker neutralisé dans le test
+        "missing_deps": [],  # aucune dep déclarée (pas de depends.yaml)
     }]
 
 
@@ -319,6 +344,115 @@ async def test_atelier_list_orphans_docker_down_never_500(
                          headers=get_auth_header(admin_token))
     assert r.status_code == 200
     assert r.json()["orphans"] == []
+
+
+# ── Groupes atelier (manifeste .workshop-groups.json) + deps hors bulle ──
+
+
+async def test_groups_exposed_from_manifest(client, admin_token, tmp_path,
+                                            monkeypatch):
+    """Manifeste écrit à la main → réponse groups conforme (shape contrat :
+    root/mounted/reused/edges/ghost_root, trié par root, sans created_at)."""
+    _use_apps_dir(monkeypatch, tmp_path)
+    _docker_unavailable(monkeypatch)
+    _write_ws_marker(tmp_path / "grp-a", ws_slug="a-ws")
+    _write_ws_marker(tmp_path / "grp-b", ws_slug="b-ws")
+    _write_ws_marker(tmp_path / "grp-c", ws_slug="c-ws")
+    _write_ws_marker(tmp_path / "grp-z", ws_slug="z-ws")
+    _write_manifest(tmp_path, [
+        {"root": "grp-z", "created_at": "2026-12-01T00:00:00Z",
+         "mounted": [], "reused": [], "edges": []},
+        {"root": "grp-a", "created_at": "2026-12-01T00:00:00Z",
+         "mounted": ["grp-b"], "reused": ["grp-c"], "edges": [["a", "b"]]},
+    ])
+    r = await client.get("/api/admin/atelier",
+                         headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    data = r.json()
+    # Additif : les clés historiques restent présentes et inchangées.
+    assert list(data.keys()) == ["ateliers", "ghosts", "orphans",
+                                 "groups", "warnings"]
+    assert data["warnings"] == []
+    assert data["groups"] == [  # trié par root pour un contrat stable
+        {"root": "grp-a", "mounted": ["grp-b"], "reused": ["grp-c"],
+         "edges": [["a", "b"]], "ghost_root": False},
+        {"root": "grp-z", "mounted": [], "reused": [], "edges": [],
+         "ghost_root": False},
+    ]
+
+
+async def test_groups_corrupt_manifest_warning(client, admin_token, tmp_path,
+                                               monkeypatch):
+    """JSON cassé → groups=[] + warnings non vide, endpoint 200 (jamais 500),
+    la liste des ateliers reste consultable."""
+    _use_apps_dir(monkeypatch, tmp_path)
+    _docker_unavailable(monkeypatch)
+    _write_ws_marker(tmp_path / "monapp")
+    (tmp_path / ".workshop-groups.json").write_text("{corrupted json!!")
+    r = await client.get("/api/admin/atelier",
+                         headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    data = r.json()
+    assert data["groups"] == []
+    assert data["warnings"] and isinstance(data["warnings"][0], str)
+    assert data["ateliers"][0]["app"] == "monapp"
+
+
+async def test_groups_ghost_root(client, admin_token, tmp_path, monkeypatch):
+    """Racine de groupe sans .workshop.env (fermée par la voie UI) →
+    ghost_root=True ; racine avec marqueur → False."""
+    _use_apps_dir(monkeypatch, tmp_path)
+    _docker_unavailable(monkeypatch)
+    _write_ws_marker(tmp_path / "vivante", ws_slug="v-ws")
+    (tmp_path / "fermee").mkdir()  # marqueur parti (fermeture UI)
+    _write_manifest(tmp_path, [
+        {"root": "fermee", "created_at": "2026-12-01T00:00:00Z",
+         "mounted": [], "reused": [], "edges": []},
+        {"root": "vivante", "created_at": "2026-12-01T00:00:00Z",
+         "mounted": [], "reused": [], "edges": []},
+    ])
+    r = await client.get("/api/admin/atelier",
+                         headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    groups = {g["root"]: g for g in r.json()["groups"]}
+    assert groups["fermee"]["ghost_root"] is True
+    assert groups["vivante"]["ghost_root"] is False
+
+
+async def test_missing_deps_listed(client, admin_token, tmp_path, monkeypatch):
+    """Atelier actif dont depends.yaml déclare un slug sans atelier actif →
+    présent dans missing_deps ; dep dont l'app a un atelier actif → absente.
+    Le rapprochement se fait sur les slugs « base » (APP_SLUG du .env), pas
+    les slugs atelier (-ws)."""
+    _use_apps_dir(monkeypatch, tmp_path)
+    _docker_unavailable(monkeypatch)
+    _write_ws_marker(tmp_path / "app-a", ws_slug="a-ws")
+    (tmp_path / "app-a" / ".env").write_text("APP_SLUG=a\n")
+    _write_depends(tmp_path / "app-a", ["b", "c"])  # b montée, c hors bulle
+    _write_ws_marker(tmp_path / "app-b", ws_slug="b-ws")
+    (tmp_path / "app-b" / ".env").write_text("APP_SLUG=b\n")
+    r = await client.get("/api/admin/atelier",
+                         headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    by_app = {a["app"]: a for a in r.json()["ateliers"]}
+    assert by_app["app-a"]["missing_deps"] == ["c"]
+    assert by_app["app-b"]["missing_deps"] == []
+
+
+async def test_missing_deps_uses_backend_variant(client, admin_token,
+                                                 tmp_path, monkeypatch):
+    """depends.yaml dans backend/ (layout historique, parité hub_client) →
+    slugs lus aussi depuis cette variante."""
+    _use_apps_dir(monkeypatch, tmp_path)
+    _docker_unavailable(monkeypatch)
+    _write_ws_marker(tmp_path / "app-c", ws_slug="c-ws")
+    (tmp_path / "app-c" / ".env").write_text("APP_SLUG=c\n")
+    _write_depends(tmp_path / "app-c", ["d"], backend=True)  # d sans atelier
+    r = await client.get("/api/admin/atelier",
+                         headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    by_app = {a["app"]: a for a in r.json()["ateliers"]}
+    assert by_app["app-c"]["missing_deps"] == ["d"]
 
 
 # ── POST /reconcile — purge des fiches fantômes ──

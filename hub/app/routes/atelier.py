@@ -11,22 +11,32 @@ containers_state="inconnu", la route ne lève jamais 500.
 
 Shape de sortie (contrat, consommé par l'agent d'administration et l'UI admin) :
     {"ateliers": [{"app", "ws_slug", "api_port", "frontend_port",
-                   "containers_state"}, ...],
+                   "containers_state", "missing_deps"}, ...],
      "ghosts":   [{"slug", "name", "created_at"}, ...],
-     "orphans":  [{"project", "containers", "running"}, ...]}
+     "orphans":  [{"project", "containers", "running"}, ...],
+     "groups":   [{"root", "mounted", "reused", "edges", "ghost_root"}, ...],
+     "warnings": ["<messages>"]}
 
 containers_state ∈ {"running", "partiel", "stopped", "absent", "inconnu"}.
 ghosts : fiches Hub is_workshop=True dont le slug n'a plus de marqueur disque
 (ex. unlink en échec sur fs read-only) — purgeables via POST /reconcile.
 orphans : projets compose -ws actifs sans marqueur disque. Les clés ghosts/
 orphans sont des listes vides en cas d'indisponibilité DB/Docker : la route
-ne lève jamais 500. La clé "ateliers" reste inchangée (rétro-compat).
+ne lève jamais 500. La clé "ateliers" reste inchangée (rétro-compat), hors
+"missing_deps" (additif : slugs des deps déclarées sans atelier actif).
+Groupes atelier groupés (bulle ws) : manifeste APPS/.workshop-groups.json
+ÉCRIT PAR hubctl — le Hub ne fait que le LIRE (lecture seule stricte, jamais
+d'écriture du manifeste ni des .workshop.env/depends.yaml). Manifeste absent
+→ groups=[] sans warning (cas nominal) ; corrompu → groups=[] + warnings,
+la route reste en 200 (états dégradés = valeurs par défaut, jamais 500).
 """
+import json
 import logging
 from pathlib import Path
 from typing import Optional
 
 import httpx
+import yaml
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,6 +51,7 @@ logger = logging.getLogger("hub.atelier")
 router = APIRouter(prefix="/api/admin/atelier", tags=["atelier"])
 
 COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
+WS_GROUPS_MANIFEST = ".workshop-groups.json"
 
 
 def _read_env_file(path: Path) -> dict[str, str]:
@@ -184,16 +195,122 @@ def _scan_orphans(docker_client, known_ws_slugs: set[str]) -> list[dict]:
     } for project, cs in sorted(projects.items())]
 
 
+def _str_list(value) -> list[str]:
+    """Coerce un champ du manifeste en liste de chaînes (hors str ignorés)."""
+    if not isinstance(value, list):
+        return []
+    return [v for v in value if isinstance(v, str)]
+
+
+def _edge_list(value) -> list[list[str]]:
+    """Coerce le champ edges du manifeste en liste de paires [str, str]
+    (entrées malformées ignorées — état dégradé, jamais d'erreur)."""
+    if not isinstance(value, list):
+        return []
+    edges: list[list[str]] = []
+    for edge in value:
+        if (isinstance(edge, (list, tuple)) and len(edge) == 2
+                and all(isinstance(v, str) for v in edge)):
+            edges.append([edge[0], edge[1]])
+    return edges
+
+
+def _read_ws_groups(apps_path: Path) -> tuple[list[dict], str | None]:
+    """Lit le manifeste des groupes atelier (APPS/.workshop-groups.json,
+    écrit par hubctl) — LECTURE SEULE : le Hub ne l'écrit jamais.
+
+    Retourne (groups, warning) : fichier absent → ([], None), cas nominal
+    d'un parc sans groupe ; JSON illisible ou shape inattendue → ([],
+    warning) : la vue reste consultable, la route ne lève jamais 500.
+    Chaque groupe expose ghost_root=True ⇔ son dossier racine n'a plus de
+    .workshop.env (fermé par la voie UI) — le groupe survit au manifeste
+    pour diagnostic. Trié par root pour un contrat stable.
+    """
+    manifest = apps_path / WS_GROUPS_MANIFEST
+    try:
+        if not manifest.exists():
+            return [], None
+        raw = json.loads(manifest.read_text())
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        logger.warning(f"manifeste ateliers groupés illisible ({manifest}) "
+                       f": {e}")
+        return [], (f"manifeste des groupes atelier illisible "
+                    f"({WS_GROUPS_MANIFEST}) : {e}")
+    entries = raw.get("groups") if isinstance(raw, dict) else None
+    if not isinstance(entries, list):
+        logger.warning("manifeste ateliers groupés invalide : clé "
+                       f"« groups » absente ou non liste ({manifest})")
+        return [], (f"manifeste des groupes atelier invalide : clé "
+                    f"« groups » absente ou non liste ({WS_GROUPS_MANIFEST})")
+    groups: list[dict] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue  # entrée malformée → ignorée (état dégradé)
+        root = entry.get("root")
+        if not isinstance(root, str) or not root:
+            continue
+        groups.append({
+            "root": root,
+            "mounted": _str_list(entry.get("mounted")),
+            "reused": _str_list(entry.get("reused")),
+            "edges": _edge_list(entry.get("edges")),
+            "ghost_root": not (apps_path / root / ".workshop.env").exists(),
+        })
+    return sorted(groups, key=lambda g: g["root"]), None
+
+
+def _dep_slugs(app_dir: Path) -> list[str]:
+    """Slugs déclarés dans le depends.yaml de l'app (racine, puis backend/
+    — premier fichier existant, parité hub_client._find_depends_file).
+
+    [] si absent ou illisible (corrompu ⇒ warning, jamais d'erreur) : une
+    app sans depends.yaml déclarée n'a simplement aucune dépendance.
+    """
+    for candidate in (app_dir / "depends.yaml",
+                      app_dir / "backend" / "depends.yaml"):
+        if not candidate.is_file():
+            continue
+        try:
+            data = yaml.safe_load(candidate.read_text()) or {}
+        except Exception as e:
+            logger.warning(f"depends.yaml illisible ({candidate}) : {e}")
+            return []
+        entries = data.get("depends_on") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            return []
+        return [e["slug"] for e in entries
+                if isinstance(e, dict) and isinstance(e.get("slug"), str)
+                and e["slug"]]
+    return []
+
+
+def _missing_deps_for(apps_path: Path, folder: str,
+                      ws_base_slugs: set[str]) -> list[str]:
+    """Slugs des deps déclarées (depends.yaml racine/backend de
+    APPS/<folder>) absents de ws_base_slugs — trié, dédoublonné.
+
+    Un atelier groupé (bulle) n'est complet que si chaque app dont il
+    dépend a AUSSI un atelier actif : un slug sans atelier actif est
+    « manquant » (l'app restée en prod n'est pas joignable depuis la
+    bulle). Lecture seule ; trié pour un contrat stable.
+    """
+    declared = _dep_slugs(apps_path / folder)
+    return sorted({slug for slug in declared if slug not in ws_base_slugs})
+
+
 @router.get("")
 async def list_ateliers(_: User = Depends(get_current_admin)):
     """Liste native des ateliers (marqueurs .workshop.env + état conteneurs),
     enrichie du diagnostic incohérences : ghosts (fiches DB is_workshop=True
-    sans marqueur) et orphans (projets compose -ws sans marqueur).
+    sans marqueur), orphans (projets compose -ws sans marqueur), groupes
+    atelier groupés (manifeste hubctl, lu en lecture seule) et missing_deps
+    (slugs des deps déclarées sans atelier actif — hors bulle).
 
     Read-only : lecture du disque apps_host_path, du socket Docker :ro et de
     la table applications ; Docker ou DB indisponible ⇒ état "inconnu"/liste
-    vide, jamais d'erreur 500. La clé "ateliers" est inchangée (rétro-compat
-    agent d'administration / UI admin).
+    vide, jamais d'erreur 500. Les clés "ateliers"/"ghosts"/"orphans" sont
+    inchangées (rétro-compat agent d'administration / UI admin), hors
+    "missing_deps" ajouté à chaque atelier (additif).
     """
     docker_client = None
     try:
@@ -205,10 +322,22 @@ async def list_ateliers(_: User = Depends(get_current_admin)):
     apps_path = Path(get_settings().apps_host_path)
     ateliers = scan_workshops(apps_path, docker_client)
     known_ws_slugs = {a["ws_slug"] for a in ateliers}
+    # Slugs « base » (prod) des apps ayant un atelier actif : APP_SLUG du
+    # .env de l'app, repli nom de dossier (parité workshop_service._app_dir).
+    ws_base_slugs = {
+        _read_env_file(apps_path / a["app"] / ".env").get("APP_SLUG")
+        or a["app"] for a in ateliers}
+    groups, warning = _read_ws_groups(apps_path)
+    warnings = [warning] if warning else []
+    for atelier in ateliers:
+        atelier["missing_deps"] = _missing_deps_for(apps_path, atelier["app"],
+                                                    ws_base_slugs)
     return {
         "ateliers": ateliers,
         "ghosts": await _scan_ghosts(known_ws_slugs),
         "orphans": _scan_orphans(docker_client, known_ws_slugs),
+        "groups": groups,
+        "warnings": warnings,
     }
 
 
