@@ -108,3 +108,33 @@ async def test_cascade_deletes_dependency_links(async_session):
     assert details["deleted_dependency_links"] == 2
     remaining = (await async_session.execute(select(AppDependency))).scalars().all()
     assert remaining == []
+
+
+@pytest.mark.asyncio
+async def test_cascade_rowcount_sentinel_never_negative(monkeypatch):
+    """Sentinel rowcount : un driver pathologique renvoyant -1 (« inconnu »)
+    ne doit pas produire un compteur négatif dans le rapport de purge cascade
+    (``max(rowcount, 0)``) — purge réelle testée par le nominal ci-dessus."""
+    from types import SimpleNamespace
+
+    from app.routes import apps as apps_routes
+
+    async def _no_ports(db, slug):
+        return 0
+
+    monkeypatch.setattr(apps_routes, "release_ports_for_app", _no_ports)
+
+    class _FakeResult:
+        rowcount = -1  # sentinel driver : « nombre de lignes inconnu »
+
+    class _FakeDb:
+        async def execute(self, *_a, **_k):
+            return _FakeResult()
+
+        async def delete(self, *_a, **_k):
+            return None
+
+    app = SimpleNamespace(slug="app-sentinel", name="App Sentinel",
+                          service_accounts=[])
+    details = await apps_routes.delete_app_cascade(_FakeDb(), app)
+    assert details["deleted_dependency_links"] == 0

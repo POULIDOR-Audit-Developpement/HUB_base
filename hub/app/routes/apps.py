@@ -424,7 +424,9 @@ async def delete_app_cascade(
                 AppDependency.target_slug == app_slug)
         )
     )
-    deleted_dependency_links = dep_result.rowcount or 0
+    # Sentinel rowcount : un driver pathologique peut renvoyer -1 (« inconnu »)
+    # → jamais de compteur négatif dans le rapport d'audit.
+    deleted_dependency_links = max(dep_result.rowcount or 0, 0)
 
     # Supprimer l'application (cascade ORM sur user_roles et available_roles)
     await db.delete(app)
