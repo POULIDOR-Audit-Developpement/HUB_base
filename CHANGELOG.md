@@ -5,6 +5,18 @@
 
 ---
 
+## [3.123.0] - 1 décembre 2026
+
+### ⚡ Atelier groupé : graphe des dépendances prod-only + vue ateliers enrichie (groupes ws, deps manquantes)
+
+- **Graphe prod-only** (`GET /api/apps/dependencies`) : une ligne de dépendance est masquée si l'un de ses slugs joint une fiche `Application.is_workshop=True` ou finit par `-ws` (fallback des lignes orphelines historiques dont la fiche a disparu) — le graphe ne montre plus jamais les ateliers. Sémantique left-join : une ligne dont un slug ne joint aucune fiche reste visible tant qu'il ne finit pas par `-ws`.
+- **Purge cascade** : `delete_app_cascade` supprime désormais les lignes `app_dependencies` où l'app est source **ou** cible (pas de FK sur les slugs : sans purge explicite, la suppression d'une fiche laissait des liens orphelins dans le graphe) ; la réponse ajoute `deleted_dependency_links`.
+- **Vue ateliers** (`GET /api/admin/atelier`) : lecture du manifeste hubctl `APPS/.workshop-groups.json` → `groups` (root, mounted, reused, edges, ghost_root) + `warnings` globales ; manifeste absent → `groups=[]` sans warning (cas nominal), corrompu → `groups=[]` + warning, la route reste en 200 (états dégradés = valeurs par défaut, jamais 500). Chaque atelier gagne `missing_deps` (additif) : slugs des dépendances déclarées sans atelier actif.
+- **Front** : bloc « Ateliers groupés » dans la vue ateliers (`admin-atelier.js`) — bulles ws rendues depuis `groups` (racines, dossiers montés/réutilisés, racine fantôme) et badge `missing_deps` par atelier (icône link-slash, tooltip listant les slugs) ; clés absentes (vieux backend) ⇒ aucune section rendue.
+- Tests : `test_app_dependencies_ws_filter` (nouveau, filtre ws + purge cascade) et `test_atelier_routes` étendus (groupes, racine fantôme, missing_deps) — 41 passed ; cache-busting `?v=` resynchronisé en 3.123.0.
+
+---
+
 ## [3.122.1] - 1 décembre 2026
 
 ### ⚡ Préférences : contraste des badges « apps concernées »
