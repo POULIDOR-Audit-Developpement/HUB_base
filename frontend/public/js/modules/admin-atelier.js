@@ -6,7 +6,12 @@
  *
  * Onglet « Ateliers » de la page admin :
  * - Tableau des ateliers détectés (marqueurs .workshop.env, cf.
- *   GET /api/admin/atelier) : app, slug -ws, ports, état des conteneurs.
+ *   GET /api/admin/atelier) : app, slug -ws, ports, état des conteneurs,
+ *   deps déclarées sans atelier actif (missing_deps, badge « link-slash »).
+ * - « Ateliers groupés » (bulles ws) : manifeste .workshop-groups.json
+ *   écrit par hubctl et lu par le Hub (renderGroups) — racines, dossiers
+ *   montés/réutilisés, arêtes de dépendance ; warnings backend en alertes.
+ *   Clés absentes (vieux backend) ⇒ aucune section rendue.
  * - « Fiches fantômes » (ghosts) : entrées DB is_workshop sans marqueur
  *   disque — sélection + purge via POST /api/admin/atelier/reconcile.
  * - « Projets Docker orphelins » (orphans) : projets compose -ws sans
@@ -51,6 +56,7 @@ async function refreshAteliers() {
         ateliersList = Array.isArray(data && data.ateliers) ? data.ateliers : [];
         ateliersLoaded = true;
         renderAteliers(ateliersList, data && data.ghosts, data && data.orphans);
+        renderGroups(data && data.groups, data && data.warnings);
     } catch (error) {
         console.error('Erreur chargement ateliers:', error);
         showAteliersError(error.message);
@@ -87,6 +93,15 @@ function renderAteliers(ateliers, ghosts, orphans) {
             const badgeClass = ATELIER_STATE_BADGES[state] || 'secondary';
             const apiPort = (a.api_port === null || a.api_port === undefined) ? '—' : `:${escapeHtml(String(a.api_port))}`;
             const frontPort = (a.frontend_port === null || a.frontend_port === undefined) ? '—' : `:${escapeHtml(String(a.frontend_port))}`;
+            // Deps déclarées (depends.yaml) sans atelier actif — vieux backend
+            // sans la clé ⇒ aucun badge, tiret muet.
+            const missingDeps = Array.isArray(a && a.missing_deps)
+                ? a.missing_deps.map(d => String(d ?? '')).filter(Boolean)
+                : [];
+            const missingDepsHtml = missingDeps.length
+                ? `<span class="badge bg-warning text-dark" title="Dépendances déclarées sans atelier actif : ${escapeAttr(missingDeps.join(', '))}">` +
+                    `<i class="bi bi-link-slash me-1"></i>${missingDeps.length}</span>`
+                : '<span class="text-muted">—</span>';
             return `
                 <tr>
                     <td><strong>${escapeHtml(String(a.app ?? ''))}</strong></td>
@@ -94,6 +109,7 @@ function renderAteliers(ateliers, ghosts, orphans) {
                     <td><span class="badge bg-primary">API ${apiPort}</span></td>
                     <td><span class="badge bg-success">Front ${frontPort}</span></td>
                     <td><span class="badge bg-${badgeClass}">${escapeHtml(state)}</span></td>
+                    <td>${missingDepsHtml}</td>
                 </tr>
             `;
         }).join('');
@@ -109,6 +125,7 @@ function renderAteliers(ateliers, ghosts, orphans) {
                                 <th>Port API</th>
                                 <th>Port Frontend</th>
                                 <th>Conteneurs</th>
+                                <th>Deps manquantes</th>
                             </tr>
                         </thead>
                         <tbody>${rows}</tbody>
@@ -212,6 +229,121 @@ function _renderAtelierOrphansSection(orphans) {
                 Ces projets compose tournent sans marqueur <code>.workshop.env</code> : ils ne sont pas pilotables depuis cette vue.
             </div>
         </div>
+    `;
+}
+
+// ===== Ateliers groupés (bulles ws) — manifeste hubctl, lecture seule =====
+
+/**
+ * Bloc « Ateliers groupés » : bulles ws déclarées par hubctl dans
+ * APPS/.workshop-groups.json, lues par GET /admin/atelier (jamais écrites
+ * par le Hub). Rendu uniquement si le backend fournit les clés (vieux
+ * backend ⇒ section vide, vue inchangée) :
+ * - warnings → alertes alert-warning au-dessus de la carte (manifeste
+ *   corrompu, etc.) ;
+ * - groups=[] sans warning → simple état vide discret (aucune carte) ;
+ * - sinon la carte des groupes (racines, montés, réutilisés, arêtes).
+ * Le manifeste est du contenu disque ⇒ escapeHtml/escapeAttr systématiques ;
+ * rendu statique par innerHTML, zéro animation.
+ */
+function renderGroups(groups, warnings) {
+    const container = document.getElementById('atelierGroups');
+    if (!container) return;
+
+    // Backend sans support des groupes (clés absentes) ⇒ aucun rendu.
+    if (!Array.isArray(groups) && !Array.isArray(warnings)) {
+        container.innerHTML = '';
+        return;
+    }
+
+    const groupsList = Array.isArray(groups) ? groups : [];
+    const warningsList = Array.isArray(warnings) ? warnings : [];
+
+    if (groupsList.length === 0 && warningsList.length === 0) {
+        container.innerHTML = `
+            <div class="text-muted small">
+                <i class="bi bi-collection me-1"></i>
+                Aucun atelier groupé (aucune bulle <code>-ws</code> déclarée).
+            </div>
+        `;
+        return;
+    }
+
+    const warningsHtml = warningsList.length
+        ? `<div class="alert alert-warning mb-3">${warningsList.map(w =>
+            `<div><i class="bi bi-exclamation-triangle me-1"></i>${escapeHtml(String(w ?? ''))}</div>`
+          ).join('')}</div>`
+        : '';
+
+    const cardHtml = groupsList.length ? _renderAtelierGroupsCard(groupsList) : '';
+
+    container.innerHTML = warningsHtml + cardHtml;
+}
+
+/**
+ * Carte des groupes — même idiome que les sections fantômes/orphelins
+ * (card + list-group-flush) ; strictement informatif, aucune action
+ * pilotable depuis cette vue.
+ */
+function _renderAtelierGroupsCard(groups) {
+    const items = groups.map(g => _renderAtelierGroupItem(g)).join('');
+
+    return `
+        <div class="card border-0 shadow-sm">
+            <div class="card-header">
+                <h6 class="mb-0">
+                    <i class="bi bi-collection me-1"></i>
+                    Ateliers groupés (bulles ws) <span class="badge bg-secondary ms-1">${groups.length}</span>
+                </h6>
+            </div>
+            <ul class="list-group list-group-flush">${items}</ul>
+            <div class="card-footer small text-muted">
+                Bulles déclarées par <code>hubctl</code> dans <code>.workshop-groups.json</code> — lecture seule, aucune action depuis cette vue.
+            </div>
+        </div>
+    `;
+}
+
+/**
+ * Une bulle ws : racine (badge « racine fermée (fantôme) » si ghost_root,
+ * i.e. la racine n'a plus de marqueur .workshop.env), dossiers montés en
+ * atelier, dossiers réutilisés (prod existante), arêtes de dépendance
+ * affichées slugA ↔ slugB (déjà triées/dédupliquées côté API).
+ */
+function _renderAtelierGroupItem(group) {
+    const g = (group && typeof group === 'object') ? group : {};
+    const root = String(g.root ?? '?');
+    const mounted = Array.isArray(g.mounted) ? g.mounted : [];
+    const reused = Array.isArray(g.reused) ? g.reused : [];
+    const edges = Array.isArray(g.edges) ? g.edges : [];
+    const ghostRoot = g.ghost_root === true;
+
+    const ghostBadge = ghostRoot
+        ? ' <span class="badge bg-warning text-dark" title="Le dossier racine de la bulle n\'a plus de marqueur .workshop.env (atelier fermé ou déplacé)"><i class="bi bi-door-closed me-1"></i>racine fermée (fantôme)</span>'
+        : '';
+    const mountedHtml = mounted.length
+        ? `<div class="small mt-1">Montés : ${mounted.map(m =>
+            `<code>${escapeHtml(String(m ?? ''))}</code>`).join(', ')}</div>`
+        : '';
+    const reusedHtml = reused.length
+        ? `<div class="small mt-1">Réutilisés : ${reused.map(r =>
+            `<span class="badge bg-secondary">${escapeHtml(String(r ?? ''))}</span>`).join(' ')}</div>`
+        : '';
+    const edgesHtml = edges.length
+        ? `<div class="small mt-1">Dépendances : ${edges.map(e =>
+            Array.isArray(e)
+                ? `<code>${escapeHtml(String(e[0] ?? '?'))}</code> ↔ <code>${escapeHtml(String(e[1] ?? '?'))}</code>`
+                : `<code>${escapeHtml(String(e ?? ''))}</code>`
+          ).join(', ')}</div>`
+        : '';
+
+    return `
+        <li class="list-group-item">
+            <i class="bi bi-collection me-1"></i><strong>${escapeHtml(root)}</strong>${ghostBadge}
+            ${mountedHtml}
+            ${reusedHtml}
+            ${edgesHtml}
+        </li>
     `;
 }
 
