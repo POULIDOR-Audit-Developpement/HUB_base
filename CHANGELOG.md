@@ -5,6 +5,23 @@
 
 ---
 
+## [3.123.2] - 3 décembre 2026
+
+### ⚡ VPN : durée de dernière connexion compacte — la chaîne brute `wg show` n'écrase plus l'IP du device
+
+- La chaîne `latest handshake` de `wg show` (« 2 days, 3 hours, 4 minutes, 59 seconds ago ») était affichée telle quelle dans la ligne device ; avec `white-space:nowrap; flex-shrink:0` sur la colonne méta, elle imposait sa largeur et compressait la colonne info jusqu'à empiler les chiffres de l'IP verticalement.
+- **Backend** (`hub/app/routes/vpn.py`) : nouveau helper `_handshake_timestamp()` (epoch absolu = now − âge, réutilise `_parse_handshake_age`) ; `/vpn/peers` expose `last_handshake_ts`, la chaîne brute `last_handshake` est conservée pour compat.
+- **Front** (`admin-vpn.js`) : `formatHandshakeAge()` formate une durée compacte localisée (« à l'instant », « il y a 5 min », « il y a 3 h 05 », « il y a 2 j 3 h ») sur la card (« Actif : … ») et la ligne device ; tooltip date absolue française. Repli sur la chaîne brute si `last_handshake_ts` est absent (backend ancien / front à jour).
+- **CSS** (`style.css`) : défense en profondeur — `.vpn-device-ip` en `nowrap` + `ellipsis` (l'IP ne wrappe plus jamais), colonne méta bornée à 45 % avec troncature, entête « Actif : » sur une ligne (hauteur de card stable).
+- **Tests** : `TestHandshakeTimestamp` (epoch ≈ now − âge, tolérance ±5 s ; cas None/vide/non-parsable) ; suite `test_vpn.py` verte (47 passed).
+
+| Fonctionnalité | Description |
+|----------------|-------------|
+| **Durée VPN compacte** | La dernière connexion s'affiche « il y a 2 j 3 h » au lieu de la phrase anglaise brute de `wg show`, avec la date exacte en infobulle |
+| **IP protégée** | L'adresse IP du device ne peut plus être écrasée ni coupée, quelle que soit la longueur du texte voisin |
+
+---
+
 ## [3.123.1] - 3 décembre 2026
 
 ### ⚡ Onglet « Mises à jour » servi par le cache hôte — plus de re-check git forcé à l'ouverture
