@@ -2255,7 +2255,7 @@ body {
 }
 #vpnPanel .vpn-user-meta { flex:1; min-width:0; }
 #vpnPanel .vpn-user-name { font-weight:600; font-size:.84rem; color:#1f2937; display:block; line-height:1.2; }
-#vpnPanel .vpn-user-last-seen { font-size:.72rem; color:var(--vpn-gray); display:block; }
+#vpnPanel .vpn-user-last-seen { font-size:.72rem; color:var(--vpn-gray); display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #vpnPanel .vpn-user-badge {
     padding:3px 10px; border-radius:10px; font-size:.72rem; font-weight:600;
     white-space:nowrap; flex-shrink:0; border:1px solid transparent;
@@ -2290,19 +2290,25 @@ body {
 #vpnPanel .vpn-device-ip {
     font-size:.74rem; font-family:'SF Mono','Fira Code','Consolas',monospace;
     color:var(--vpn-gray-light);
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
 }
 #vpnPanel .vpn-device-row.off .vpn-device-name { color:var(--vpn-gray); font-weight:500; }
 #vpnPanel .vpn-device-row.off .vpn-device-ip   { opacity:.5; }
 
-/* Trafic & handshake */
+/* Trafic & handshake — bornée (max-width) pour ne jamais écraser la colonne
+   info (nom/IP) même si la méta venait à s'allonger */
 #vpnPanel .vpn-device-meta {
     display:none; flex-direction:column; align-items:flex-end;
     font-size:.72rem; color:var(--vpn-gray-light); white-space:nowrap; flex-shrink:0;
+    min-width:0; max-width:45%; overflow:hidden;
 }
 @media (min-width:992px) { #vpnPanel .vpn-device-meta { display:flex; } }
 #vpnPanel .vpn-device-meta .rx { color:var(--vpn-green); }
 #vpnPanel .vpn-device-meta .tx { color:var(--vpn-blue); }
 #vpnPanel .vpn-device-meta .hs  { color:var(--vpn-gray-light); font-size:.7rem; }
+#vpnPanel .vpn-device-meta .rx,
+#vpnPanel .vpn-device-meta .tx,
+#vpnPanel .vpn-device-meta .hs { overflow:hidden; text-overflow:ellipsis; max-width:100%; }
 
 /* Dot de statut */
 #vpnPanel .vpn-device-status {

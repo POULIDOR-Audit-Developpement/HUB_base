@@ -175,6 +175,20 @@ def _peer_connected(handshake_raw: str | None) -> bool:
     return age is not None and age <= _PEER_CONNECTED_THRESHOLD_SECONDS
 
 
+def _handshake_timestamp(raw: str | None) -> float | None:
+    """Convertit la chaîne 'latest handshake' de `wg show` en epoch absolu.
+
+    `wg show` ne donne qu'un âge relatif en anglais ('2 days, 3 hours ago').
+    On le convertit en instant (now - âge) pour que le front formate une durée
+    compacte localisée, sans dépendre de la chaîne brute (qui, longue, cassait
+    la mise en page des lignes device).
+    """
+    age = _parse_handshake_age(raw)
+    if age is None:
+        return None
+    return datetime.now(timezone.utc).timestamp() - age
+
+
 def _wg_conf_path() -> Path:
     config_dir = get_settings().vpn_config_dir
     return Path(config_dir) / "wg_confs" / "wg0.conf"
@@ -763,6 +777,7 @@ async def list_peers(
             "enabled": peer.enabled,
             "created_at": peer.created_at.isoformat() if peer.created_at else None,
             "last_handshake": handshake_raw,
+            "last_handshake_ts": _handshake_timestamp(handshake_raw),
             "transfer_rx": transfer_rx,
             "transfer_tx": transfer_tx,
             "connected": connected,

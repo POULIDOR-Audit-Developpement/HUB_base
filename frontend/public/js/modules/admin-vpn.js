@@ -251,7 +251,8 @@ function groupPeersByUser(peers) {
                 devices: [],
                 totalDevices: 0,
                 connectedDevices: 0,
-                lastActivity: null
+                lastActivity: null,
+                lastActivityTs: null
             };
         }
         grouped[uid].devices.push(p);
@@ -260,8 +261,10 @@ function groupPeersByUser(peers) {
             grouped[uid].connectedDevices++;
             // Priorité au handshake d'un device connecté
             grouped[uid].lastActivity = p.last_handshake || grouped[uid].lastActivity;
+            grouped[uid].lastActivityTs = p.last_handshake_ts ?? grouped[uid].lastActivityTs;
         } else if (!grouped[uid].lastActivity && p.last_handshake) {
             grouped[uid].lastActivity = p.last_handshake;
+            if (grouped[uid].lastActivityTs == null) grouped[uid].lastActivityTs = p.last_handshake_ts ?? null;
         }
     }
     // Tri : utilisateurs avec ≥1 connecté d'abord, puis par username
@@ -361,6 +364,34 @@ function renderPeersGrouped(peers, fromFilter = false) {
     updateVpnPagination(filtered.length, totalPages);
 }
 
+// ── Durée de dernière connexion (compacte, localisée) ──
+// La chaîne brute de `wg show` ("2 days, 3 hours, 4 minutes, 59 seconds ago")
+// est trop longue pour la colonne méta et écrasait l'IP du device. On formate
+// depuis le timestamp epoch fourni par l'API (last_handshake_ts) ; repli sur
+// la chaîne brute si le timestamp est absent (backend ancien / front à jour).
+function formatHandshakeAge(ts, raw) {
+    if (ts == null) return raw || '';
+    const s = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+    if (s < 60) return "à l'instant";
+    const m = Math.floor(s / 60);
+    if (m < 60) return `il y a ${m} min`;
+    const h = Math.floor(s / 3600);
+    if (h < 24) {
+        const rm = m % 60;
+        return rm ? `il y a ${h} h ${String(rm).padStart(2, '0')}` : `il y a ${h} h`;
+    }
+    const d = Math.floor(s / 86400);
+    const rh = h % 24;
+    if (d < 7 && rh) return `il y a ${d} j ${rh} h`;
+    return `il y a ${d} j`;
+}
+
+function handshakeTitle(ts) {
+    if (ts == null) return '';
+    const dt = new Date(ts * 1000);
+    return 'Dernière connexion : ' + dt.toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' });
+}
+
 function renderUserCard(user) {
     const allOn = user.connectedDevices === user.totalDevices;
     const allOff = user.connectedDevices === 0;
@@ -368,7 +399,10 @@ function renderUserCard(user) {
     const badgeText = `${user.connectedDevices}/${user.totalDevices} conn.`;
     const cardClass = allOff ? 'vpn-user-card all-off' : 'vpn-user-card';
     const initial = (user.username || '?')[0].toUpperCase();
-    const lastSeen = user.lastActivity ? `Actif : ${escapeHtml(user.lastActivity)}` : 'Jamais connecté';
+    const lastSeen = user.lastActivityTs != null || user.lastActivity
+        ? `Actif : ${escapeHtml(formatHandshakeAge(user.lastActivityTs, user.lastActivity))}`
+        : 'Jamais connecté';
+    const lastSeenTitle = handshakeTitle(user.lastActivityTs);
 
     const devicesHtml = user.devices.map(d => renderDeviceRow(d)).join('');
 
@@ -378,7 +412,7 @@ function renderUserCard(user) {
                 <div class="vpn-user-avatar">${initial}</div>
                 <div class="vpn-user-meta">
                     <span class="vpn-user-name">${escapeHtml(user.username)}</span>
-                    <span class="vpn-user-last-seen">${lastSeen}</span>
+                    <span class="vpn-user-last-seen"${lastSeenTitle ? ` title="${attrStr(lastSeenTitle)}"` : ''}>${lastSeen}</span>
                 </div>
                 <span class="vpn-user-badge ${badgeClass}">${badgeText}</span>
             </div>
@@ -397,7 +431,9 @@ function renderDeviceRow(d) {
     const icon = getDeviceIcon(d.name);
     const rowClass = d.connected ? 'vpn-device-row' : 'vpn-device-row off';
     const statusClass = d.connected ? 'on' : '';
-    const handshake = d.last_handshake ? escapeHtml(d.last_handshake) : 'jamais';
+    const hasHandshake = d.last_handshake_ts != null || !!d.last_handshake;
+    const handshake = hasHandshake ? escapeHtml(formatHandshakeAge(d.last_handshake_ts, d.last_handshake)) : 'jamais';
+    const hsTitle = handshakeTitle(d.last_handshake_ts);
     const toggleIcon = d.enabled ? 'bi-toggle-on' : 'bi-toggle-off';
     const toggleTitle = d.enabled ? 'Désactiver' : 'Activer';
 
@@ -406,9 +442,9 @@ function renderDeviceRow(d) {
     if (d.connected) {
         const rx = d.transfer_rx ? escapeHtml(d.transfer_rx) : '';
         const tx = d.transfer_tx ? escapeHtml(d.transfer_tx) : '';
-        metaHtml = (rx || tx) ? `<span class="rx">${rx ? '↓' + rx : ''}</span><span class="tx">${tx ? '↑' + tx : ''}</span>` : `<span class="hs">${handshake}</span>`;
+        metaHtml = (rx || tx) ? `<span class="rx">${rx ? '↓' + rx : ''}</span><span class="tx">${tx ? '↑' + tx : ''}</span>` : `<span class="hs"${hsTitle ? ` title="${attrStr(hsTitle)}"` : ''}>${handshake}</span>`;
     } else {
-        metaHtml = `<span class="hs">${handshake}</span>`;
+        metaHtml = `<span class="hs"${hsTitle ? ` title="${attrStr(hsTitle)}"` : ''}>${handshake}</span>`;
     }
 
     return `
