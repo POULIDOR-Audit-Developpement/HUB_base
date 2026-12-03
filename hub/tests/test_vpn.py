@@ -899,3 +899,33 @@ class TestPeerConnected:
         assert _peer_connected("3 minutes ago") is True
         # 181s = déconnecté
         assert _peer_connected("3 minutes, 1 second ago") is False
+
+
+class TestHandshakeTimestamp:
+    """Conversion de la chaîne 'latest handshake' en timestamp epoch absolu
+    (now - âge), pour que le front formate une durée compacte sans dépendre
+    de la chaîne anglaise brute de `wg show`."""
+
+    def test_recent_handshake_gives_epoch_near_now_minus_age(self):
+        import time
+        from app.routes.vpn import _handshake_timestamp
+        ts = _handshake_timestamp("20 seconds ago")
+        assert ts is not None
+        delta = time.time() - ts
+        # âge annoncé ~20s, tolérance d'exécution ±5s
+        assert 15 <= delta <= 25
+
+    def test_old_handshake(self):
+        import time
+        from app.routes.vpn import _handshake_timestamp
+        ts = _handshake_timestamp("2 days, 3 hours, 4 minutes, 59 seconds ago")
+        assert ts is not None
+        delta = time.time() - ts
+        expected = 2 * 86400 + 3 * 3600 + 4 * 60 + 59
+        assert abs(delta - expected) <= 5
+
+    def test_none_or_invalid(self):
+        from app.routes.vpn import _handshake_timestamp
+        assert _handshake_timestamp(None) is None
+        assert _handshake_timestamp("") is None
+        assert _handshake_timestamp("jamais") is None
