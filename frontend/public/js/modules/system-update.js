@@ -146,8 +146,8 @@ function showSystemUpdateBadgeDot() {
 /** data-action du point navbar : ouvre la page admin sur la vue Mises à jour. */
 function openSystemUpdatesTab() {
     if (typeof showPage === 'function') showPage('admin');
-    // Vue outil du hub cockpit : openHubTool déclenche loadSystemUpdates(true)
-    // (re-check git), y compris si la vue est déjà ouverte.
+    // Vue outil du hub cockpit : openHubTool déclenche loadSystemUpdates(false)
+    // (statut via cache hôte TTL 60 s), y compris si la vue est déjà ouverte.
     if (typeof openHubTool === 'function') openHubTool('updates');
 }
 
@@ -155,7 +155,9 @@ function openSystemUpdatesTab() {
 
 /**
  * Charge le statut du parc puis le rend. `force` ⇒ re-check git côté
- * hôte (?refresh=1) — activation de l'onglet et « Vérifier maintenant ».
+ * hôte (?refresh=1) — réservé à « Vérifier maintenant » et au rechargement
+ * post-job ; l'activation de l'onglet est servie par le cache hôte
+ * (TTL 60 s).
  */
 async function loadSystemUpdates(force) {
     const errorBox = document.getElementById('systemUpdateError');

@@ -226,7 +226,9 @@ function loadAdminHubTool(key) {
             if (typeof startRoutingPolling === 'function') startRoutingPolling();
             break;
         case 'updates':
-            if (typeof loadSystemUpdates === 'function') loadSystemUpdates(true);
+            // false : statut servi par le cache hôte (TTL 60 s) — re-check
+            // git réservé au bouton « Vérifier maintenant » et au post-job.
+            if (typeof loadSystemUpdates === 'function') loadSystemUpdates(false);
             break;
         case 'groups':
             // Parité : l'ancien onglet Groupes ne rechargeait rien
