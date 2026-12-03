@@ -5,6 +5,21 @@
 
 ---
 
+## [3.123.1] - 3 décembre 2026
+
+### ⚡ Onglet « Mises à jour » servi par le cache hôte — plus de re-check git forcé à l'ouverture
+
+- L'ouverture de l'onglet Mises à jour (`loadAdminHubTool('updates')`, `admin-hub.js`) appelait `loadSystemUpdates(true)` ⇒ `GET /api/admin/system/update-status?refresh=1` ⇒ côté hôte (`hubctl update --serve`) un cycle complet de collecte séquentielle (7 dépôts × `git fetch` réseau + ~48 subprocess git ≈ 11 s) qui bloquait le rendu à chaque affichage, même cache chaud.
+- Désormais `loadSystemUpdates(false)` : l'ouverture de l'onglet (et le clic sur le point navbar qui emprunte le même chemin `openHubTool('updates')`) est servie par le cache TTL 60 s du service hôte — réponse en ~7 ms sur cache chaud.
+- `refresh=1` reste réservé aux actions explicites : bouton « Vérifier maintenant » (`checkSystemUpdatesNow`) et rechargement post-job (`finishSystemUpdateJob`) — sémantique inchangée.
+- Docstrings/commentaires resynchronisés (`loadSystemUpdates`, `openSystemUpdatesTab`) ; aucun changement backend (`api.js`, proxy `/api/admin/system/*` et badge navbar intacts).
+
+| Fonctionnalité | Description |
+|----------------|-------------|
+| **À compléter** | Décrivez les changements de cette version |
+
+---
+
 ## [3.123.0] - 1 décembre 2026
 
 ### ⚡ Atelier groupé : graphe des dépendances prod-only + vue ateliers enrichie (groupes ws, deps manquantes)
