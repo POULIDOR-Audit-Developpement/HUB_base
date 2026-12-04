@@ -1,7 +1,7 @@
 # Guide d'Intégration - Hub d'Authentification
 
-> **Version** : 3.123.2
-> **Dernière mise à jour** : 3 décembre 2026
+> **Version** : 3.123.3
+> **Dernière mise à jour** : 4 décembre 2026
 > **Auteur** : Équipe Hub
 
 Ce document décrit comment intégrer vos applications avec le Hub d'authentification centralisé.

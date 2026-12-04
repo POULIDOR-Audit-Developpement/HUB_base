@@ -5,6 +5,17 @@
 
 ---
 
+## [3.123.3] - 4 décembre 2026
+
+### 🐛 Register : la rotation du secret M2M synchronise désormais `sa_<slug>.env` — fin des credentials fichier ≠ hash DB
+
+- **Le bug** : le ré-enregistrement d'une app avec le jeton M2M de son propriétaire **sans** le marqueur `X-Hub-Register-Idempotent` (branche « rotation » du register) régénérait le secret — `client_secret_hash` mis à jour en DB, nouveau secret retourné à l'app — mais **n'écrivait jamais** le fichier `secrets/service_accounts/sa_<slug>.env`. Le fichier gardait l'ancien secret : toute lecture « Hub lit son propre fichier » (`read_service_account_credentials` → `decrypt_secret`) donnait `verify_password = False`, et le mint `POST /api/auth/token` répondait 401. C'était la seule mutation de secret du codebase non suivie d'une écriture du fichier (création admin, rotation admin, T1, création/FORCE_REPLACE, regenerate-secret, restore écrivent tous le fichier).
+- **Impact réel (04/12/2026)** : une app du parc re-déployée est restée « hors ligne » côté Hub — boucle 401 au mint, credentials locales effacées en cascade par son handler 403, récupérable uniquement par rotation manuelle du secret.
+- **Le fix** : `save_service_account_credentials(...)` appelé après le commit de la rotation, avec les mêmes variables que le hash — parité avec le chemin T1 (SA recréé) et regenerate-secret.
+- **Tests** : `test_register_rotation_syncs_secrets_file.py` (le fichier doit exister, contenir le secret retourné par le register, et `verify_password(fichier, hash DB)` = True — RED prouvé sur l'ancien code) ; suite register complète 65 passed ; backend complet **2348 passed, 1 skipped**.
+
+---
+
 ## [3.123.2] - 3 décembre 2026
 
 ### ⚡ VPN : durée de dernière connexion compacte — la chaîne brute `wg show` n'écrase plus l'IP du device
