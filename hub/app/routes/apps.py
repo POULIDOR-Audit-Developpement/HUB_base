@@ -1924,6 +1924,18 @@ async def register_app(
                 client_secret = ServiceAccount.generate_client_secret()
                 sa.client_secret_hash = get_password_hash(client_secret)
                 await db.commit()
+                # Sync du fichier de credentials — parité avec le chemin T1
+                # ci-dessus et regenerate-secret : sans cela le fichier garde
+                # l'ancien secret tandis que la DB a le nouveau hash →
+                # verify_password(fichier, hash) = False, mint M2M 401
+                # (incident du 04/12/2026 : app « hors ligne » après un
+                # ré-enregistrement rotatif, fichier jamais resynchronisé).
+                save_service_account_credentials(
+                    name=app_data.slug,
+                    client_id=sa.client_id,
+                    client_secret=client_secret,
+                    app_slugs=[a.slug for a in sa.applications],
+                )
                 logger.info(f"🔑 Secret M2M régénéré pour '{app_data.slug}' (ré-enregistrement)")
             else:
                 # T1 (self-healing) : app existante dont le SA a disparu
