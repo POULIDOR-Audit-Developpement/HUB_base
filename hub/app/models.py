@@ -1141,6 +1141,36 @@ class WorkshopOperation(Base):
     finished_at = Column(DateTime, nullable=True)
 
 
+class M2MHealState(Base):
+    """État persistant des impasses M2M (spec 2026-12-06, § 6.2) : une ligne par app.
+
+    Alimenté par chaque refus « jeton absent » de la porte de ré-inscription
+    (POST /api/apps/register), évalué par la tâche périodique d'auto-réparation
+    des identifiants orphelins. La ligne est effacée dès qu'un jeton est émis
+    pour le compte propriétaire postérieurement à `orphan_since` (résolution) :
+    état reconstitué par les refus, jamais restauré — il n'entre pas dans les
+    sauvegardes d'environnement.
+    """
+
+    __tablename__ = "m2m_heal_state"
+
+    app_slug = Column(String(50), ForeignKey("applications.slug", ondelete="CASCADE"), primary_key=True)
+    refusals = Column(Integer, nullable=False, default=0)
+    orphan_since = Column(DateTime, nullable=True)  # premier refus non résolu
+    last_refusal_at = Column(DateTime, nullable=True)
+    last_refusal_ip = Column(String(45), nullable=True)
+    last_heal_at = Column(DateTime, nullable=True)
+    heal_times = Column(Text, nullable=False, default="[]")  # JSON : horodatages ISO des réparations sur 24 h glissantes
+    gave_up_at = Column(DateTime, nullable=True)  # abandon après dépassement des garde-fous de fréquence
+    last_error = Column(String(64), nullable=True)
+    # Secret régénéré, sous forme chiffrée, en attente de poussée vers l'app
+    pending_secret_enc = Column(Text, nullable=True)
+    pending_since = Column(DateTime, nullable=True)
+
+    def __repr__(self):
+        return f"<M2MHealState {self.app_slug} refusals={self.refusals}>"
+
+
 class AppDependency(Base):
     """Dépendance déclarée entre deux apps (M2M).
 
