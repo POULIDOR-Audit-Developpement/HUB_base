@@ -155,6 +155,8 @@ def test_app_offline_below_threshold_does_not_arm():
 # 2026-12-06, § 6.7) : même transition qu'app_offline. La métrique
 # « m2m_orphan » (slug → minutes depuis orphan_since) vient de la ligne d'état
 # persistante ; le seuil m2m_orphan_alert_after_s est en SECONDES.
+# Clé ABSENTE des métriques = lecture en échec de ce tour : la famille est
+# sautée. Clé vide (`{}`) = plus d'impasse : ré-armement.
 # =============================================================================
 
 def test_m2m_orphan_alert_fires_after_delay():
@@ -179,15 +181,30 @@ def test_metrics_without_m2m_orphan_key_still_evaluates():
     evaluate_alerts(_metrics(), THRESHOLDS, {}, NOW)   # ne lève pas KeyError
 
 
+def test_m2m_orphan_unreadable_keeps_armed_keys():
+    """Clé absente des métriques = lecture en échec de ce tour (cf. collect_metrics) :
+    la famille est sautée, ni purge ni émission. « Illisible » n'est pas « plus
+    d'impasse » — purger ré-armerait, et l'alerte re-sonnerait au tour suivant si
+    la lecture repart alors que l'impasse dure."""
+    armed = {"m2m_orphan_credentials:app-a": NOW - 120}
+    state = dict(armed)
+    assert evaluate_alerts(_metrics(), THRESHOLDS, state, NOW) == []
+    assert state == armed
+    # la lecture revient : même impasse, toujours silence (pas de doublon)
+    assert evaluate_alerts(_metrics(m2m_orphan={"app-a": 11.0}), THRESHOLDS, state, NOW + 60) == []
+    assert state == armed
+
+
 def test_m2m_orphan_alert_is_actionable_warning():
-    """Message actionnable (spec § 6.7) : priorité warning, titre au nom de l'app,
-    corps qui dit le constat et l'action requise — jamais un secret — et un bouton
-    vers les 401 de la porte de ré-inscription (elles portent le slug de l'app)."""
+    """Message actionnable (spec § 6.7) : priorité warning, titre au nom de l'app
+    (emoji en tête, comme les autres familles), corps qui dit le constat et
+    l'action requise — jamais un secret — et un bouton vers les 401 de la porte
+    de ré-inscription (elles portent le slug de l'app)."""
     alerts = evaluate_alerts(_metrics(m2m_orphan={"app-a": 11.0}), THRESHOLDS, {}, NOW)
     assert _keys(alerts) == ["m2m_orphan_credentials:app-a"]
     a = alerts[0]
     assert a["priority"] == "warning"
-    assert a["title"].startswith("Identifiants M2M orphelins : app-a")
+    assert a["title"] == "🔑 Identifiants M2M orphelins : app-a"
     assert "~11 min" in a["body"] and "Action requise" in a["body"]
     assert a["action_url"] == "#audit?tab=errors&f_path=/api/apps/register&f_code=401"
     assert a["action_label"] == "Ouvrir dans l'Audit"
@@ -633,7 +650,8 @@ async def test_collect_metrics_reports_declared_m2m_impasse(async_session):
 async def test_collect_metrics_survives_unreadable_m2m_impasses(monkeypatch, caplog):
     """`collect_metrics` n'isole aucune de ses requêtes : un échec de la lecture
     des impasses ferait sauter TOUTES les alertes du tour. La lecture est encadrée
-    — métrique vide, warning journalisé, autres métriques intactes."""
+    — autres métriques intactes, warning — et la clé `m2m_orphan` est ABSENTE :
+    « illisible » n'est pas « vide », une clé vide ré-armerait les alertes."""
     import logging
 
     import app.alert_checker as alert_checker
@@ -645,8 +663,10 @@ async def test_collect_metrics_survives_unreadable_m2m_impasses(monkeypatch, cap
     monkeypatch.setattr(m2m_heal, "declared_impasses", unreadable)
     with caplog.at_level(logging.WARNING, logger="app.alert_checker"):
         metrics = await alert_checker.collect_metrics()
-    assert metrics["m2m_orphan"] == {}
+    assert "m2m_orphan" not in metrics
     assert metrics["brute_force"] == {"login": {}, "ip": {}, "m2m": {}}
     assert any("Impasses M2M" in r.getMessage() for r in caplog.records)
-    # La métrique vide s'évalue sans erreur (aucune alerte d'impasse)
-    assert evaluate_alerts(metrics, THRESHOLDS, {}, NOW) == []
+    # Ce tour s'évalue sans erreur et ne touche pas aux clés armées de la famille
+    armed = {"m2m_orphan_credentials:app-a": NOW - 60}
+    assert evaluate_alerts(metrics, THRESHOLDS, armed, NOW) == []
+    assert armed == {"m2m_orphan_credentials:app-a": NOW - 60}
