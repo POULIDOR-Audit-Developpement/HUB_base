@@ -35,6 +35,10 @@ _alert_task = None
 # - auth_failures : compte les 401+403 (auth_failures_10m) ; 401 est le code
 #   dominant (tokens expirés/invalides, logins échoués) et une option réelle
 #   du filtre Audit → f_code=401.
+# - m2m_orphan_credentials:<slug> (clé dynamique, résolue par _action_for) :
+#   l'impasse naît des 401 « jeton absent » de la porte de ré-inscription,
+#   des lignes error_logs qui portent le slug → onglet Erreurs, filtré sur ce
+#   chemin et ce code.
 # SANS action (les lignes ne sont pas dans l'onglet Erreurs) :
 # - sse_auth_failures : les 401 /api/events/stream sont exclus de error_logs
 #   (http_exception_handler, main.py) et seulement comptés en mémoire ;
@@ -51,13 +55,18 @@ ALERT_ACTIONS: Dict[str, dict] = {
         "action_url": "#audit?tab=errors&f_code=401",
         "action_label": "Ouvrir dans l'Audit",
     },
+    "m2m_orphan_credentials": {
+        "action_url": "#audit?tab=errors&f_path=/api/apps/register&f_code=401",
+        "action_label": "Ouvrir dans l'Audit",
+    },
 }
 
 
 def _action_for(key: str) -> dict | None:
     """Résoud l'action deeplink d'une clé d'alerte : exact via ALERT_ACTIONS,
     puis préfixe pour les clés dynamiques brute_force:* (le coupable — IP ou
-    client_id — n'est connu qu'au moment du fire), sinon None (pas de bouton)."""
+    client_id — n'est connu qu'au moment du fire) et m2m_orphan_credentials:*
+    (action commune à la famille), sinon None (pas de bouton)."""
     if key in ALERT_ACTIONS:
         return ALERT_ACTIONS[key]
     if key.startswith("brute_force:ip:"):
@@ -70,6 +79,8 @@ def _action_for(key: str) -> dict | None:
             "action_url": "#audit?tab=errors&f_path=/api/auth/token",
             "action_label": "Ouvrir dans l'Audit",
         }
+    if key.startswith("m2m_orphan_credentials:"):
+        return ALERT_ACTIONS["m2m_orphan_credentials"]
     return None
 
 
@@ -87,9 +98,10 @@ def evaluate_alerts(
 
     - `state` est muté : chaque alerte envoyée y enregistre son horodatage.
     - Une même clé ne re-déclenche pas avant `cooldown_min` minutes.
-      Exception : les clés `app_offline:*` sont transition-only — une seule
-      alerte par épisode offline, sans cooldown ; la clé est purgée quand le
-      slug sort du tracking (récupération), ce qui ré-arme l'alerte.
+      Exception : les clés `app_offline:*` et `m2m_orphan_credentials:*` sont
+      transition-only — une seule alerte par épisode, sans cooldown ; la clé
+      est purgée quand le slug sort du tracking (récupération, résolution),
+      ce qui ré-arme l'alerte.
     """
     alerts: List[dict] = []
     cooldown_s = thresholds["cooldown_min"] * 60
@@ -217,6 +229,46 @@ def evaluate_alerts(
             alert["action_label"] = action["action_label"]
         alerts.append(alert)
 
+    # Alerte impasse d'identifiants M2M (spec 2026-12-06, § 6.7) — même
+    # transition qu'app_offline : UNE alerte warning par impasse, sans
+    # cooldown. Elle se fonde sur la ligne d'état persistante, pas sur les
+    # refus : elle survit au redémarrage du Hub et ne dépend pas de la cadence
+    # de l'app. Métrique en minutes, seuil en secondes ; strictement >.
+    # 1) Ré-armement AVANT le fire : ligne d'état effacée (un jeton a été émis
+    #    pour le compte propriétaire, l'app a été supprimée) ou impasse non
+    #    déclarée — le slug sort de la métrique, la clé est purgée. Le
+    #    vérificateur ne sait pas notifier une résolution : l'admin n'est pas
+    #    prévenu de la fin de l'épisode, et l'alerte peut re-sonner.
+    m2m_orphan = metrics.get("m2m_orphan", {})
+    for key in [k for k in state if k.startswith("m2m_orphan_credentials:")]:
+        if key.split(":", 1)[1] not in m2m_orphan:
+            del state[key]
+    # 2) Fire conditionné : impasse déjà signalée → silence ; l'armement ne se
+    #    fait qu'au-delà du délai.
+    for slug, minutes in m2m_orphan.items():
+        if minutes * 60 <= thresholds.get("m2m_orphan_alert_after_s", 600):
+            continue
+        key = f"m2m_orphan_credentials:{slug}"
+        if key in state:
+            continue
+        state[key] = now
+        alert = {
+            "key": key,
+            "title": f"Identifiants M2M orphelins : {slug}",
+            "body": (
+                f"L'app {slug} est refusée à sa ré-inscription depuis ~{int(minutes)} min "
+                f"sans que son compte de service propriétaire n'ait émis de jeton. "
+                f"Action requise : régénérer le secret de son compte de service propriétaire."
+            ),
+            "priority": "warning",
+        }
+        # Clé dynamique : résolue par préfixe, jamais par ALERT_ACTIONS.get(key).
+        action = _action_for(key)
+        if action:
+            alert["action_url"] = action["action_url"]
+            alert["action_label"] = action["action_label"]
+        alerts.append(alert)
+
     return alerts
 
 
@@ -234,6 +286,7 @@ def thresholds_from_settings() -> dict:
         "bf_login_max": s.alert_bf_login_max,
         "bf_ip_max": s.alert_bf_ip_max,
         "bf_m2m_max": s.alert_bf_m2m_max,
+        "m2m_orphan_alert_after_s": s.m2m_autoheal_alert_after_s,
     }
 
 
@@ -243,13 +296,14 @@ def thresholds_from_settings() -> dict:
 
 async def collect_metrics() -> dict:
     """Collecte légère : 2 comptes + 3 GROUP BY brute-force (fenêtre 60 s)
-    + compteurs mémoire + santé apps."""
+    + impasses d'identifiants M2M + compteurs mémoire + santé apps."""
     from datetime import timedelta
 
     from sqlalchemy import func, select
 
     from app.database import async_session_maker
     from app.health_checker import get_all_health_statuses
+    from app.m2m_heal import declared_impasses
     from app.models import AuditLog, ErrorLog, utcnow
     from app.routes.events import (
         _connected_clients,
@@ -316,6 +370,16 @@ async def collect_metrics() -> dict:
             )
         ).all()
 
+        # Impasses d'identifiants M2M (spec 2026-12-06, § 6.7) : slug → minutes
+        # depuis orphan_since. En dernier dans la session, et isolée : aucune
+        # autre requête n'est encadrée, un échec de celle-ci ne doit donc
+        # faire sauter ni les autres métriques ni les alertes du tour.
+        try:
+            m2m_orphan = await declared_impasses(db)
+        except Exception as e:
+            logger.warning(f"⚠️ Impasses M2M non lues, métrique m2m_orphan vide : {e}")
+            m2m_orphan = {}
+
     now = time.time()
     # Seuls les 'unhealthy' (conteneur actif mais injoignable) arment le
     # tracking offline : 'stopped' (app volontairement arrêtée, statut Docker)
@@ -339,6 +403,7 @@ async def collect_metrics() -> dict:
         "sse_clients": len(_connected_clients),
         "db_write_errors_1h": db_write_errors_last_hour(),
         "apps_offline_min": apps_offline_min,
+        "m2m_orphan": m2m_orphan,
         "brute_force": {
             "login": {t: {"count": int(c), "ips": int(i)} for t, c, i in login_groups},
             "ip": {ip: int(c) for ip, c in ip_groups},
