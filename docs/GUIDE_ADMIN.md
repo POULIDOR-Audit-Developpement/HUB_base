@@ -78,6 +78,17 @@ compte de service (M2M). Si elle a perdu ses identifiants, le Hub lui répond
 Parcours détaillé : « 401 — Token M2M requis pour réinscrire cette application »
 dans `GUIDE_INSTALLATION.md` (Résolution de problèmes).
 
+**Repérer l'app en cause** : dans **Audit & Suivi**, onglet **Erreurs**, le nom de
+l'app (son slug) figure dans la colonne **App Source** des lignes d'erreur `401`
+d'une ré-inscription refusée. Si les refus se répètent sans que l'app retrouve
+ses identifiants, le Hub peut déclarer une impasse (à partir de
+`M2M_AUTOHEAL_MIN_REFUSALS=3` refus). Une impasse non résolue 10 minutes après le
+premier refus (`M2M_AUTOHEAL_ALERT_AFTER_S=600`) déclenche l'alerte
+**« Identifiants M2M orphelins »** (priorité Warning, une par app), à traiter
+par la régénération ci-dessus. L'alerte n'est émise qu'une fois par impasse,
+sans notification de résolution ; elle peut re-sonner après un redémarrage du
+Hub ou pour une nouvelle impasse.
+
 **Cas des ateliers** (`{slug}-ws`) : si la fiche Hub d'un atelier est devenue
 fantôme (fiche restée en place après un teardown raté, atelier recréé sans
 cache d'identifiants → 401 en boucle), **recréer l'atelier suffit** : la
