@@ -109,6 +109,7 @@ _snapshot_scheduler_task = None
 _msg_dispatch_task = None
 _outbox_worker_task = None
 _github_token_check_task = None
+_m2m_heal_task = None
 
 
 async def create_default_admin():
@@ -374,7 +375,7 @@ async def periodic_backup_scheduler():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _cleanup_task, _docker_sync_task, _log_purge_task, _backup_scheduler_task, _snapshot_scheduler_task, _msg_dispatch_task
+    global _cleanup_task, _docker_sync_task, _log_purge_task, _backup_scheduler_task, _snapshot_scheduler_task, _msg_dispatch_task, _m2m_heal_task
     
     # Startup
     logger.info("🚀 Démarrage du Hub d'Authentification...")
@@ -451,6 +452,10 @@ async def lifespan(app: FastAPI):
     # Démarrer les alertes admin sur seuils (audit 08/11/2026)
     from app.alert_checker import start_alert_checker_task
     start_alert_checker_task()
+
+    # Démarrer le tick M2M : efface les états d'impasse d'identifiants résolus (spec 2026-12-06)
+    from app.m2m_heal import start_m2m_heal_task
+    _m2m_heal_task = start_m2m_heal_task()
 
     # Démarrer le moniteur de vivacité du token GitHub (alerte admins si invalide)
     from app.github_token_monitor import periodic_github_token_check
@@ -581,6 +586,12 @@ async def lifespan(app: FastAPI):
         _github_token_check_task.cancel()
         try:
             await _github_token_check_task
+        except asyncio.CancelledError:
+            pass
+    if _m2m_heal_task:
+        _m2m_heal_task.cancel()
+        try:
+            await _m2m_heal_task
         except asyncio.CancelledError:
             pass
 

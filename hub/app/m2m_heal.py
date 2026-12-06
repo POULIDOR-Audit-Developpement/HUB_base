@@ -6,10 +6,17 @@
 Alimentation : chaque refus « jeton absent » de la porte de ré-inscription
 (`routes/apps.py`) appelle `record_refusal`. Évaluation : `assess_impasse`,
 pure, lit la ligne d'état et l'app (ses comptes de service chargés) ;
-`declared_impasses` la rapporte pour toutes les lignes. Aucune fonction ne
-commite : la porte, le tick ou l'appelant en décide.
+`declared_impasses` la rapporte pour toutes les lignes. Aucune de ces fonctions
+ne commite : la porte ou l'appelant en décide.
+
+Tick : `run_tick` efface les lignes d'état résolues ou sans app, et commite
+ses effacements ; `periodic_m2m_heal_tick` l'exécute toutes les
+`m2m_autoheal_tick_s` secondes, chaque tour dans une session neuve. Aucune
+réparation dans cette livraison.
 """
 
+import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
@@ -22,6 +29,11 @@ from sqlalchemy.orm import selectinload
 from app.config import get_settings
 from app.models import ApprovalStatus, Application, M2MHealState, ServiceAccount, utcnow
 from app.sa_owner import is_owner_service_account
+
+logger = logging.getLogger(__name__)
+
+# Tâche du tick, détenue par start_m2m_heal_task / stop_m2m_heal_task.
+_task: Optional[asyncio.Task] = None
 
 
 @dataclass(frozen=True)
@@ -194,3 +206,92 @@ async def declared_impasses(db: AsyncSession, now: datetime | None = None) -> di
         if app is not None and assess_impasse(state=state, app=app, now=at, settings=settings).declared:
             impasses[state.app_slug] = (at - state.orphan_since).total_seconds() / 60
     return impasses
+
+
+# ---------------------------------------------------------------------------
+# Tick d'une minute
+# ---------------------------------------------------------------------------
+
+async def run_tick(db: AsyncSession, *, now: datetime | None = None) -> list[str]:
+    """Un tour du tick : efface les lignes d'état résolues ou sans app, rend leurs
+    slugs ; commite ces effacements en fin de tour, et rien d'autre.
+
+    Résolue : un jeton a été émis pour le compte propriétaire depuis `orphan_since`
+    (`_sa_in_use`). Sans app : l'app n'existe plus — sa ligne disparaît à la
+    cascade en production, la base de test n'applique pas la clé étrangère.
+    Toute autre ligne est laissée telle quelle : les réparations appartiennent à
+    la livraison 3. Le commit fait du tick une unité de travail complète : la
+    boucle ferme sa session juste après lui.
+
+    `now` est l'instant d'évaluation, sur l'horloge du Hub. Il n'entre pas dans
+    la résolution, qui ne dépend que de `last_used_at` et d'`orphan_since` ; les
+    réparations et leurs garde-fous de cadence le liront (§ 6.3, § 6.4).
+    """
+    states = (
+        await db.execute(select(M2MHealState).order_by(M2MHealState.app_slug))
+    ).scalars().all()
+    cleared: list[str] = []
+    for state in states:
+        slug = state.app_slug
+        app = await load_app_with_sas(db, slug)
+        if app is not None:
+            owner_sa = _owner_sa(app)
+            if owner_sa is None or not _sa_in_use(state, owner_sa):
+                continue
+        await clear_state(db, slug)
+        cleared.append(slug)
+    if cleared:
+        await db.commit()
+    return cleared
+
+
+async def periodic_m2m_heal_tick():
+    """Boucle du tick — démarre via le lifespan (`start_m2m_heal_task`)."""
+    # Import local : la fabrique de sessions est résolue à l'exécution, jamais
+    # liée à l'import du module (même motif que alert_checker.collect_metrics).
+    from app.database import async_session_maker
+
+    tick_s = get_settings().m2m_autoheal_tick_s
+    if tick_s <= 0:
+        # Garde du modèle (alert_checker.periodic_alert_check) : un intervalle
+        # nul ferait tourner la boucle à vide, un tour de base par itération.
+        logger.info("⏸️ Tick M2M désactivé (M2M_AUTOHEAL_TICK_S=0)")
+        return
+    logger.info(f"🔁 Tick M2M activé (évaluation des impasses toutes les {tick_s}s)")
+    while True:
+        try:
+            await asyncio.sleep(tick_s)
+            async with async_session_maker() as db:
+                await run_tick(db)
+        except asyncio.CancelledError:
+            logger.info("🛑 Tick M2M arrêté")
+            break
+        except Exception as e:
+            logger.warning(f"⚠️ Erreur tick M2M : {e}")
+            await asyncio.sleep(60)
+
+
+def start_m2m_heal_task() -> Optional[asyncio.Task]:
+    """Démarre le tick et rend sa tâche, que le lifespan garde pour l'annuler à
+    l'extinction ; une tâche vivante n'est jamais doublée.
+
+    Rend `None` si le tick est désactivé (`m2m_autoheal_tick_s` <= 0) : aucune
+    tâche n'est créée. Hors boucle d'événements, rien n'est créé non plus."""
+    global _task
+    if get_settings().m2m_autoheal_tick_s <= 0:
+        logger.info("⏸️ Tick M2M désactivé (M2M_AUTOHEAL_TICK_S=0)")
+        return None
+    if _task is None or _task.done():
+        try:
+            loop = asyncio.get_running_loop()
+            _task = loop.create_task(periodic_m2m_heal_tick())
+        except RuntimeError:
+            pass
+    return _task
+
+
+def stop_m2m_heal_task():
+    """Annule la tâche du tick. Sa référence est conservée : l'annulation ne
+    termine la tâche qu'au tour de boucle suivant."""
+    if _task is not None and not _task.done():
+        _task.cancel()

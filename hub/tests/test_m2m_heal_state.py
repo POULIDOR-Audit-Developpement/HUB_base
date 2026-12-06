@@ -10,9 +10,12 @@ ré-inscription, horodatages de l'impasse et des réparations. Gardes sur la
 migration 073 (idempotente, clé étrangère avec cascade, aucun point-virgule
 en commentaire), aller-retour en base du modèle, alimentation au refus (upsert,
 `orphan_since` posé une seule fois, horodatages « aware » normalisés),
-évaluation pure de l'impasse et branchement dans la porte.
+évaluation pure de l'impasse, branchement dans la porte, puis tick d'une
+minute : effacement des états résolus, boucle périodique et sa tâche.
 """
+import asyncio
 import functools
+import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -399,3 +402,150 @@ async def test_declared_impasses_ignores_rows_of_missing_apps(async_session):
     la clé étrangère) : ignorée, jamais comptée comme impasse."""
     await _three_refusals(async_session)
     assert await m2m_heal.declared_impasses(async_session) == {}
+
+
+# ===== Tick d'une minute (app/m2m_heal.py) =====
+# Les tests du tick sèment l'app « guard-app » et son compte propriétaire
+# (`guard_app`) : sans eux la base de test n'a ni app ni compte, et le tick
+# traiterait la ligne d'état comme celle d'une app supprimée.
+
+async def test_tick_clears_resolved_state(async_session, guard_app):
+    await _three_refusals(async_session)
+    await _owner_last_used(async_session, utcnow() + timedelta(seconds=60))
+    assert await m2m_heal.run_tick(async_session, now=utcnow() + timedelta(seconds=120)) == ["guard-app"]
+    assert await m2m_heal.load_state(async_session, "guard-app") is None
+
+
+async def test_tick_keeps_unresolved_state(async_session, guard_app):
+    await _three_refusals(async_session)
+    assert await m2m_heal.run_tick(async_session, now=utcnow() + timedelta(seconds=120)) == []
+    assert (await m2m_heal.load_state(async_session, "guard-app")).refusals == 3
+
+
+async def test_tick_deletes_rows_of_deleted_apps(async_session, guard_app):
+    await _three_refusals(async_session)
+    app = await m2m_heal.load_app_with_sas(async_session, "guard-app")
+    await async_session.delete(app)
+    await async_session.commit()
+    assert await m2m_heal.run_tick(async_session) == ["guard-app"]
+    assert await m2m_heal.load_state(async_session, "guard-app") is None
+
+
+@pytest.mark.asyncio
+async def test_start_task_disabled_when_interval_is_zero(settings):
+    settings.m2m_autoheal_tick_s = 0
+    m2m_heal.start_m2m_heal_task()
+    assert m2m_heal._task is None
+
+
+@pytest.mark.asyncio
+async def test_start_task_creates_and_stop_cancels(settings):
+    settings.m2m_autoheal_tick_s = 60
+    m2m_heal.start_m2m_heal_task()
+    try:
+        assert m2m_heal._task is not None and not m2m_heal._task.done()
+    finally:
+        m2m_heal.stop_m2m_heal_task()
+    # Task.cancel() ne termine la tâche qu'au tour de boucle suivant : on rend
+    # la main à la boucle (portée session) avant de lire `done()`.
+    await asyncio.sleep(0)
+    assert m2m_heal._task.done()
+
+
+async def test_tick_keeps_state_when_owner_never_minted(async_session, guard_app):
+    """`last_used_at` nul (compte propriétaire jamais utilisé) n'est pas une
+    résolution : un jeton doit avoir été émis depuis `orphan_since`."""
+    await _owner_last_used(async_session, None)
+    await _three_refusals(async_session)
+    assert await m2m_heal.run_tick(async_session) == []
+    assert (await m2m_heal.load_state(async_session, "guard-app")).refusals == 3
+
+
+async def test_tick_commits_the_rows_it_clears(async_session, guard_app):
+    """Le tick est l'unité de travail : la boucle ferme sa session juste après
+    lui, un effacement non commité serait perdu — et l'alerte jamais ré-armée.
+    Preuve par la transaction fermée en sortie de tour : la base de test n'a
+    qu'une connexion partagée, une relecture « d'une autre session » y verrait
+    aussi ce qui n'est pas commité."""
+    await _three_refusals(async_session)
+    await _owner_last_used(async_session, utcnow() + timedelta(seconds=60))
+    assert await m2m_heal.run_tick(async_session) == ["guard-app"]
+    assert not async_session.in_transaction(), "le tick doit committer ses effacements"
+
+
+def _cancel_tick_after(monkeypatch, calls: int) -> list:
+    """Remplace `asyncio.sleep` : n'attend pas, note chaque délai demandé et
+    lève `CancelledError` — l'annulation du lifespan — au `calls`-ième appel."""
+    sleeps: list = []
+
+    async def sleep(delay):
+        sleeps.append(delay)
+        if len(sleeps) >= calls:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    return sleeps
+
+
+async def test_periodic_tick_clears_resolved_state_through_its_own_sessions(monkeypatch, async_session, guard_app):
+    """La boucle attend `m2m_autoheal_tick_s` secondes entre deux tours et ouvre
+    à chacun une session neuve — `async_session_maker` résolu à l'exécution,
+    jamais la fabrique de production liée à l'import. L'annulation pendant
+    l'attente l'arrête proprement."""
+    await _three_refusals(async_session)
+    await _owner_last_used(async_session, utcnow() + timedelta(seconds=60))
+    sleeps = _cancel_tick_after(monkeypatch, calls=3)
+    await m2m_heal.periodic_m2m_heal_tick()
+    assert sleeps == [60, 60, 60]
+    assert await m2m_heal.load_state(async_session, "guard-app") is None
+
+
+async def test_periodic_tick_warns_then_slows_down_on_error(monkeypatch, settings, caplog):
+    """Un tour en échec ne tue pas la boucle : warning, attente de 60 s, reprise
+    au rythme du tick. `run_tick` est remplacé par un tour qui échoue une fois."""
+    settings.m2m_autoheal_tick_s = 5
+    rounds = []
+
+    async def failing_once(db, *, now=None):
+        rounds.append(db)
+        if len(rounds) == 1:
+            raise RuntimeError("base indisponible")
+        return []
+
+    monkeypatch.setattr(m2m_heal, "run_tick", failing_once)
+    sleeps = _cancel_tick_after(monkeypatch, calls=5)
+    with caplog.at_level(logging.WARNING, logger="app.m2m_heal"):
+        await m2m_heal.periodic_m2m_heal_tick()
+    assert len(rounds) == 3, "la boucle a repris après l'échec du premier tour"
+    assert len({id(db) for db in rounds}) == 3, "un tour, une session"
+    assert sleeps == [5, 60, 5, 5, 5]
+    assert any(
+        "base indisponible" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_task_disabled_returns_nothing(settings):
+    """Tick désactivé : aucune tâche à annuler à l'extinction — un démarrage ne
+    crée rien et `stop_m2m_heal_task()` est sans effet. La référence du module
+    (une tâche déjà terminée d'un test précédent, ou `None`) reste telle quelle."""
+    settings.m2m_autoheal_tick_s = 0
+    before = m2m_heal._task
+    assert m2m_heal.start_m2m_heal_task() is None
+    m2m_heal.stop_m2m_heal_task()
+    assert m2m_heal._task is before
+
+
+@pytest.mark.asyncio
+async def test_start_task_returns_the_task_and_starts_once(settings):
+    """Le lifespan garde la tâche rendue pour l'annuler à l'extinction ; un
+    second démarrage ne crée rien tant que la tâche vivante est la même."""
+    settings.m2m_autoheal_tick_s = 60
+    try:
+        task = m2m_heal.start_m2m_heal_task()
+        assert task is m2m_heal._task and not task.done()
+        assert m2m_heal.start_m2m_heal_task() is task
+    finally:
+        m2m_heal.stop_m2m_heal_task()
+    await asyncio.sleep(0)
+    assert m2m_heal._task.done()
