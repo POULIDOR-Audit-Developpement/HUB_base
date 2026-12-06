@@ -11,7 +11,6 @@ mais n'écrit jamais le fichier secrets — le fichier garde l'ancien secret :
 l'app reste « hors ligne » côté Hub. Le chemin T1 voisin (SA recréé), lui,
 écrit le fichier : même contrat exigé ici (parité).
 """
-import re
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_password_hash, verify_password
 from app.models import Application, ServiceAccount, service_account_app_access
-from app.routes.service_accounts import decrypt_secret
+from app.routes.service_accounts import read_service_account_credentials
 
 
 async def test_rotation_register_synchronise_le_fichier_secrets(
@@ -77,13 +76,17 @@ async def test_rotation_register_synchronise_le_fichier_secrets(
     assert data["is_new"] is False
     rotated_secret = data["credentials"]["client_secret"]
 
-    # Le fichier secrets doit contenir le secret ROTÉ (parité avec le T1)
+    # Le fichier secrets doit contenir le secret ROTÉ (parité avec le T1), relu
+    # par le chemin de production : dès que SECRETS_ENCRYPTION_KEY est définie,
+    # le fichier stocke le secret CHIFFRÉ (`ENC:…`, Fernet) — en clair sinon.
+    # Le déchiffrer à la main en retirant le préfixe `ENC:` ne déchiffre rien
+    # (decrypt_secret n'agit que sur un secret préfixé) : le test échouait alors
+    # sur tout déploiement réel.
     env_file = tmp_path / "sa_rotation-app.env"
     assert env_file.exists(), "la rotation doit écrire sa_<slug>.env (parité T1)"
-    contenu = env_file.read_text()
-    file_client_id = re.search(r"^CLIENT_ID=(.+)$", contenu, re.M).group(1).strip()
-    enc = re.search(r"^CLIENT_SECRET=(.+)$", contenu, re.M).group(1).strip()
-    file_secret = decrypt_secret(enc[4:] if enc.startswith("ENC:") else enc)
+    stored = read_service_account_credentials("rotation-app")
+    assert stored is not None, "le fichier écrit par la rotation doit se relire"
+    file_client_id, file_secret = stored["client_id"], stored["client_secret"]
     assert file_secret == rotated_secret, (
         "le fichier secrets doit contenir le secret retourné par le register"
     )
