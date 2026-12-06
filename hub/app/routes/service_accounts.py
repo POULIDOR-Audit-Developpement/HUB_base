@@ -19,7 +19,7 @@ from app.routes.events import notify_event
 from app.routes.audit import log_action
 from app.m2m_scope import grant_shared_apps_to_sa
 from app.models import ServiceAccount, Application, utcnow
-from app.sa_owner import _resolve_sa_owner_app
+from app.sa_owner import is_owner_service_account
 from app.schemas import (
     ServiceAccountCreate,
     ServiceAccountUpdate,
@@ -155,8 +155,9 @@ def save_service_account_credentials(name: str, client_id: str, client_secret: s
 
     La cible n'est jamais écrasée si elle existe déjà pour un autre compte
     (son `CLIENT_ID` diffère, ou elle n'en porte aucun de lisible) : les
-    credentials sont alors écrits dans `sa_cid_<client_id>.env`, chemin renvoyé
-    à la place. Le même compte (rotation) écrase normalement son fichier.
+    credentials sont alors écrits dans `sa_cid_<client_id>.env` (identifiant
+    filtré comme `name`), chemin renvoyé à la place. Le même compte (rotation)
+    écrase normalement son fichier.
     """
     try:
         # Créer le répertoire si nécessaire
@@ -174,14 +175,17 @@ def save_service_account_credentials(name: str, client_id: str, client_secret: s
             stored_client_id = _stored_client_id(filename)
             if stored_client_id != client_id:
                 target = filename
-                filename = SECRETS_DIR / f"sa_cid_{client_id}.env"
+                # Même filtre que la cible : un client_id malformé (donnée restaurée)
+                # ne doit pas construire un chemin inattendu.
+                safe_client_id = re.sub(r'[^a-z0-9_-]', '_', client_id.lower())
+                filename = SECRETS_DIR / f"sa_cid_{safe_client_id}.env"
                 account = (
                     f"du compte {stored_client_id}" if stored_client_id
                     else "d'un compte non identifiable (CLIENT_ID absent ou illisible)"
                 )
                 logger.warning(
                     f"⚠️ {target} non écrasé : fichier {account} ; "
-                    f"credentials du compte {client_id} écrits dans {filename}"
+                    f"credentials du compte {client_id} → écriture dans {filename}"
                 )
 
         # Chiffrer le client_secret si la clé est configurée
@@ -560,12 +564,17 @@ async def regenerate_client_secret(
     await db.commit()
     
     # Mettre à jour le fichier de credentials si le compte a une application liée.
-    # Nom : l'app propriétaire au sens de la convention de nom (jamais
-    # `applications[0]`, dont l'ordre n'est pas garanti et qui peut être l'app
-    # d'un autre compte — app partagée), à défaut `sa_id<id>`.
+    # Nom : une app liée dont le compte est propriétaire AU SENS DE LA CONVENTION DE
+    # NOM, et elle seule ; à défaut `sa_id<id>`. Ni `applications[0]` (ordre non
+    # garanti, app possiblement celle d'un autre compte), ni l'app unique d'un compte
+    # qui n'en est pas propriétaire : il occuperait le nom canonique de l'app —
+    # la garde de `save_service_account_credentials` empêche d'écraser, pas d'occuper.
     secrets_file = None
     if sa.applications:
-        owner = _resolve_sa_owner_app(sa)
+        owner = next(
+            (app for app in sa.applications if is_owner_service_account(sa, app.slug, app.name)),
+            None,
+        )
         app_slugs = [app.slug for app in sa.applications]
         secrets_file = save_service_account_credentials(
             name=owner.slug if owner else f"sa_id{sa.id}",

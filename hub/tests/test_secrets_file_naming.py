@@ -9,10 +9,16 @@ la première app liée, dont l'ordre n'est pas garanti sur une relation N-N, et
 qui peut être celle d'un AUTRE compte (app partagée). Le fichier de l'autre
 app était alors écrasé avec les identifiants de ce compte.
 
-Désormais : le fichier porte le nom de l'app propriétaire au sens de la
-convention de nom, à défaut `sa_id<id>` ; et `save_service_account_credentials`
-n'écrase jamais un fichier dont le `CLIENT_ID` est celui d'un autre compte —
-les identifiants vont alors dans `sa_cid_<client_id>.env`, avec un
+Désormais, pour `regenerate_client_secret` :
+- le fichier porte le nom d'une app liée dont le compte est propriétaire au sens
+  de la convention de nom, et d'elle seule : un compte qui n'est propriétaire
+  d'aucune de ses apps, même lié à une seule, ne prend pas le nom canonique de
+  cette app et reçoit `sa_id<id>` ;
+- sans app liée, pas de fichier (`secrets_file` null).
+
+Et `save_service_account_credentials` n'écrase jamais un fichier dont le
+`CLIENT_ID` est celui d'un autre compte, ni un fichier qu'on ne peut pas
+identifier : les identifiants vont alors dans `sa_cid_<client_id>.env`, avec un
 avertissement qui ne journalise jamais le secret.
 """
 import logging
@@ -81,6 +87,18 @@ def test_save_derivation_warns_without_logging_secret(tmp_path, monkeypatch, cap
     assert "le-secret" not in caplog.text
 
 
+def test_save_derivation_filters_client_id_like_the_target_name(tmp_path, monkeypatch):
+    """Le nom dérivé filtre le `client_id` comme la cible filtre le nom : un
+    identifiant malformé (donnée restaurée) ne construit pas un chemin inattendu."""
+    monkeypatch.setattr("app.routes.service_accounts.SECRETS_DIR", tmp_path)
+    (tmp_path / "sa_doc-ia.env").write_text("CLIENT_ID=sa_autre\n")
+
+    path = save_service_account_credentials("doc-ia", "SA_Moi/Autre", "le-secret")
+
+    assert path == str(tmp_path / "sa_cid_sa_moi_autre.env")
+    assert "CLIENT_ID=SA_Moi/Autre" in (tmp_path / "sa_cid_sa_moi_autre.env").read_text()
+
+
 @pytest.mark.asyncio
 async def test_regenerate_secret_names_file_after_owner_app(client, admin_token, async_session, tmp_path, monkeypatch):
     monkeypatch.setattr("app.routes.service_accounts.SECRETS_DIR", tmp_path)
@@ -109,6 +127,27 @@ async def test_regenerate_secret_without_owner_uses_sa_id(client, admin_token, a
     response = await client.post(f"/api/service-accounts/{sa.id}/regenerate-secret", headers=get_auth_header(admin_token))
     assert response.status_code == 200
     assert response.json()["secrets_file"] == str(tmp_path / f"sa_sa_id{sa.id}.env")
+
+
+@pytest.mark.asyncio
+async def test_regenerate_secret_single_app_not_owned_uses_sa_id(client, admin_token, async_session, tmp_path, monkeypatch):
+    """Compte lié à une SEULE app dont il n'est pas propriétaire au sens de la
+    convention de nom : il n'occupe pas le nom canonique de cette app."""
+    monkeypatch.setattr("app.routes.service_accounts.SECRETS_DIR", tmp_path)
+    bal = Application(name="Facturation Pro", slug="facturation-pro", api_url="http://localhost:8000")
+    sa = ServiceAccount(name="SA - Libre", client_id="sa_libre000000000000000000001",
+                        client_secret_hash="x", is_active=True)
+    sa.applications.append(bal)                    # lié à une seule app, propriétaire d'aucune
+    async_session.add_all([bal, sa])
+    await async_session.commit()
+
+    response = await client.post(f"/api/service-accounts/{sa.id}/regenerate-secret", headers=get_auth_header(admin_token))
+
+    assert response.status_code == 200
+    assert response.json()["secrets_file"] == str(tmp_path / f"sa_sa_id{sa.id}.env")
+    # Ce fichier existe, et lui seul : `sa_facturation-pro.env` n'est pas créé
+    # (le trousseau JWT de test est semé ailleurs dans tmp_path, hors `.env`)
+    assert sorted(p.name for p in tmp_path.glob("*.env")) == [f"sa_sa_id{sa.id}.env"]
 
 
 @pytest.mark.asyncio
