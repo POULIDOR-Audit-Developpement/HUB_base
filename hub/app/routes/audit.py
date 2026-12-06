@@ -95,7 +95,13 @@ async def log_action(
     if request:
         import time
         request_id = getattr(request.state, "request_id", None)
+        # En-tête X-Slug, tronqué à la taille de la colonne (50) : sous
+        # PostgreSQL, une valeur plus longue fait échouer l'écriture de la
+        # ligne d'audit. Même troncature que pour error_logs (_log_error_to_db,
+        # main.py) ; un en-tête absent ou vide garde sa valeur.
         source_app_slug = getattr(request.state, "source_app_slug", None)
+        if source_app_slug:
+            source_app_slug = source_app_slug[:50]
         request_method = request.method
         request_path = str(request.url.path)[:255]
         

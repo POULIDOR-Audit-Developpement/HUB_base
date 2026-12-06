@@ -420,3 +420,42 @@ class TestErrorEndpointsExposeActor:
         data = resp.json()
         assert data["service_account_id"] == service_account.id
         assert data["service_account_client_id"] == "sa_test123456789"
+
+
+# =============================================================================
+# 5. App source de la ligne d'audit : l'en-tête X-Slug tronqué à la colonne
+# =============================================================================
+
+
+class TestAuditLogSourceSlugTruncated:
+    """`AuditLog.source_app_slug` fait 50 caractères. Un en-tête X-Slug plus long
+    doit être tronqué, jamais faire perdre la ligne d'audit : sous PostgreSQL,
+    celle-ci refuserait de s'écrire — et avec elle la trace de l'échec de login.
+    La base de test (SQLite) n'applique pas la taille de colonne : sans
+    troncature, la ligne est écrite avec les 80 signes."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("slug, attendu", [
+        ("a" * 80, "a" * 50),             # plus long que la colonne : tronqué
+        ("a" * 50, "a" * 50),             # exactement la colonne : intact
+        ("from-header", "from-header"),   # plus court : intact
+        (None, None),                     # en-tête absent : NULL, inchangé
+    ], ids=["80-signes", "50-signes", "11-signes", "sans-en-tete"])
+    async def test_audit_log_source_slug_follows_column_size(
+        self, client: AsyncClient, async_session, slug: str, attendu: str
+    ):
+        headers = {"X-Slug": slug} if slug is not None else {}
+        resp = await client.post(
+            "/api/auth/token",
+            data={"grant_type": "password", "username": "ghostuser", "password": "whatever1"},
+            headers=headers,
+        )
+        assert resp.status_code == 401
+
+        entries = await _audit_entries(async_session, "login_failed")
+        assert len(entries) == 1, "la ligne d'audit doit être écrite"
+        assert entries[0].source_app_slug == attendu
+        # Le reste de la ligne d'audit est inchangé
+        assert entries[0].target == "ghostuser"
+        assert entries[0].details == "Utilisateur inconnu"
+        assert entries[0].response_status == 401
