@@ -16,17 +16,20 @@ minute : effacement des états résolus, boucle périodique et sa tâche.
 import asyncio
 import functools
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import m2m_heal
-from app.auth import get_password_hash
+from app.auth import create_access_token, get_password_hash
 from app.models import ApprovalStatus, Application, ErrorLog, M2MHealState, ServiceAccount, utcnow
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
@@ -68,12 +71,18 @@ async def guard_app(async_session) -> Application:
 
 async def _seed_guard_app(db) -> Application:
     """Sème l'app « guard-app » et son compte propriétaire « SA - Guard App », commités."""
+    return await _seed_owned_app(db, name="Guard App", slug="guard-app", client_id=OWNER_CLIENT_ID)
+
+
+async def _seed_owned_app(db, *, name: str, slug: str, client_id: str) -> Application:
+    """Sème une app approuvée et active et son compte propriétaire (convention de
+    nom : « SA - <nom de l'app> »), commités ; `last_used_at` antérieur à tout refus."""
     app = Application(
-        name="Guard App", slug="guard-app", api_url="http://localhost:8000",
+        name=name, slug=slug, api_url="http://localhost:8000",
         is_active=True, approval_status=ApprovalStatus.approved,
     )
     owner = ServiceAccount(
-        name="SA - Guard App", client_id=OWNER_CLIENT_ID,
+        name=f"SA - {name}", client_id=client_id,
         client_secret_hash=_owner_secret_hash(), is_active=True,
         last_used_at=utcnow() - timedelta(hours=1),
     )
@@ -95,13 +104,13 @@ def _owner(app: Application) -> ServiceAccount:
     return next(sa for sa in app.service_accounts if sa.name == "SA - Guard App")
 
 
-async def _refusals(db, count: int) -> M2MHealState:
+async def _refusals(db, count: int, slug: str = "guard-app") -> M2MHealState:
     """`count` refus « jeton absent » espacés de 15 s, commités ; rend la ligne d'état."""
     t0 = utcnow()
     for rank in range(count):
-        await m2m_heal.record_refusal(db, "guard-app", "10.42.0.1", now=t0 + timedelta(seconds=15 * rank))
+        await m2m_heal.record_refusal(db, slug, "10.42.0.1", now=t0 + timedelta(seconds=15 * rank))
     await db.commit()
-    return await m2m_heal.load_state(db, "guard-app")
+    return await m2m_heal.load_state(db, slug)
 
 
 async def _three_refusals(db) -> M2MHealState:
@@ -201,6 +210,44 @@ async def test_record_refusal_is_upsert(guard_app):
     async with async_session_maker() as reader:
         rows = list((await reader.execute(select(M2MHealState))).scalars().all())
     assert len(rows) == 1 and rows[0].refusals == 3
+
+
+class _PostgresCaptureDb:
+    """Session factice dont le bind se dit PostgreSQL : elle enregistre chaque
+    statement que `record_refusal` lui fait exécuter, sans toucher à une base.
+    La base de test est SQLite : la branche PostgreSQL ne s'y exécute jamais."""
+
+    def __init__(self):
+        self.statements: list = []
+        self._bind = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+    def get_bind(self):
+        return self._bind
+
+    async def execute(self, stmt):
+        self.statements.append(stmt)
+        return SimpleNamespace(scalar_one_or_none=lambda: None)
+
+
+async def test_record_refusal_upsert_shape_on_postgresql():
+    """Épingle la forme atomique de l'upsert TELLE QUE RENDUE pour PostgreSQL.
+    L'incrément est calculé PAR LA BASE, sur la valeur courante de la ligne :
+    `refusals = (m2m_heal_state.refusals + 1)` — en SQL réel le `1` est un
+    paramètre lié, d'où la lecture des paramètres compilés. `orphan_since` n'est
+    posé qu'à l'insertion (COALESCE). L'INSERT fournit toujours `refusals` et
+    `heal_times` : la table créée par create_all n'a pas leurs DEFAULT serveur."""
+    db = _PostgresCaptureDb()
+    await m2m_heal.record_refusal(db, "guard-app", "10.42.0.1", now=datetime(2026, 12, 6, 12, 0))
+    [upsert, _relecture] = db.statements
+
+    compiled = upsert.compile(dialect=postgresql.dialect())
+    sql = str(compiled)
+    assert compiled.params["refusals"] == 1 and compiled.params["heal_times"] == "[]"
+    assert "ON CONFLICT (app_slug) DO UPDATE" in sql
+    increment = re.search(r"refusals = \(m2m_heal_state\.refusals \+ %\((\w+)\)s\)", sql)
+    assert increment, sql
+    assert compiled.params[increment.group(1)] == 1
+    assert "orphan_since = coalesce(m2m_heal_state.orphan_since, excluded.orphan_since)" in sql
 
 
 async def test_record_refusal_normalizes_aware_datetime(async_session, guard_app):
@@ -471,10 +518,47 @@ async def test_gate_ignores_non_owner_token_refusal(client, async_session):
     assert await m2m_heal.load_state(async_session, "guard-app") is None
 
 
+@pytest.mark.parametrize("jeton", ["invalide", "expire"])
+@pytest.mark.asyncio
+async def test_gate_ignores_invalid_token_refusal(client, async_session, jeton):
+    """Garde : le refus « Token M2M invalide ou expiré » — jeton présent mais
+    invalide (helper `_service_account_from_m2m_token`, avant la porte) —
+    n'alimente pas l'état. La spec (§ 6.2) ne compte que les refus « jeton
+    absent » : un jeton reconnu, même périmé, n'atteste pas un secret perdu."""
+    await _seed_guard_app(async_session)
+    if jeton == "expire":
+        bearer, _, _ = create_access_token(OWNER_CLIENT_ID, apps={"guard-app": "owner"},
+                                           expires_delta=timedelta(seconds=-60), is_service_account=True)
+    else:
+        bearer = "ce-jeton-est-invalide"
+
+    with patch("app.routes.apps.is_docker_network_ip", return_value=True):
+        response = await client.post("/api/apps/register",
+                                     json={"slug": "guard-app", "api_port": 8080, "frontend_port": 3000},
+                                     headers={"Authorization": f"Bearer {bearer}"})
+
+    assert response.status_code == 401
+    # Le 401 du HELPER, pas celui de la porte (« jeton absent » ou « non propriétaire »)
+    assert response.json()["detail"] == "Token M2M invalide ou expiré"
+    assert await m2m_heal.load_state(async_session, "guard-app") is None
+
+
 async def test_declared_impasses_returns_minutes(async_session, settings, guard_app):
     await _three_refusals(async_session)
     minutes = await m2m_heal.declared_impasses(async_session, now=utcnow() + timedelta(minutes=12))
     assert set(minutes) == {"guard-app"} and 11.9 < minutes["guard-app"] < 12.1
+
+
+async def test_declared_impasses_ignores_existing_app_that_is_not_in_impasse(async_session, settings, guard_app):
+    """Le filtre « lignes dont l'impasse est déclarée » : une app qui existe
+    mais n'est pas en impasse (2 refus, sous le seuil de 3) est absente du
+    résultat — à côté d'une app déclarée, pour prouver que c'est le filtre qui
+    l'écarte et non un résultat vide."""
+    await _seed_owned_app(async_session, name="Quiet App", slug="quiet-app",
+                          client_id="sa_quiet0000000000000000000001")
+    await _refusals(async_session, 2, slug="quiet-app")
+    await _three_refusals(async_session)
+    assert set(await m2m_heal.declared_impasses(async_session)) == {"guard-app"}
 
 
 async def test_declared_impasses_ignores_rows_of_missing_apps(async_session):
