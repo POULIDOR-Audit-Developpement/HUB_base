@@ -161,6 +161,11 @@ _SETTINGS_FIELDS_TO_SNAPSHOT = (
     "oidc_backchannel_logout_enabled",
     "oidc_slo_enabled",
     "oidc_slo_iframe_timeout_ms",
+    # m2m_autoheal_* : mutés par les tests de la tâche périodique d'auto-réparation M2M
+    "m2m_autoheal_min_refusals",
+    "m2m_autoheal_liveness_s",
+    "m2m_autoheal_alert_after_s",
+    "m2m_autoheal_tick_s",
 )
 
 
