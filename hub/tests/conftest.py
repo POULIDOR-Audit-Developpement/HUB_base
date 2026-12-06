@@ -149,6 +149,30 @@ def _ws_volumes_neutralized(monkeypatch):
                         _no_leftover_volumes)
 
 
+@pytest.fixture(autouse=True)
+def _docker_daemon_unreachable(monkeypatch):
+    """Aucun test n'atteint le démon Docker réel : DOCKER_HOST vise un port fermé.
+
+    Incident du 06/12/2026 (serveur de production) : chaque suite complète
+    redémarrant `hub-wireguard`, le VPN de PRODUCTION. Huit suites ce jour-là =
+    huit redémarrages du conteneur ; idem les 3 et 4 décembre (autres sessions).
+    Cause : `tests/test_vpn.py::TestVpnToggle::test_toggle_enable` ne simule que
+    `_ensure_wireguard_container_running` ; `_regenerate_and_sync()` appelle alors
+    le VRAI démon — `docker.from_env()` dans `routes/vpn.py` :
+    `_docker_exec("hub-wireguard", ["wg", "show", "wg0", "listen-port"])`, puis
+    `_restart_wireguard_interface()` → `_docker_restart("hub-wireguard")` — par le
+    socket Unix de l'hôte comme par le proxy de socket d'une pile de test.
+
+    `tcp://127.0.0.1:1` (port fermé) : refus de connexion immédiat. La variable
+    est posée pour CHAQUE test : `docker.from_env()` la lit à chaque appel, aucun
+    test ne peut donc plus atteindre le démon réel, quel que soit l'environnement
+    qui lance la suite. Un test qui a besoin d'un démon le simule (convention des
+    fixtures `_health_checker_docker_neutralized` et voisines) ou pose son propre
+    `DOCKER_HOST` par-dessus.
+    """
+    monkeypatch.setenv("DOCKER_HOST", "tcp://127.0.0.1:1")
+
+
 # Champs Settings mutés par certains tests ; sauvegardés puis restaurés par la
 # fixture `settings`.
 _SETTINGS_FIELDS_TO_SNAPSHOT = (
