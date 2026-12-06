@@ -488,6 +488,19 @@ async def test_tick_keeps_state_when_owner_never_minted(async_session, guard_app
     assert (await m2m_heal.load_state(async_session, "guard-app")).refusals == 3
 
 
+async def test_tick_keeps_state_when_owner_sa_is_missing(async_session, guard_app):
+    """App existante sans compte propriétaire (renommé : plus aucun compte lié ne
+    répond à la convention de nom) : on ne peut plus dire si un jeton l'a délivré,
+    la ligne d'état est conservée — elle n'est effacée que sur résolution avérée
+    ou app supprimée."""
+    app = await m2m_heal.load_app_with_sas(async_session, "guard-app")
+    _owner(app).name = "SA - Autre"
+    await async_session.commit()
+    await _three_refusals(async_session)
+    assert await m2m_heal.run_tick(async_session) == []
+    assert (await m2m_heal.load_state(async_session, "guard-app")).refusals == 3
+
+
 async def test_tick_commits_the_rows_it_clears(async_session, guard_app):
     """Le tick est l'unité de travail : la boucle ferme sa session juste après
     lui, un effacement non commité serait perdu — et l'alerte jamais ré-armée.
