@@ -150,6 +150,19 @@ def test_app_offline_below_threshold_does_not_arm():
     assert "app_offline:mon-app" not in state
 
 
+def test_app_offline_exactly_at_threshold_stays_silent():
+    """Seuil strict (`<=`, comme `test_bruteforce_at_threshold_silent`) : une app
+    EXACTEMENT à `app_offline_min` (5 min) ne sonne pas et ne s'arme pas. Aucun
+    autre test ne place une app au seuil exact : un seuil devenu non strict
+    passerait sinon inaperçu."""
+    state = {}
+    alerts = evaluate_alerts(
+        _metrics(apps_offline_min={"mon-app": 5}), THRESHOLDS, state, NOW
+    )
+    assert alerts == []
+    assert state == {}
+
+
 # =============================================================================
 # IMPASSE D'IDENTIFIANTS M2M — famille m2m_orphan_credentials:<slug> (spec
 # 2026-12-06, § 6.7) : même transition qu'app_offline. La métrique
