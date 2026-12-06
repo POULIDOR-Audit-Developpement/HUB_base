@@ -1625,10 +1625,15 @@ async def register_app(
                 f"🚫 Ré-inscription de '{app_data.slug}' refusée depuis {client_ip} ({raison}) : "
                 f"token M2M du propriétaire requis"
             )
-            raise HTTPException(
+            exc = HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Token M2M requis pour réinscrire cette application",
             )
+            # L'app visée est connue ici, pas forcément côté appelant (en-tête
+            # X-Slug absent ou divergent) : le handler global journalise ce slug
+            # dans error_logs (cf. _log_error_to_db dans main.py).
+            exc.source_app_slug = app_data.slug
+            raise exc
         # Application existante - vérifier si on doit la remplacer ou mettre à jour
         if settings.force_replace_app:
             logger.info(f"🔄 Remplacement automatique de l'application '{app_data.slug}' (FORCE_REPLACE_APP=true)")

@@ -753,7 +753,8 @@ async def _log_error_to_db(
     error_type: str,
     error_message: str,
     stack: str = None,
-    attempted_client_id: str = None
+    attempted_client_id: str = None,
+    source_app_slug: str = None
 ):
     """
     Fonction helper pour logger une erreur dans la table error_logs.
@@ -761,7 +762,13 @@ async def _log_error_to_db(
     """
     try:
         request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
-        source_app_slug = getattr(request.state, "source_app_slug", None)
+        # App source : le slug rattaché à l'exception là où l'app visée est
+        # connue (ex. porte de ré-inscription) prime sur l'en-tête X-Slug,
+        # tronqué à la taille de la colonne par sécurité.
+        source_app_slug = (
+            source_app_slug[:50] if source_app_slug
+            else getattr(request.state, "source_app_slug", None)
+        )
 
         # Import local (pattern des tâches) : respecte le patch test de
         # app.database.async_session_maker au lieu de la liaison module-level.
@@ -831,9 +838,11 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
             # client_id tenté à leur HTTPException (jamais le client_secret) —
             # cf. incident 09/11/2026 (SA désactivé martelé en 403, non identifiable).
             attempted_client_id = getattr(exc, "attempted_client_id", None)
+            source_app_slug = getattr(exc, "source_app_slug", None)
             await _log_error_to_db(
                 request, error_code, error_type, error_message,
-                attempted_client_id=attempted_client_id
+                attempted_client_id=attempted_client_id,
+                source_app_slug=source_app_slug
             )
     
     return JSONResponse(
