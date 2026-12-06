@@ -44,6 +44,10 @@ def test_save_overwrites_same_account_file(tmp_path, monkeypatch):
     save_service_account_credentials("doc-ia", "sa_moi", "ancien")
     path = save_service_account_credentials("doc-ia", "sa_moi", "nouveau")
     assert path == str(tmp_path / "sa_doc-ia.env")
+    # La cible est bien réécrite : elle porte le secret de la seconde écriture
+    content = (tmp_path / "sa_doc-ia.env").read_text()
+    written = re.search(r"^CLIENT_SECRET=(.+)$", content, re.M).group(1).strip()
+    assert decrypt_secret(written) == "nouveau"
 
 
 @pytest.mark.parametrize(
@@ -74,7 +78,9 @@ def test_save_derivation_warns_without_logging_secret(tmp_path, monkeypatch, cap
     monkeypatch.setattr("app.routes.service_accounts.SECRETS_DIR", tmp_path)
     (tmp_path / "sa_doc-ia.env").write_text("CLIENT_ID=sa_autre\n")
 
-    with caplog.at_level(logging.WARNING, logger="app.routes.service_accounts"):
+    # Tout le journal du module, à partir de DEBUG : l'absence du secret est
+    # prouvée pour chaque enregistrement, pas seulement pour les avertissements
+    with caplog.at_level(logging.DEBUG, logger="app.routes.service_accounts"):
         path = save_service_account_credentials("doc-ia", "sa_moi", "le-secret")
 
     assert path == str(tmp_path / "sa_cid_sa_moi.env")
@@ -168,3 +174,20 @@ async def test_regenerate_secret_keeps_file_of_another_account(client, admin_tok
     assert response.status_code == 200
     assert response.json()["secrets_file"] == str(tmp_path / "sa_cid_sa_bal00000000000000000000001.env")
     assert (tmp_path / "sa_facturation-pro.env").read_text() == "CLIENT_ID=sa_autre\n"
+
+
+@pytest.mark.asyncio
+async def test_regenerate_secret_without_app_writes_no_file(client, admin_token, async_session, tmp_path, monkeypatch):
+    """Comportement délibéré : un compte sans application liée n'a pas de fichier
+    de secrets — `secrets_file` null, rien d'écrit."""
+    monkeypatch.setattr("app.routes.service_accounts.SECRETS_DIR", tmp_path)
+    sa = ServiceAccount(name="SA - Sans App", client_id="sa_sansapp00000000000000000001",
+                        client_secret_hash="x", is_active=True)
+    async_session.add(sa)
+    await async_session.commit()
+
+    response = await client.post(f"/api/service-accounts/{sa.id}/regenerate-secret", headers=get_auth_header(admin_token))
+
+    assert response.status_code == 200
+    assert response.json()["secrets_file"] is None
+    assert not list(tmp_path.glob("*.env"))
