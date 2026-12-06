@@ -233,8 +233,9 @@ async def test_record_refusal_upsert_shape_on_postgresql():
     """Épingle la forme atomique de l'upsert TELLE QUE RENDUE pour PostgreSQL.
     L'incrément est calculé PAR LA BASE, sur la valeur courante de la ligne :
     `refusals = (m2m_heal_state.refusals + 1)` — en SQL réel le `1` est un
-    paramètre lié, d'où la lecture des paramètres compilés. `orphan_since` n'est
-    posé qu'à l'insertion (COALESCE). L'INSERT fournit toujours `refusals` et
+    paramètre lié, d'où la lecture des paramètres compilés ; il peut porter un
+    cast de type SQL selon la version de SQLAlchemy. `orphan_since` n'est posé
+    qu'à l'insertion (COALESCE). L'INSERT fournit toujours `refusals` et
     `heal_times` : la table créée par create_all n'a pas leurs DEFAULT serveur."""
     db = _PostgresCaptureDb()
     await m2m_heal.record_refusal(db, "guard-app", "10.42.0.1", now=datetime(2026, 12, 6, 12, 0))
@@ -244,7 +245,13 @@ async def test_record_refusal_upsert_shape_on_postgresql():
     sql = str(compiled)
     assert compiled.params["refusals"] == 1 and compiled.params["heal_times"] == "[]"
     assert "ON CONFLICT (app_slug) DO UPDATE" in sql
-    increment = re.search(r"refusals = \(m2m_heal_state\.refusals \+ %\((\w+)\)s\)", sql)
+    # Le paramètre lié est rendu avec ou sans cast de type SQL selon la version
+    # de SQLAlchemy : `%(refusals_1)s` (2.0), `%(refusals_1)s::INTEGER` (2.1, en
+    # production comme dans l'image de test).
+    increment = re.search(
+        r"refusals = \(m2m_heal_state\.refusals \+ %\((\w+)\)s(?:::[A-Za-z_][\w. ]*(?:\([^()]*\))?)?\)",
+        sql,
+    )
     assert increment, sql
     assert compiled.params[increment.group(1)] == 1
     assert "orphan_since = coalesce(m2m_heal_state.orphan_since, excluded.orphan_since)" in sql
