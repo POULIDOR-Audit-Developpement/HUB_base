@@ -677,6 +677,38 @@ async def test_tick_commits_the_rows_it_clears(async_session, guard_app):
     assert not async_session.in_transaction(), "le tick doit committer ses effacements"
 
 
+async def test_tick_logs_each_cleared_row_with_its_reason(async_session, guard_app, caplog):
+    """Chaque ligne effacée laisse une trace dans le journal — le slug et son
+    motif : « jeton émis par le compte propriétaire » ou « application supprimée ».
+    Sans elle, la résolution d'une impasse n'est observable qu'en base. Ni secret
+    ni IP (l'adresse du dernier refus ne figure pas dans le journal) ; une ligne
+    conservée ne produit rien."""
+    await _seed_owned_app(async_session, name="Gone App", slug="gone-app",
+                          client_id="sa_gone0000000000000000000001")
+    await _refusals(async_session, 2, slug="gone-app")
+    await _seed_owned_app(async_session, name="Quiet App", slug="quiet-app",
+                          client_id="sa_quiet0000000000000000000001")
+    await _refusals(async_session, 2, slug="quiet-app")
+    await _three_refusals(async_session)
+    await _owner_last_used(async_session, utcnow() + timedelta(seconds=60))
+    gone = await m2m_heal.load_app_with_sas(async_session, "gone-app")
+    await async_session.delete(gone)
+    await async_session.commit()
+
+    with caplog.at_level(logging.INFO, logger="app.m2m_heal"):
+        assert await m2m_heal.run_tick(async_session) == ["gone-app", "guard-app"]
+
+    assert await m2m_heal.load_state(async_session, "quiet-app") is not None
+    traces = [r.getMessage() for r in caplog.records
+              if r.name == "app.m2m_heal" and r.levelno == logging.INFO]
+    assert len(traces) == 2, "une ligne de journal par ligne d'état effacée"
+    assert any("'guard-app'" in t and "jeton émis par le compte propriétaire" in t for t in traces), traces
+    assert any("'gone-app'" in t and "application supprimée" in t for t in traces), traces
+    assert not any("quiet-app" in t for t in traces), "une ligne conservée ne se journalise pas"
+    messages = [r.getMessage() for r in caplog.records]
+    assert not any("10.42.0.1" in m or "guard-secret" in m for m in messages), "ni IP ni secret dans le journal"
+
+
 def _cancel_tick_after(monkeypatch, calls: int) -> list:
     """Remplace `asyncio.sleep` : n'attend pas, note chaque délai demandé et
     lève `CancelledError` — l'annulation du lifespan — au `calls`-ième appel."""

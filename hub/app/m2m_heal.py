@@ -10,7 +10,8 @@ pure, lit la ligne d'état et l'app (ses comptes de service chargés) ;
 ne commite : la porte ou l'appelant en décide.
 
 Tick : `run_tick` efface les lignes d'état résolues ou sans app, et commite
-ses effacements ; `periodic_m2m_heal_tick` l'exécute toutes les
+ses effacements — chacun journalisé avec son motif ;
+`periodic_m2m_heal_tick` l'exécute toutes les
 `m2m_autoheal_tick_s` secondes, chaque tour dans une session neuve. Aucune
 réparation dans cette livraison.
 """
@@ -227,11 +228,16 @@ async def run_tick(db: AsyncSession, *, now: datetime | None = None) -> list[str
     `now` est l'instant d'évaluation, sur l'horloge du Hub. Il n'entre pas dans
     la résolution, qui ne dépend que de `last_used_at` et d'`orphan_since` ; les
     réparations et leurs garde-fous de cadence le liront (§ 6.3, § 6.4).
+
+    Chaque ligne effacée est journalisée avec son motif (slug et motif seulement :
+    aucun secret, aucune IP) — sans cela, la résolution d'une impasse n'est
+    observable qu'en base.
     """
     states = (
         await db.execute(select(M2MHealState).order_by(M2MHealState.app_slug))
     ).scalars().all()
     cleared: list[str] = []
+    reasons: list[str] = []
     for state in states:
         slug = state.app_slug
         app = await load_app_with_sas(db, slug)
@@ -239,10 +245,18 @@ async def run_tick(db: AsyncSession, *, now: datetime | None = None) -> list[str
             owner_sa = _owner_sa(app)
             if owner_sa is None or not _sa_in_use(state, owner_sa):
                 continue
+            reason = "jeton émis par le compte propriétaire"
+        else:
+            reason = "application supprimée"
         await clear_state(db, slug)
         cleared.append(slug)
+        reasons.append(reason)
     if cleared:
         await db.commit()
+    # Journalisé APRÈS le commit : un effacement qui ne tient pas en base n'a
+    # pas eu lieu (un commit en échec remonte à la boucle, en avertissement).
+    for slug, reason in zip(cleared, reasons):
+        logger.info(f"🧹 État d'impasse M2M effacé pour '{slug}' ({reason})")
     return cleared
 
 
