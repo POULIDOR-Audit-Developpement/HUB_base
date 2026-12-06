@@ -543,12 +543,15 @@ def test_thresholds_from_settings_exposes_brute_force():
 
 
 def test_thresholds_from_settings_exposes_m2m_orphan_delay(settings):
-    """Le délai d'alerte de l'impasse M2M vient de M2M_AUTOHEAL_ALERT_AFTER_S
-    (secondes), défaut 600 — jamais codé dans l'évaluation."""
+    """Le délai d'alerte de l'impasse M2M est un MAPPING réglage → seuil :
+    `thresholds_from_settings` rend `m2m_autoheal_alert_after_s` tel quel — jamais
+    une valeur codée, jamais un autre réglage. Le réglage est posé explicitement à
+    une valeur non ambiguë : le test ne dépend ni de la valeur par défaut ni de
+    l'environnement (un déploiement qui personnalise M2M_AUTOHEAL_ALERT_AFTER_S le
+    faisait échouer). La fixture `settings` restaure le champ."""
     from app.alert_checker import thresholds_from_settings
-    assert thresholds_from_settings()["m2m_orphan_alert_after_s"] == 600
-    settings.m2m_autoheal_alert_after_s = 1200
-    assert thresholds_from_settings()["m2m_orphan_alert_after_s"] == 1200
+    settings.m2m_autoheal_alert_after_s = 1234
+    assert thresholds_from_settings()["m2m_orphan_alert_after_s"] == 1234
 
 
 def test_bruteforce_login_alert_urgent():
