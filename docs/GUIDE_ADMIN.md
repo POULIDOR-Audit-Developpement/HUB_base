@@ -84,10 +84,23 @@ d'une ré-inscription refusée. Si les refus se répètent sans que l'app retrou
 ses identifiants, le Hub peut déclarer une impasse (à partir de
 `M2M_AUTOHEAL_MIN_REFUSALS=3` refus). Une impasse non résolue 10 minutes après le
 premier refus (`M2M_AUTOHEAL_ALERT_AFTER_S=600`) déclenche l'alerte
-**« Identifiants M2M orphelins »** (priorité Warning, une par app), à traiter
-par la régénération ci-dessus. L'alerte n'est émise qu'une fois par impasse,
-sans notification de résolution ; elle peut re-sonner après un redémarrage du
-Hub ou pour une nouvelle impasse.
+**« Identifiants M2M orphelins »** (priorité Warning, une par app). L'alerte n'est
+émise qu'une fois par impasse, sans notification de résolution ; elle peut
+re-sonner après un redémarrage du Hub ou pour une nouvelle impasse. Les
+applications distantes et les ateliers (`{slug}-ws`) ne déclenchent pas cette
+alerte : seule une app approuvée, ni distante ni atelier, peut être déclarée en
+impasse.
+
+**Vérifier d'abord l'échec au jeton** : l'alerte ne suffit pas à elle seule à
+imposer la régénération. Dans **Audit & Suivi**, onglet **Erreurs**, filtrer le
+chemin `/api/auth/token` : la colonne **Utilisateur** y indique l'identifiant
+tenté (badge « M2M tenté »). L'impasse n'est avérée que si le compte de service
+propriétaire de l'app échoue bien à obtenir un jeton — c'est alors, et seulement
+alors, que la régénération ci-dessus s'impose. Un jeton M2M vit 60 minutes par
+défaut (`M2M_ACCESS_TOKEN_EXPIRE_MINUTES`) : une app saine peut donc paraître
+orpheline jusqu'à une heure si un tiers envoie des ré-inscriptions sans jeton
+pour son slug (stack doublon, conteneur quelconque du réseau) — et régénérer son
+secret casserait une app saine.
 
 **Cas des ateliers** (`{slug}-ws`) : si la fiche Hub d'un atelier est devenue
 fantôme (fiche restée en place après un teardown raté, atelier recréé sans

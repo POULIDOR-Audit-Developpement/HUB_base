@@ -288,10 +288,11 @@ def evaluate_alerts(
             silent_when=lambda minutes: minutes * 60 <= thresholds.get("m2m_orphan_alert_after_s", 600),
             priority="warning",
             title=lambda slug, minutes: f"🔑 Identifiants M2M orphelins : {slug}",
-            # Pas de régénération à l'aveugle : le jeton M2M vit 60 minutes, une
-            # app saine qui n'en a pas émis depuis orphan_since paraît orpheline
-            # si un tiers envoie des ré-inscriptions sans jeton pour son slug —
-            # et régénérer son secret casserait une app saine.
+            # Pas de régénération à l'aveugle : le jeton M2M vit 60 minutes par
+            # défaut (M2M_ACCESS_TOKEN_EXPIRE_MINUTES), une app saine qui n'en a
+            # pas émis depuis orphan_since paraît orpheline si un tiers envoie
+            # des ré-inscriptions sans jeton pour son slug — et régénérer son
+            # secret casserait une app saine.
             body=lambda slug, minutes: (
                 f"L'app {slug} est refusée à sa ré-inscription depuis ~{int(minutes)} min "
                 f"sans que son compte de service propriétaire n'ait émis de jeton. "

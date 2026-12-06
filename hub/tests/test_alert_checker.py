@@ -225,9 +225,9 @@ def test_m2m_orphan_alert_is_actionable_warning():
 
 def test_m2m_orphan_alert_says_to_check_the_token_failure_first():
     """L'alerte ne fait pas régénérer le secret à l'aveugle. Un jeton M2M vit
-    60 minutes : une app saine qui n'en a pas émis depuis `orphan_since` paraît
-    orpheline si un tiers envoie des ré-inscriptions sans jeton pour son slug —
-    et régénérer son secret casserait une app saine. Le corps dit donc de
+    60 minutes par défaut : une app saine qui n'en a pas émis depuis `orphan_since`
+    paraît orpheline si un tiers envoie des ré-inscriptions sans jeton pour son
+    slug — et régénérer son secret casserait une app saine. Le corps dit donc de
     VÉRIFIER D'ABORD l'échec au jeton du compte propriétaire (Audit, erreurs de
     /api/auth/token, identifiant tenté), la régénération venant après."""
     alerts = evaluate_alerts(_metrics(m2m_orphan={"app-a": 11.0}), THRESHOLDS, {}, NOW)
