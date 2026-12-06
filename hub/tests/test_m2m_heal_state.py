@@ -431,6 +431,33 @@ async def test_tick_deletes_rows_of_deleted_apps(async_session, guard_app):
     assert await m2m_heal.load_state(async_session, "guard-app") is None
 
 
+# ----- Tâche du tick : start_m2m_heal_task / stop_m2m_heal_task -----
+# `stop_m2m_heal_task()` conserve la référence de la tâche annulée. La fixture
+# autouse ci-dessous remet donc le module au repos autour de CHAQUE test de ce
+# fichier : son résultat ne dépend ni de l'ordre d'exécution ni du worker xdist
+# sur lequel il tombe.
+
+async def _reset_m2m_heal_task():
+    """Remet le module du tick au repos : annule et attend toute tâche vivante
+    — aucune ne survit au test, la boucle d'événements est de portée session —
+    puis remet la référence `m2m_heal._task` à `None`."""
+    task, m2m_heal._task = m2m_heal._task, None
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+@pytest.fixture(autouse=True)
+async def _isolated_m2m_heal_task():
+    """Isole l'état du module du tick, test par test, dans les deux sens."""
+    await _reset_m2m_heal_task()
+    yield
+    await _reset_m2m_heal_task()
+
+
 @pytest.mark.asyncio
 async def test_start_task_disabled_when_interval_is_zero(settings):
     settings.m2m_autoheal_tick_s = 0
@@ -527,13 +554,15 @@ async def test_periodic_tick_warns_then_slows_down_on_error(monkeypatch, setting
 @pytest.mark.asyncio
 async def test_start_task_disabled_returns_nothing(settings):
     """Tick désactivé : aucune tâche à annuler à l'extinction — un démarrage ne
-    crée rien et `stop_m2m_heal_task()` est sans effet. La référence du module
-    (une tâche déjà terminée d'un test précédent, ou `None`) reste telle quelle."""
+    crée rien et `stop_m2m_heal_task()` est sans effet, même sur la référence à
+    une tâche déjà terminée qu'on aurait laissée dans le module."""
+    finished = asyncio.get_running_loop().create_task(asyncio.sleep(0))
+    await finished
+    m2m_heal._task = finished
     settings.m2m_autoheal_tick_s = 0
-    before = m2m_heal._task
     assert m2m_heal.start_m2m_heal_task() is None
     m2m_heal.stop_m2m_heal_task()
-    assert m2m_heal._task is before
+    assert m2m_heal._task is finished
 
 
 @pytest.mark.asyncio
