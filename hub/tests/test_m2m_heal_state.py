@@ -2,19 +2,28 @@
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 """
-Table m2m_heal_state — état persistant des impasses M2M (spec 2026-12-06, § 6.2).
+État persistant des impasses M2M (spec 2026-12-06, § 6.2) : table
+`m2m_heal_state` et module `app/m2m_heal.py`.
 
 Une ligne par app : compteur de refus « jeton absent » de la porte de
 ré-inscription, horodatages de l'impasse et des réparations. Gardes sur la
 migration 073 (idempotente, clé étrangère avec cascade, aucun point-virgule
-en commentaire) et aller-retour en base du modèle.
+en commentaire), aller-retour en base du modèle, alimentation au refus (upsert,
+`orphan_since` posé une seule fois, horodatages « aware » normalisés),
+évaluation pure de l'impasse et branchement dans la porte.
 """
+import functools
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from httpx import AsyncClient
 from sqlalchemy import select
 
-from app.models import Application, M2MHealState
+from app import m2m_heal
+from app.auth import get_password_hash
+from app.models import ApprovalStatus, Application, M2MHealState, ServiceAccount, utcnow
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 
@@ -33,3 +42,360 @@ async def test_state_row_round_trips(async_session):
     await async_session.commit()
     row = (await async_session.execute(select(M2MHealState))).scalar_one()
     assert (row.refusals, row.heal_times, row.last_error) == (3, "[]", "push_denied")
+
+
+# ===== Alimentation au refus et évaluation (app/m2m_heal.py) =====
+
+OWNER_CLIENT_ID = "sa_guard000000000000000000001"
+
+
+@functools.cache
+def _owner_secret_hash() -> str:
+    """Hachage du secret du compte propriétaire, calculé une seule fois (bcrypt : ~250 ms)."""
+    return get_password_hash("guard-secret")
+
+
+@pytest.fixture
+async def guard_app(async_session) -> Application:
+    """App « guard-app » approuvée et active, compte « SA - Guard App » actif et
+    lié, `last_used_at` antérieur à `orphan_since` (à tout refus du test)."""
+    return await _seed_guard_app(async_session)
+
+
+async def _seed_guard_app(db) -> Application:
+    """Sème l'app « guard-app » et son compte propriétaire « SA - Guard App », commités."""
+    app = Application(
+        name="Guard App", slug="guard-app", api_url="http://localhost:8000",
+        is_active=True, approval_status=ApprovalStatus.approved,
+    )
+    owner = ServiceAccount(
+        name="SA - Guard App", client_id=OWNER_CLIENT_ID,
+        client_secret_hash=_owner_secret_hash(), is_active=True,
+        last_used_at=utcnow() - timedelta(hours=1),
+    )
+    owner.applications.append(app)
+    db.add(owner)
+    await db.commit()
+    return app
+
+
+async def _owner_last_used(db, at) -> None:
+    """Date du dernier jeton émis par le compte propriétaire (`None` : jamais utilisé)."""
+    result = await db.execute(select(ServiceAccount).where(ServiceAccount.client_id == OWNER_CLIENT_ID))
+    result.scalar_one().last_used_at = at
+    await db.commit()
+
+
+def _owner(app: Application) -> ServiceAccount:
+    """Le compte propriétaire de l'app parmi ses comptes liés (nom canonique)."""
+    return next(sa for sa in app.service_accounts if sa.name == "SA - Guard App")
+
+
+async def _refusals(db, count: int) -> M2MHealState:
+    """`count` refus « jeton absent » espacés de 15 s, commités ; rend la ligne d'état."""
+    t0 = utcnow()
+    for rank in range(count):
+        await m2m_heal.record_refusal(db, "guard-app", "10.42.0.1", now=t0 + timedelta(seconds=15 * rank))
+    await db.commit()
+    return await m2m_heal.load_state(db, "guard-app")
+
+
+async def _three_refusals(db) -> M2MHealState:
+    return await _refusals(db, 3)
+
+
+async def _assess(db, settings, mutate=None, refusals: int = 3) -> m2m_heal.ImpasseVerdict:
+    """Squelette des cas de non-déclaration : refus, mutation, évaluation.
+
+    `mutate(app, state, now)` dénature la situation sur les objets chargés (en
+    mémoire, sans commit : l'évaluation est pure) ; elle peut aussi renvoyer
+    l'heure d'évaluation à retenir — sinon `now` vaut l'instant du dernier refus.
+    """
+    state = await _refusals(db, refusals)
+    app = await m2m_heal.load_app_with_sas(db, "guard-app")
+    now = state.last_refusal_at
+    if mutate is not None:
+        now = mutate(app, state, now) or now
+    return m2m_heal.assess_impasse(state=state, app=app, now=now, settings=settings)
+
+
+def _owner_gone(app, state, now):
+    """Compte propriétaire renommé : plus aucun compte lié ne répond à la convention de nom."""
+    _owner(app).name = "SA - Autre"
+
+
+def _owner_inactive(app, state, now):
+    _owner(app).is_active = False
+
+
+def _app_not_approved(app, state, now):
+    app.approval_status = ApprovalStatus.pending
+
+
+def _app_workshop(app, state, now):
+    app.is_workshop = True
+
+
+def _app_remote(app, state, now):
+    app.is_remote = True
+
+
+def _owner_in_use(app, state, now):
+    """Un jeton a été émis pour le compte propriétaire après `orphan_since`."""
+    _owner(app).last_used_at = state.orphan_since + timedelta(seconds=60)
+
+
+def _refusal_stale(app, state, now):
+    """Le dernier refus date de plus d'une heure (3 600 s de vivacité franchies)."""
+    return now + timedelta(seconds=3601)
+
+
+async def _mint(client: AsyncClient, client_id: str, client_secret: str) -> str:
+    """Jeton M2M (client_credentials) du compte — la CHAÎNE du jeton, pas la réponse :
+    un `Bearer <Response>` est refusé avant la porte (« jeton invalide ») et le
+    test de la porte passerait sans l'avoir exercée."""
+    mint = await client.post("/api/auth/token", data={
+        "grant_type": "client_credentials",
+        "client_id": client_id,
+        "client_secret": client_secret,
+    })
+    assert mint.status_code == 200, f"{mint.status_code}: {mint.text}"
+    return mint.json()["access_token"]
+
+
+async def test_record_refusal_counts_and_sets_orphan_once(async_session, guard_app):
+    t0 = utcnow()
+    await m2m_heal.record_refusal(async_session, "guard-app", "10.42.0.1", now=t0)
+    await m2m_heal.record_refusal(async_session, "guard-app", "10.42.0.1", now=t0 + timedelta(seconds=15))
+    await m2m_heal.record_refusal(async_session, "guard-app", "10.42.0.1", now=t0 + timedelta(seconds=30))
+    row = await m2m_heal.load_state(async_session, "guard-app")
+    assert row.refusals == 3
+    assert row.orphan_since == t0
+    assert row.last_refusal_at == t0 + timedelta(seconds=30)
+    assert row.last_refusal_ip == "10.42.0.1"
+
+
+async def test_record_refusal_refreshes_a_row_already_loaded(async_session, guard_app):
+    """L'upsert écrit par le Core : une ligne déjà chargée dans la session — et
+    que l'appelant référence encore — est relue, jamais rendue périmée."""
+    first = await m2m_heal.record_refusal(async_session, "guard-app", "10.42.0.1")
+    assert first.refusals == 1
+    assert (await m2m_heal.record_refusal(async_session, "guard-app", "10.42.0.1")).refusals == 2
+    assert first.refusals == 2, "la ligne référencée par l'appelant ne doit pas rester périmée"
+
+
+async def test_record_refusal_is_upsert(guard_app):
+    """Trois refus, chacun depuis une session neuve (identity map vide) et commité :
+    une seule ligne, compteur exact. La vraie concurrence ne se joue pas sur la
+    base de test (une seule connexion) : elle est garantie par l'upsert atomique."""
+    from app.database import async_session_maker  # local : la fabrique patchée, jamais la vraie
+
+    for _ in range(3):
+        async with async_session_maker() as writer:
+            await m2m_heal.record_refusal(writer, "guard-app", "10.42.0.1")
+            await writer.commit()
+    async with async_session_maker() as reader:
+        rows = list((await reader.execute(select(M2MHealState))).scalars().all())
+    assert len(rows) == 1 and rows[0].refusals == 3
+
+
+async def test_record_refusal_normalizes_aware_datetime(async_session, guard_app):
+    aware = datetime(2026, 12, 6, 1, 0, tzinfo=timezone.utc)
+    await m2m_heal.record_refusal(async_session, "guard-app", "10.42.0.1", now=aware)
+    row = await m2m_heal.load_state(async_session, "guard-app")
+    assert row.orphan_since == datetime(2026, 12, 6, 1, 0) and row.orphan_since.tzinfo is None
+
+
+async def test_record_refusal_converts_non_utc_aware_datetime(async_session, guard_app):
+    """L'instant est converti en UTC, pas seulement dépouillé de son fuseau : la
+    base de test (SQLite) ignore un `tzinfo` sans échouer, un fuseau non UTC
+    est le seul cas qui distingue les deux."""
+    aware = datetime(2026, 12, 6, 3, 0, tzinfo=timezone(timedelta(hours=2)))
+    await m2m_heal.record_refusal(async_session, "guard-app", "10.42.0.1", now=aware)
+    row = await m2m_heal.load_state(async_session, "guard-app")
+    assert row.orphan_since == datetime(2026, 12, 6, 1, 0)
+
+
+async def test_impasse_declared_after_three_refusals(async_session, settings, guard_app):
+    state = await _three_refusals(async_session)
+    app = await m2m_heal.load_app_with_sas(async_session, "guard-app")
+    verdict = m2m_heal.assess_impasse(state=state, app=app, now=utcnow(), settings=settings)
+    assert verdict.declared is True and verdict.reason is None
+    assert verdict.owner_sa.name == "SA - Guard App"
+
+
+async def test_impasse_declared_when_owner_never_minted(async_session, settings, guard_app):
+    """`last_used_at` nul (compte jamais utilisé) ne veut pas dire « compte en usage »."""
+    await _owner_last_used(async_session, None)
+    state = await _three_refusals(async_session)
+    app = await m2m_heal.load_app_with_sas(async_session, "guard-app")
+    verdict = m2m_heal.assess_impasse(state=state, app=app, now=utcnow(), settings=settings)
+    assert verdict.declared is True and verdict.reason is None
+
+
+async def test_impasse_thresholds_come_from_settings(async_session, settings, guard_app):
+    """Les seuils sont lus dans les réglages (`M2M_AUTOHEAL_MIN_REFUSALS`,
+    `M2M_AUTOHEAL_LIVENESS_S`), jamais codés dans l'évaluation."""
+    state = await _three_refusals(async_session)
+    app = await m2m_heal.load_app_with_sas(async_session, "guard-app")
+
+    def assess():
+        now = state.last_refusal_at + timedelta(seconds=61)
+        return m2m_heal.assess_impasse(state=state, app=app, now=now, settings=settings)
+
+    assert assess().declared is True
+    settings.m2m_autoheal_min_refusals = 4
+    assert assess().reason == "below_min_refusals"
+    settings.m2m_autoheal_min_refusals = 3
+    settings.m2m_autoheal_liveness_s = 60
+    assert assess().reason == "not_live"
+
+
+async def test_impasse_reason_below_min_refusals(async_session, settings, guard_app):
+    verdict = await _assess(async_session, settings, refusals=2)
+    assert verdict.declared is False and verdict.reason == "below_min_refusals"
+
+
+async def test_impasse_reason_not_live(async_session, settings, guard_app):
+    verdict = await _assess(async_session, settings, _refusal_stale)
+    assert verdict.declared is False and verdict.reason == "not_live"
+
+
+async def test_impasse_reason_owner_sa_missing(async_session, settings, guard_app):
+    verdict = await _assess(async_session, settings, _owner_gone)
+    assert verdict.declared is False and verdict.reason == "owner_sa_missing"
+
+
+async def test_impasse_reason_owner_sa_inactive(async_session, settings, guard_app):
+    verdict = await _assess(async_session, settings, _owner_inactive)
+    assert verdict.declared is False and verdict.reason == "owner_sa_inactive"
+
+
+async def test_impasse_reason_app_not_approved(async_session, settings, guard_app):
+    verdict = await _assess(async_session, settings, _app_not_approved)
+    assert verdict.declared is False and verdict.reason == "app_not_approved"
+
+
+async def test_impasse_reason_workshop(async_session, settings, guard_app):
+    verdict = await _assess(async_session, settings, _app_workshop)
+    assert verdict.declared is False and verdict.reason == "workshop"
+
+
+async def test_impasse_reason_remote(async_session, settings, guard_app):
+    verdict = await _assess(async_session, settings, _app_remote)
+    assert verdict.declared is False and verdict.reason == "remote"
+
+
+async def test_impasse_reason_sa_in_use(async_session, settings, guard_app):
+    verdict = await _assess(async_session, settings, _owner_in_use)
+    assert verdict.declared is False and verdict.reason == "sa_in_use"
+
+
+async def test_impasse_reason_is_the_first_unmet_condition(async_session, settings, guard_app):
+    """Tout défaille à la fois, puis chaque condition se rétablit à son tour : la
+    raison est la PREMIÈRE condition non remplie, dans l'ordre du brief."""
+    state = await _refusals(async_session, 2)
+    app = await m2m_heal.load_app_with_sas(async_session, "guard-app")
+    owner = _owner(app)
+    owner.name = "SA - Autre"
+    owner.is_active = False
+    owner.last_used_at = state.orphan_since + timedelta(seconds=60)
+    app.approval_status = ApprovalStatus.pending
+    app.is_workshop = True
+    app.is_remote = True
+
+    def reason():
+        return m2m_heal.assess_impasse(state=state, app=app, now=now, settings=settings).reason
+
+    now = state.last_refusal_at + timedelta(seconds=3601)
+    assert reason() == "below_min_refusals"
+    state.refusals = 3
+    assert reason() == "not_live"
+    now = state.last_refusal_at
+    assert reason() == "owner_sa_missing"
+    owner.name = "SA - Guard App"
+    assert reason() == "owner_sa_inactive"
+    owner.is_active = True
+    assert reason() == "app_not_approved"
+    app.approval_status = ApprovalStatus.approved
+    assert reason() == "workshop"
+    app.is_workshop = False
+    assert reason() == "remote"
+    app.is_remote = False
+    assert reason() == "sa_in_use"
+    owner.last_used_at = None
+    assert reason() is None
+
+
+async def test_sparse_refusals_stay_declared(async_session, settings, guard_app):
+    t0 = utcnow()
+    for offset in (0, 1800, 3600):
+        await m2m_heal.record_refusal(async_session, "guard-app", "10.42.0.1", now=t0 + timedelta(seconds=offset))
+    app = await m2m_heal.load_app_with_sas(async_session, "guard-app")
+    state = await m2m_heal.load_state(async_session, "guard-app")
+    verdict = m2m_heal.assess_impasse(state=state, app=app, now=t0 + timedelta(seconds=3660), settings=settings)
+    assert verdict.declared is True, "des refus espacés de 30 min doivent encore déclarer l'impasse"
+
+
+async def test_state_survives_new_session(async_session, guard_app):
+    from app.database import async_session_maker  # local : la fabrique patchée, jamais la vraie
+
+    await _three_refusals(async_session)
+    async with async_session_maker() as other:
+        assert (await m2m_heal.load_state(other, "guard-app")).refusals == 3
+
+
+async def test_clear_state_removes_row_and_reports(async_session, guard_app):
+    await _three_refusals(async_session)
+    assert await m2m_heal.clear_state(async_session, "guard-app") is True
+    assert await m2m_heal.load_state(async_session, "guard-app") is None
+    assert await m2m_heal.clear_state(async_session, "guard-app") is False
+
+
+@pytest.mark.asyncio
+async def test_register_gate_records_refusal_and_commits(client, async_session):
+    from app.database import async_session_maker  # local : la fabrique patchée, jamais la vraie
+
+    await _seed_guard_app(async_session)
+    with patch("app.routes.apps.is_docker_network_ip", return_value=True):
+        response = await client.post("/api/apps/register",
+                                     json={"slug": "guard-app", "api_port": 8080, "frontend_port": 3000})
+    assert response.status_code == 401
+    # Base de test = une seule connexion (StaticPool) : une lecture « d'une autre
+    # session » y voit aussi ce qui n'est pas commité. La preuve du commit tient
+    # ici : la transaction ouverte par la porte est fermée.
+    assert not async_session.in_transaction(), "la porte doit committer avant de lever le 401"
+    async with async_session_maker() as other:
+        assert (await m2m_heal.load_state(other, "guard-app")).refusals == 1
+
+
+@pytest.mark.asyncio
+async def test_gate_ignores_non_owner_token_refusal(client, async_session):
+    await _seed_guard_app(async_session)
+    deputy = ServiceAccount(name="SA - Deputy", client_id="sa_deputy0000000000000000000001",
+                            client_secret_hash=get_password_hash("deputy-secret"), is_active=True)
+    deputy.applications.append(await m2m_heal.load_app_with_sas(async_session, "guard-app"))
+    async_session.add(deputy)
+    await async_session.commit()
+    token = await _mint(client, deputy.client_id, "deputy-secret")      # POST /api/auth/token (client_credentials)
+    with patch("app.routes.apps.is_docker_network_ip", return_value=True):
+        response = await client.post("/api/apps/register",
+                                     json={"slug": "guard-app", "api_port": 8080, "frontend_port": 3000},
+                                     headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 401
+    # 401 de la PORTE (jeton valide, compte non propriétaire), pas celui du helper « jeton invalide »
+    assert response.json()["detail"] == "Token M2M requis pour réinscrire cette application"
+    assert await m2m_heal.load_state(async_session, "guard-app") is None
+
+
+async def test_declared_impasses_returns_minutes(async_session, settings, guard_app):
+    await _three_refusals(async_session)
+    minutes = await m2m_heal.declared_impasses(async_session, now=utcnow() + timedelta(minutes=12))
+    assert set(minutes) == {"guard-app"} and 11.9 < minutes["guard-app"] < 12.1
+
+
+async def test_declared_impasses_ignores_rows_of_missing_apps(async_session):
+    """Ligne d'état d'une app qui n'existe plus (la base de test n'applique pas
+    la clé étrangère) : ignorée, jamais comptée comme impasse."""
+    await _three_refusals(async_session)
+    assert await m2m_heal.declared_impasses(async_session) == {}
