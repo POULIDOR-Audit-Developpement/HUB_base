@@ -19,6 +19,7 @@ from app.routes.events import notify_event
 from app.routes.audit import log_action
 from app.m2m_scope import grant_shared_apps_to_sa
 from app.models import ServiceAccount, Application, utcnow
+from app.sa_owner import _resolve_sa_owner_app
 from app.schemas import (
     ServiceAccountCreate,
     ServiceAccountUpdate,
@@ -121,7 +122,29 @@ def delete_service_account_credentials(name: str) -> bool:
         return False
 
 
-def save_service_account_credentials(name: str, client_id: str, client_secret: str, app_slugs: list = None):
+def _stored_client_id(filename: Path) -> Optional[str]:
+    """
+    Rend le `CLIENT_ID` porté par un fichier de credentials existant.
+
+    None si le fichier n'existe pas, ne peut pas être lu, ou ne porte aucune
+    ligne `CLIENT_ID=` exploitable (valeur absente ou vide) : on ne sait alors
+    pas à quel compte il appartient.
+    """
+    if not filename.exists():
+        return None
+
+    try:
+        for line in filename.read_text().splitlines():
+            line = line.strip()
+            if line.startswith("CLIENT_ID="):
+                return line.split("=", 1)[1].strip() or None
+    except Exception as e:
+        logger.warning(f"⚠️ Impossible de lire le CLIENT_ID de {filename}: {e}")
+
+    return None
+
+
+def save_service_account_credentials(name: str, client_id: str, client_secret: str, app_slugs: list = None) -> Optional[str]:
     """
     Sauvegarde automatiquement les credentials d'un service account dans un fichier .env
     
@@ -129,6 +152,11 @@ def save_service_account_credentials(name: str, client_id: str, client_secret: s
     
     SÉCURITÉ: Si SECRETS_ENCRYPTION_KEY est configurée, le client_secret sera chiffré
     avec Fernet et préfixé par 'ENC:'. Sinon, il sera stocké en clair.
+
+    La cible n'est jamais écrasée si elle existe déjà pour un autre compte
+    (son `CLIENT_ID` diffère, ou elle n'en porte aucun de lisible) : les
+    credentials sont alors écrits dans `sa_cid_<client_id>.env`, chemin renvoyé
+    à la place. Le même compte (rotation) écrase normalement son fichier.
     """
     try:
         # Créer le répertoire si nécessaire
@@ -138,6 +166,24 @@ def save_service_account_credentials(name: str, client_id: str, client_secret: s
         safe_name = re.sub(r'[^a-z0-9_-]', '_', name.lower())
         filename = SECRETS_DIR / f"sa_{safe_name}.env"
         
+        # Garde de non-écrasement : un fichier peut porter le nom d'une autre app
+        # (app partagée, compte recréé) — on ne l'écrase jamais avec les identifiants
+        # d'un autre compte, ni ce qu'on ne peut pas identifier. Le secret ne figure
+        # jamais dans les journaux : chemins et client_id seulement.
+        if filename.exists():
+            stored_client_id = _stored_client_id(filename)
+            if stored_client_id != client_id:
+                target = filename
+                filename = SECRETS_DIR / f"sa_cid_{client_id}.env"
+                account = (
+                    f"du compte {stored_client_id}" if stored_client_id
+                    else "d'un compte non identifiable (CLIENT_ID absent ou illisible)"
+                )
+                logger.warning(
+                    f"⚠️ {target} non écrasé : fichier {account} ; "
+                    f"credentials du compte {client_id} écrits dans {filename}"
+                )
+
         # Chiffrer le client_secret si la clé est configurée
         encrypted_secret = encrypt_secret(client_secret)
         is_encrypted = encrypted_secret.startswith("ENC:")
@@ -513,14 +559,16 @@ async def regenerate_client_secret(
     
     await db.commit()
     
-    # Mettre à jour le fichier de credentials si l'application principale existe
+    # Mettre à jour le fichier de credentials si le compte a une application liée.
+    # Nom : l'app propriétaire au sens de la convention de nom (jamais
+    # `applications[0]`, dont l'ordre n'est pas garanti et qui peut être l'app
+    # d'un autre compte — app partagée), à défaut `sa_id<id>`.
     secrets_file = None
     if sa.applications:
-        # Utiliser le slug de la première application comme nom de fichier
-        app_slug = sa.applications[0].slug
+        owner = _resolve_sa_owner_app(sa)
         app_slugs = [app.slug for app in sa.applications]
         secrets_file = save_service_account_credentials(
-            name=app_slug,
+            name=owner.slug if owner else f"sa_id{sa.id}",
             client_id=sa.client_id,
             client_secret=new_secret,
             app_slugs=app_slugs
