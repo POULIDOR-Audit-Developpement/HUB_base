@@ -269,15 +269,22 @@ def evaluate_alerts(
     # ligne d'état persistante, pas sur les refus : elle survit au redémarrage du
     # Hub et ne dépend pas de la cadence de l'app. Métrique en minutes, seuil en
     # secondes ; strictement >.
+    # Ré-armement (dans `_fire_transition_only`, AVANT le fire) : le slug sort
+    # de la métrique — sa clé est purgée, l'alerte peut re-sonner — quand la
+    # ligne d'état est effacée (jeton émis pour le compte propriétaire, app
+    # supprimée) OU quand l'impasse cesse d'être déclarée alors que la ligne
+    # persiste (vivacité, compte inactif). Le vérificateur ne sait pas notifier
+    # une résolution : l'admin n'est pas prévenu de la fin de l'épisode.
     # Clé absente des métriques = lecture en échec de ce tour (cf. collect_metrics) :
     # la famille est sautée, ni purge ni émission. « Illisible » n'est pas « plus
     # d'impasse » — qui lui se lit `{}` et ré-arme : purger sur un échec de
     # lecture ferait re-sonner l'alerte au tour suivant.
-    if "m2m_orphan" in metrics:
+    m2m_orphan = metrics.get("m2m_orphan")
+    if m2m_orphan is not None:
         alerts.extend(_fire_transition_only(
             state, now,
             prefix="m2m_orphan_credentials:",
-            tracked=metrics["m2m_orphan"],
+            tracked=m2m_orphan,
             silent_when=lambda minutes: minutes * 60 <= thresholds.get("m2m_orphan_alert_after_s", 600),
             priority="warning",
             title=lambda slug, minutes: f"🔑 Identifiants M2M orphelins : {slug}",

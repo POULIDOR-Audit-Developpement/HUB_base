@@ -265,6 +265,21 @@ async def test_impasse_reason_not_live(async_session, settings, guard_app):
     assert verdict.declared is False and verdict.reason == "not_live"
 
 
+async def test_impasse_liveness_is_strict(async_session, settings, guard_app):
+    """La vivacité est stricte (spec : le dernier refus date de MOINS de
+    `m2m_autoheal_liveness_s`) : un refus vieux d'exactement ce délai n'est plus
+    vivant, une seconde de moins l'est encore."""
+    state = await _three_refusals(async_session)
+    app = await m2m_heal.load_app_with_sas(async_session, "guard-app")
+
+    def verdict(secondes_apres_le_dernier_refus):
+        now = state.last_refusal_at + timedelta(seconds=secondes_apres_le_dernier_refus)
+        return m2m_heal.assess_impasse(state=state, app=app, now=now, settings=settings)
+
+    assert verdict(settings.m2m_autoheal_liveness_s - 1).declared is True
+    assert verdict(settings.m2m_autoheal_liveness_s).reason == "not_live"
+
+
 async def test_impasse_reason_owner_sa_missing(async_session, settings, guard_app):
     verdict = await _assess(async_session, settings, _owner_gone)
     assert verdict.declared is False and verdict.reason == "owner_sa_missing"

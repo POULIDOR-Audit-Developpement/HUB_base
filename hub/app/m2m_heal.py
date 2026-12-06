@@ -146,7 +146,8 @@ def _unmet_condition(
     """La première condition de l'impasse non remplie, `None` si toutes le sont."""
     if state.refusals < settings.m2m_autoheal_min_refusals:
         return "below_min_refusals"
-    if state.last_refusal_at is None or (now - state.last_refusal_at).total_seconds() > settings.m2m_autoheal_liveness_s:
+    # Vivacité stricte : le dernier refus doit dater de MOINS de liveness_s.
+    if state.last_refusal_at is None or (now - state.last_refusal_at).total_seconds() >= settings.m2m_autoheal_liveness_s:
         return "not_live"
     if owner_sa is None:
         return "owner_sa_missing"
