@@ -1565,8 +1565,27 @@ async def register_app(
                 # propriétaire n'atteste pas d'un secret perdu. Commit
                 # explicite : la session de la porte ne commite pas d'elle-même,
                 # la ligne serait perdue au 401.
-                await m2m_heal.record_refusal(db, app_data.slug, client_ip)
-                await db.commit()
+                # Un échec ici ne remplace JAMAIS le refus de sécurité : le 401
+                # est rendu quoi qu'il arrive, avec son slug (sans cette garde :
+                # un 500, et une ligne d'erreur sans slug). Cas réel sous
+                # PostgreSQL : app supprimée entre le SELECT et l'INSERT →
+                # violation de clé étrangère. L'avertissement ne porte ni secret
+                # ni jeton (slug et erreur de la base seulement).
+                try:
+                    await m2m_heal.record_refusal(db, app_data.slug, client_ip)
+                    await db.commit()
+                except Exception as e:
+                    try:
+                        await db.rollback()
+                    except Exception as rollback_exc:
+                        logger.warning(
+                            f"⚠️ Rollback impossible après un échec d'écriture de l'état "
+                            f"M2M de '{app_data.slug}' : {rollback_exc}"
+                        )
+                    logger.warning(
+                        f"⚠️ État des impasses M2M non écrit pour '{app_data.slug}' "
+                        f"(refus 401 conservé) : {e}"
+                    )
             exc = HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Token M2M requis pour réinscrire cette application",

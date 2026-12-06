@@ -18,15 +18,16 @@ import functools
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import m2m_heal
 from app.auth import get_password_hash
-from app.models import ApprovalStatus, Application, M2MHealState, ServiceAccount, utcnow
+from app.models import ApprovalStatus, Application, ErrorLog, M2MHealState, ServiceAccount, utcnow
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 
@@ -370,6 +371,70 @@ async def test_register_gate_records_refusal_and_commits(client, async_session):
     assert not async_session.in_transaction(), "la porte doit committer avant de lever le 401"
     async with async_session_maker() as other:
         assert (await m2m_heal.load_state(other, "guard-app")).refusals == 1
+
+
+@pytest.mark.parametrize("echec", ["record_refusal", "commit"])
+@pytest.mark.asyncio
+async def test_register_gate_keeps_401_when_state_cannot_be_written(
+    client, async_session, caplog, echec
+):
+    """Un refus de sécurité ne dépend pas de la tenue de l'état : `record_refusal`
+    ou son commit en échec rend quand même le 401, avec le slug de l'app dans
+    `error_logs`. Sans cette garde, l'exception traversait la porte : un 500 à
+    la place du 401, et une ligne d'erreur sans slug (la pile part dans
+    `error_logs`). Cas réel sous PostgreSQL : app supprimée entre le SELECT et
+    l'INSERT → violation de clé étrangère."""
+    await _seed_guard_app(async_session)
+    erreur = RuntimeError("base indisponible")
+    casser = (
+        patch.object(m2m_heal, "record_refusal", AsyncMock(side_effect=erreur))
+        if echec == "record_refusal"
+        else patch.object(async_session, "commit", AsyncMock(side_effect=erreur))
+    )
+    with patch("app.routes.apps.is_docker_network_ip", return_value=True), casser, \
+            caplog.at_level(logging.WARNING, logger="app.routes.apps"):
+        response = await client.post("/api/apps/register",
+                                     json={"slug": "guard-app", "api_port": 8080, "frontend_port": 3000})
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Token M2M requis pour réinscrire cette application"
+    # Lu AVANT toute autre requête de ce test : chacune rouvre une transaction
+    # sur la session partagée. La preuve du rollback tient ici : la transaction
+    # avortée par la porte est fermée.
+    assert not async_session.in_transaction(), "la transaction avortée doit être fermée"
+    logs = list((await async_session.execute(select(ErrorLog))).scalars().all())
+    assert [(log.error_code, log.source_app_slug) for log in logs] == [(401, "guard-app")]
+    assert await m2m_heal.load_state(async_session, "guard-app") is None
+    avertissements = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("guard-app" in message and "base indisponible" in message for message in avertissements), (
+        "l'échec d'écriture de l'état doit être journalisé, avec le slug"
+    )
+
+
+@pytest.mark.asyncio
+async def test_register_gate_keeps_401_even_when_rollback_fails(client, async_session, caplog):
+    """Le rollback est dans son propre `try` : lui aussi en échec, il ne remplace
+    pas davantage le 401. La transaction reste alors ouverte sur la session de la
+    porte — `get_db` la ferme en fin de requête ; les deux échecs sont journalisés."""
+    await _seed_guard_app(async_session)
+
+    async def rollback_impossible(self):
+        raise RuntimeError("rollback impossible")
+
+    with patch("app.routes.apps.is_docker_network_ip", return_value=True), \
+            patch.object(m2m_heal, "record_refusal", AsyncMock(side_effect=RuntimeError("base indisponible"))), \
+            patch.object(AsyncSession, "rollback", rollback_impossible), \
+            caplog.at_level(logging.WARNING, logger="app.routes.apps"):
+        response = await client.post("/api/apps/register",
+                                     json={"slug": "guard-app", "api_port": 8080, "frontend_port": 3000})
+
+    assert response.status_code == 401
+    logs = list((await async_session.execute(select(ErrorLog))).scalars().all())
+    assert [(log.error_code, log.source_app_slug) for log in logs] == [(401, "guard-app")]
+    assert await m2m_heal.load_state(async_session, "guard-app") is None
+    avertissements = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("rollback impossible" in message for message in avertissements)
+    assert any("base indisponible" in message for message in avertissements)
 
 
 @pytest.mark.asyncio
