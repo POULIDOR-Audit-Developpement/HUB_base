@@ -150,6 +150,125 @@ def test_app_offline_below_threshold_does_not_arm():
     assert "app_offline:mon-app" not in state
 
 
+def test_app_offline_exactly_at_threshold_stays_silent():
+    """Seuil strict (`<=`, comme `test_bruteforce_at_threshold_silent`) : une app
+    EXACTEMENT à `app_offline_min` (5 min) ne sonne pas et ne s'arme pas. Aucun
+    autre test ne place une app au seuil exact : un seuil devenu non strict
+    passerait sinon inaperçu."""
+    state = {}
+    alerts = evaluate_alerts(
+        _metrics(apps_offline_min={"mon-app": 5}), THRESHOLDS, state, NOW
+    )
+    assert alerts == []
+    assert state == {}
+
+
+# =============================================================================
+# IMPASSE D'IDENTIFIANTS M2M — famille m2m_orphan_credentials:<slug> (spec
+# 2026-12-06, § 6.7) : même transition qu'app_offline. La métrique
+# « m2m_orphan » (slug → minutes depuis orphan_since) vient de la ligne d'état
+# persistante ; le seuil m2m_orphan_alert_after_s est en SECONDES.
+# Clé ABSENTE des métriques = lecture en échec de ce tour : la famille est
+# sautée. Clé vide (`{}`) = plus d'impasse : ré-armement.
+# =============================================================================
+
+def test_m2m_orphan_alert_fires_after_delay():
+    alerts = evaluate_alerts(_metrics(m2m_orphan={"app-a": 11.0}), THRESHOLDS, {}, NOW)
+    assert [a["key"] for a in alerts if a["key"].startswith("m2m_orphan_credentials:")] == ["m2m_orphan_credentials:app-a"]
+
+
+def test_m2m_orphan_alert_silent_before_delay():
+    alerts = evaluate_alerts(_metrics(m2m_orphan={"app-a": 4.0}), THRESHOLDS, {}, NOW)
+    assert not [a for a in alerts if a["key"].startswith("m2m_orphan_credentials:")]
+
+
+def test_m2m_orphan_alert_rearmed_when_state_cleared():
+    state: dict = {}
+    evaluate_alerts(_metrics(m2m_orphan={"app-a": 11.0}), THRESHOLDS, state, NOW)
+    assert "m2m_orphan_credentials:app-a" in state
+    evaluate_alerts(_metrics(m2m_orphan={}), THRESHOLDS, state, NOW + 60)
+    assert "m2m_orphan_credentials:app-a" not in state
+
+
+def test_metrics_without_m2m_orphan_key_still_evaluates():
+    evaluate_alerts(_metrics(), THRESHOLDS, {}, NOW)   # ne lève pas KeyError
+
+
+def test_m2m_orphan_unreadable_keeps_armed_keys():
+    """Clé absente des métriques = lecture en échec de ce tour (cf. collect_metrics) :
+    la famille est sautée, ni purge ni émission. « Illisible » n'est pas « plus
+    d'impasse » — purger ré-armerait, et l'alerte re-sonnerait au tour suivant si
+    la lecture repart alors que l'impasse dure."""
+    armed = {"m2m_orphan_credentials:app-a": NOW - 120}
+    state = dict(armed)
+    assert evaluate_alerts(_metrics(), THRESHOLDS, state, NOW) == []
+    assert state == armed
+    # la lecture revient : même impasse, toujours silence (pas de doublon)
+    assert evaluate_alerts(_metrics(m2m_orphan={"app-a": 11.0}), THRESHOLDS, state, NOW + 60) == []
+    assert state == armed
+
+
+def test_m2m_orphan_alert_is_actionable_warning():
+    """Message actionnable (spec § 6.7) : priorité warning, titre au nom de l'app
+    (emoji en tête, comme les autres familles), corps qui dit le constat et
+    l'action requise — jamais un secret — et un bouton vers les 401 de la porte
+    de ré-inscription (elles portent le slug de l'app)."""
+    alerts = evaluate_alerts(_metrics(m2m_orphan={"app-a": 11.0}), THRESHOLDS, {}, NOW)
+    assert _keys(alerts) == ["m2m_orphan_credentials:app-a"]
+    a = alerts[0]
+    assert a["priority"] == "warning"
+    assert a["title"] == "🔑 Identifiants M2M orphelins : app-a"
+    assert "~11 min" in a["body"] and "Action requise" in a["body"]
+    assert a["action_url"] == "#audit?tab=errors&f_path=/api/apps/register&f_code=401"
+    assert a["action_label"] == "Ouvrir dans l'Audit"
+
+
+def test_m2m_orphan_alert_says_to_check_the_token_failure_first():
+    """L'alerte ne fait pas régénérer le secret à l'aveugle. Un jeton M2M vit
+    60 minutes par défaut : une app saine qui n'en a pas émis depuis `orphan_since`
+    paraît orpheline si un tiers envoie des ré-inscriptions sans jeton pour son
+    slug — et régénérer son secret casserait une app saine. Le corps dit donc de
+    VÉRIFIER D'ABORD l'échec au jeton du compte propriétaire (Audit, erreurs de
+    /api/auth/token, identifiant tenté), la régénération venant après."""
+    alerts = evaluate_alerts(_metrics(m2m_orphan={"app-a": 11.0}), THRESHOLDS, {}, NOW)
+    body = alerts[0]["body"]
+    assert "/api/auth/token" in body and "identifiant tenté" in body
+    assert body.index("/api/auth/token") < body.index("régénérer"), (
+        "la vérification de l'échec au jeton doit précéder la régénération, dans le texte"
+    )
+    assert "dans ce cas" in body, "la régénération doit être conditionnée à l'échec au jeton"
+
+
+def test_m2m_orphan_alert_fires_once_per_impasse_then_rings_again():
+    """UNE alerte par impasse. La ligne d'état effacée (jeton émis pour le compte
+    propriétaire, app supprimée) ré-arme l'alerte : une impasse ultérieure
+    re-sonne — le vérificateur ne sait pas notifier la résolution."""
+    state = {}
+    first = evaluate_alerts(_metrics(m2m_orphan={"app-a": 11.0}), THRESHOLDS, state, NOW)
+    assert _keys(first) == ["m2m_orphan_credentials:app-a"]
+    # résolue (ligne d'état effacée) : plus d'alerte
+    assert evaluate_alerts(_metrics(m2m_orphan={}), THRESHOLDS, state, NOW + 60) == []
+    # nouvelle impasse une minute après : nouvelle alerte, sans attendre le cooldown
+    again = evaluate_alerts(_metrics(m2m_orphan={"app-a": 11.0}), THRESHOLDS, state, NOW + 120)
+    assert _keys(again) == ["m2m_orphan_credentials:app-a"]
+    # même impasse bien après le cooldown : silence
+    later = evaluate_alerts(
+        _metrics(m2m_orphan={"app-a": 47.0}), THRESHOLDS, state,
+        NOW + 120 + THRESHOLDS["cooldown_min"] * 60 + 1,
+    )
+    assert later == []
+
+
+def test_m2m_orphan_alert_threshold_in_seconds():
+    """Le délai est en SECONDES et la métrique en minutes, comparaison stricte :
+    seuil absent du dictionnaire → défaut 600 s, et 10,0 min reste silencieux ;
+    seuil explicite (clé `m2m_orphan_alert_after_s`) honoré."""
+    assert evaluate_alerts(_metrics(m2m_orphan={"app-a": 10.0}), THRESHOLDS, {}, NOW) == []
+    thresholds = {**THRESHOLDS, "m2m_orphan_alert_after_s": 60}
+    alerts = evaluate_alerts(_metrics(m2m_orphan={"app-a": 4.0}), thresholds, {}, NOW)
+    assert _keys(alerts) == ["m2m_orphan_credentials:app-a"]
+
+
 # =============================================================================
 # TRACKING OFFLINE — collect_metrics n'alimente _offline_since que pour les
 # statuts 'unhealthy' (les apps 'stopped' / 'healthy' en sortent — statut
@@ -423,6 +542,18 @@ def test_thresholds_from_settings_exposes_brute_force():
         assert t[k] == v
 
 
+def test_thresholds_from_settings_exposes_m2m_orphan_delay(settings):
+    """Le délai d'alerte de l'impasse M2M est un MAPPING réglage → seuil :
+    `thresholds_from_settings` rend `m2m_autoheal_alert_after_s` tel quel — jamais
+    une valeur codée, jamais un autre réglage. Le réglage est posé explicitement à
+    une valeur non ambiguë : le test ne dépend ni de la valeur par défaut ni de
+    l'environnement (un déploiement qui personnalise M2M_AUTOHEAL_ALERT_AFTER_S le
+    faisait échouer). La fixture `settings` restaure le champ."""
+    from app.alert_checker import thresholds_from_settings
+    settings.m2m_autoheal_alert_after_s = 1234
+    assert thresholds_from_settings()["m2m_orphan_alert_after_s"] == 1234
+
+
 def test_bruteforce_login_alert_urgent():
     """Attaque distribuée : 15 échecs sur UN login depuis 2 IP (chaque IP sous
     le seuil IP) → Urgent, coupable nommé."""
@@ -527,3 +658,47 @@ async def test_collect_metrics_brute_force_grouping(async_session):
     assert bf["login"]["marie"] == {"count": 3, "ips": 1}
     assert bf["ip"] == {"203.0.113.9": 10}                     # 10.42.0.1 (token) absent
     assert bf["m2m"] == {"client-x": 18}
+
+
+# =============================================================================
+# COLLECTE IMPASSE M2M — collect_metrics (métrique « m2m_orphan »)
+# =============================================================================
+
+@pytest.mark.asyncio
+async def test_collect_metrics_reports_declared_m2m_impasse(async_session):
+    """Une impasse déclarée en base (ligne d'état, compte propriétaire sans jeton
+    depuis orphan_since) remonte dans la métrique `m2m_orphan`, en minutes."""
+    import app.alert_checker as alert_checker
+    from tests.test_m2m_heal_state import _seed_guard_app, _three_refusals
+
+    await _seed_guard_app(async_session)
+    await _three_refusals(async_session)
+    metrics = await alert_checker.collect_metrics()
+    assert set(metrics["m2m_orphan"]) == {"guard-app"}
+    assert 0 <= metrics["m2m_orphan"]["guard-app"] < 1
+
+
+@pytest.mark.asyncio
+async def test_collect_metrics_survives_unreadable_m2m_impasses(monkeypatch, caplog):
+    """`collect_metrics` n'isole aucune de ses requêtes : un échec de la lecture
+    des impasses ferait sauter TOUTES les alertes du tour. La lecture est encadrée
+    — autres métriques intactes, warning — et la clé `m2m_orphan` est ABSENTE :
+    « illisible » n'est pas « vide », une clé vide ré-armerait les alertes."""
+    import logging
+
+    import app.alert_checker as alert_checker
+    import app.m2m_heal as m2m_heal
+
+    async def unreadable(db, now=None):
+        raise RuntimeError("relation m2m_heal_state indisponible")
+
+    monkeypatch.setattr(m2m_heal, "declared_impasses", unreadable)
+    with caplog.at_level(logging.WARNING, logger="app.alert_checker"):
+        metrics = await alert_checker.collect_metrics()
+    assert "m2m_orphan" not in metrics
+    assert metrics["brute_force"] == {"login": {}, "ip": {}, "m2m": {}}
+    assert any("Impasses M2M" in r.getMessage() for r in caplog.records)
+    # Ce tour s'évalue sans erreur et ne touche pas aux clés armées de la famille
+    armed = {"m2m_orphan_credentials:app-a": NOW - 60}
+    assert evaluate_alerts(metrics, THRESHOLDS, armed, NOW) == []
+    assert armed == {"m2m_orphan_credentials:app-a": NOW - 60}

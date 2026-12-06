@@ -109,6 +109,7 @@ _snapshot_scheduler_task = None
 _msg_dispatch_task = None
 _outbox_worker_task = None
 _github_token_check_task = None
+_m2m_heal_task = None
 
 
 async def create_default_admin():
@@ -374,7 +375,7 @@ async def periodic_backup_scheduler():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _cleanup_task, _docker_sync_task, _log_purge_task, _backup_scheduler_task, _snapshot_scheduler_task, _msg_dispatch_task
+    global _cleanup_task, _docker_sync_task, _log_purge_task, _backup_scheduler_task, _snapshot_scheduler_task, _msg_dispatch_task, _m2m_heal_task
     
     # Startup
     logger.info("🚀 Démarrage du Hub d'Authentification...")
@@ -451,6 +452,10 @@ async def lifespan(app: FastAPI):
     # Démarrer les alertes admin sur seuils (audit 08/11/2026)
     from app.alert_checker import start_alert_checker_task
     start_alert_checker_task()
+
+    # Démarrer le tick M2M : efface les états d'impasse d'identifiants résolus (spec 2026-12-06)
+    from app.m2m_heal import start_m2m_heal_task
+    _m2m_heal_task = start_m2m_heal_task()
 
     # Démarrer le moniteur de vivacité du token GitHub (alerte admins si invalide)
     from app.github_token_monitor import periodic_github_token_check
@@ -581,6 +586,12 @@ async def lifespan(app: FastAPI):
         _github_token_check_task.cancel()
         try:
             await _github_token_check_task
+        except asyncio.CancelledError:
+            pass
+    if _m2m_heal_task:
+        _m2m_heal_task.cancel()
+        try:
+            await _m2m_heal_task
         except asyncio.CancelledError:
             pass
 
@@ -753,7 +764,8 @@ async def _log_error_to_db(
     error_type: str,
     error_message: str,
     stack: str = None,
-    attempted_client_id: str = None
+    attempted_client_id: str = None,
+    source_app_slug: str = None
 ):
     """
     Fonction helper pour logger une erreur dans la table error_logs.
@@ -761,7 +773,15 @@ async def _log_error_to_db(
     """
     try:
         request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
-        source_app_slug = getattr(request.state, "source_app_slug", None)
+        # App source : le slug rattaché à l'exception là où l'app visée est
+        # connue (ex. porte de ré-inscription) prime sur l'en-tête X-Slug.
+        # L'un ou l'autre est tronqué à la taille de la colonne (50) : sous
+        # PostgreSQL, une valeur plus longue fait perdre toute la ligne,
+        # avalée en avertissement.
+        source_app_slug = (
+            (source_app_slug or getattr(request.state, "source_app_slug", None) or "")[:50]
+            or None
+        )
 
         # Import local (pattern des tâches) : respecte le patch test de
         # app.database.async_session_maker au lieu de la liaison module-level.
@@ -831,9 +851,11 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
             # client_id tenté à leur HTTPException (jamais le client_secret) —
             # cf. incident 09/11/2026 (SA désactivé martelé en 403, non identifiable).
             attempted_client_id = getattr(exc, "attempted_client_id", None)
+            source_app_slug = getattr(exc, "source_app_slug", None)
             await _log_error_to_db(
                 request, error_code, error_type, error_message,
-                attempted_client_id=attempted_client_id
+                attempted_client_id=attempted_client_id,
+                source_app_slug=source_app_slug
             )
     
     return JSONResponse(

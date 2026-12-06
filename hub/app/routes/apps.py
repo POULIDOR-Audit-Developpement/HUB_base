@@ -25,6 +25,17 @@ from app.database import get_db
 from app.direct_entry import require_direct_entry
 from app.models import Application, User, ServiceAccount, UserAppRole, ApprovalStatus, service_account_app_access, DEFAULT_ROLES, UserFavorite, utcnow, AppDependency, AppGroup, AppDeployment, UserWorkshopAccess, get_apps_with_roles_and_workshops, GithubRepoCache
 from app.m2m_scope import grant_shared_apps_to_sa
+from app import m2m_heal
+# Convention de propriété des comptes de service : elle vit dans app.sa_owner
+# (aucun cycle d'import possible depuis là) ; ces noms restent ré-exportés ici
+# pour les importations existantes.
+from app.sa_owner import (
+    _is_owner_service_account,
+    _resolve_sa_owner_app,
+    _sa_matches_owner_name,
+    generate_slug,
+    is_owner_service_account,
+)
 from app.routes.app_groups import group_to_brief
 from app.schemas import (
     AppCreate, AppCreateSimplified, AppUpdate, AppResponse, AppWithUsers, AppWithUsersAndDocker,
@@ -182,12 +193,6 @@ async def remove_shared_service_from_all_service_accounts(db: AsyncSession, app:
     return updated_count
 
 
-def _is_owner_service_account(app: Application, sa: ServiceAccount) -> bool:
-    """Détermine si un service account est le SA propriétaire d'une application
-    (égalité exacte des formes canoniques — cf. `_sa_matches_owner_name`)."""
-    return _sa_matches_owner_name(sa.name, app.slug, app.name)
-
-
 def _get_owner_service_account_for_app(app: Application) -> Optional[ServiceAccount]:
     """Retourne le SA propriétaire de l'application, si identifiable."""
     owner_sa = next(
@@ -197,30 +202,6 @@ def _get_owner_service_account_for_app(app: Application) -> Optional[ServiceAcco
     if owner_sa:
         return owner_sa
     return next(iter(app.service_accounts), None)
-
-
-def _resolve_sa_owner_app(sa: ServiceAccount) -> Optional[Application]:
-    """Résout l'app d'identité d'un service account, de façon déterministe.
-
-    AN-1 (banc 2026-09-10) : `sa.applications[0]` sur une relation N-N non
-    ordonnée livre une app arbitraire pour tout SA multi-apps. L'app
-    retournée est donc :
-    1. celle dont le SA est propriétaire (convention de nommage
-       `_is_owner_service_account`) ;
-    2. sinon son unique app liée (déterministe, pas d'ambiguïté) ;
-    3. sinon None (multi-apps sans propriétaire identifiable → l'appelant
-       doit refuser plutôt que livrer une app arbitraire).
-    """
-    apps = list(sa.applications or [])
-    if not apps:
-        return None
-    owner_app = next(
-        (app for app in apps if _is_owner_service_account(app, sa)),
-        None,
-    )
-    if owner_app:
-        return owner_app
-    return apps[0] if len(apps) == 1 else None
 
 
 # ===== IP Whitelist pour auto-enregistrement =====
@@ -289,53 +270,6 @@ def is_docker_network_ip(ip: str) -> bool:
     except ValueError:
         return False
     return False
-
-
-def generate_slug(name: str) -> str:
-    """Génère un slug à partir du nom"""
-    slug = name.lower()
-    slug = re.sub(r'[^a-z0-9]+', '-', slug)
-    slug = slug.strip('-')
-    return slug
-
-
-def _sa_matches_owner_name(sa_name: str, app_slug: str, app_name: str) -> bool:
-    """Le SA est propriétaire ssi son nom correspond EXACTEMENT à l'une des
-    formes canoniques de l'app — JAMAIS par sous-chaîne.
-
-    Formes reconnues (insensibles à la casse et aux variations d'espacements) :
-      1. « SA - <App Name> » — convention posée à l'auto-registration ;
-      2. le slug pur de l'app (SA nommé directement par le slug) ;
-      3. forme slug-normalisée de (1).
-
-    Historique : le matching par sous-chaîne (`app_slug in sa_name_lower`)
-    faisait que le register de `exemple` rotait le secret de
-    « SA - Exemple Paie » (app `exemple-paie`) — livré à la mauvaise
-    stack, 401 en boucle sans issue self-service (V4, 15/11/2026 ; même
-    classe que l'incident Philia Proxy → Exemple App 8). Les familles
-    d'apps aux noms préfixés (exemple/exemple-paie/exemple-pec, autre-app-*,
-    tiers-app-*) ne doivent jamais se voler leurs secrets entre elles.
-    """
-    sa_name_clean = (sa_name or "").strip().lower()
-    canonical = f"sa - {app_name}".strip().lower()
-    return (
-        sa_name_clean == canonical
-        or sa_name_clean == app_slug.strip().lower()
-        or generate_slug(sa_name or "") == generate_slug(canonical)
-    )
-
-
-def is_owner_service_account(sa, app_slug: str, app_name: str) -> bool:
-    """Un SA est 'propriétaire' d'une app s'il a été créé pour elle lors de
-    l'auto-registration. Convention nominale partagée avec delete_app_cascade.
-    Pour une app partagée, la relation N-N contient aussi les SA des autres
-    apps (accès shared) — ils ne doivent JAMAIS être sélectionnés pour une
-    rotation/recréation.
-
-    Matching en égalité exacte (cf. `_sa_matches_owner_name`) — les
-    sous-chaînes faisaient matcher des SA d'autres apps de la même famille
-    nominale (exemple vs exemple-paie/exemple-pec)."""
-    return _sa_matches_owner_name(sa.name, app_slug, app_name)
 
 
 async def rename_owner_service_accounts(db: AsyncSession, app: Application, old_name: str) -> int:
@@ -1625,10 +1559,42 @@ async def register_app(
                 f"🚫 Ré-inscription de '{app_data.slug}' refusée depuis {client_ip} ({raison}) : "
                 f"token M2M du propriétaire requis"
             )
-            raise HTTPException(
+            if raison == "jeton absent":
+                # État des impasses M2M (spec 2026-12-06, § 6.2) : seul un refus
+                # SANS jeton est compté — le jeton d'un compte lié non
+                # propriétaire n'atteste pas d'un secret perdu. Commit
+                # explicite : la session de la porte ne commite pas d'elle-même,
+                # la ligne serait perdue au 401.
+                # Un échec ici ne remplace JAMAIS le refus de sécurité : le 401
+                # est rendu quoi qu'il arrive, avec son slug (sans cette garde :
+                # un 500, et une ligne d'erreur sans slug). Cas réel sous
+                # PostgreSQL : app supprimée entre le SELECT et l'INSERT →
+                # violation de clé étrangère. L'avertissement ne porte ni secret
+                # ni jeton (slug et erreur de la base seulement).
+                try:
+                    await m2m_heal.record_refusal(db, app_data.slug, client_ip)
+                    await db.commit()
+                except Exception as e:
+                    try:
+                        await db.rollback()
+                    except Exception as rollback_exc:
+                        logger.warning(
+                            f"⚠️ Rollback impossible après un échec d'écriture de l'état "
+                            f"M2M de '{app_data.slug}' : {rollback_exc}"
+                        )
+                    logger.warning(
+                        f"⚠️ État des impasses M2M non écrit pour '{app_data.slug}' "
+                        f"(refus 401 conservé) : {e}"
+                    )
+            exc = HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Token M2M requis pour réinscrire cette application",
             )
+            # L'app visée est connue ici, pas forcément côté appelant (en-tête
+            # X-Slug absent ou divergent) : le handler global journalise ce slug
+            # dans error_logs (cf. _log_error_to_db dans main.py).
+            exc.source_app_slug = app_data.slug
+            raise exc
         # Application existante - vérifier si on doit la remplacer ou mettre à jour
         if settings.force_replace_app:
             logger.info(f"🔄 Remplacement automatique de l'application '{app_data.slug}' (FORCE_REPLACE_APP=true)")

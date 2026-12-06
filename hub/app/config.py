@@ -363,6 +363,15 @@ class Settings(BaseSettings):
     alert_bf_login_max: int = 10   # échecs login_failed même target (audit_logs)
     alert_bf_ip_max: int = 15      # échecs 401+429 /api/auth/login même IP
     alert_bf_m2m_max: int = 15     # échecs 401/403/429 /api/auth/token même client_id
+
+    # --- Auto-réparation des identifiants M2M orphelins (spéc. 2026-12-06, livraison 2) ---
+    # État persistant par app (table m2m_heal_state), alimenté par chaque refus
+    # « jeton absent » de la porte de ré-inscription (POST /api/apps/register).
+    # Transmis au conteneur par le bloc environment de docker-compose.yml.
+    m2m_autoheal_min_refusals: int = 3     # refus « jeton absent » (au minimum) déclarant l'impasse
+    m2m_autoheal_liveness_s: int = 3600    # le dernier refus doit dater de moins de (s)
+    m2m_autoheal_alert_after_s: int = 600  # impasse non résolue depuis (s) → alerte
+    m2m_autoheal_tick_s: int = 60          # période (s) d'évaluation de l'état, 0 = désactivé
     
     # Intervalle de purge des logs (en heures)
     log_purge_interval_hours: int = 24

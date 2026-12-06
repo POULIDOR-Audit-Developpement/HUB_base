@@ -8,6 +8,8 @@ SA actif, lié à l'app, et retourner des credentials complets.
 
 Non-régression : une IP non-Docker reste refusée (403).
 """
+import re
+
 import pytest
 from pathlib import Path
 from unittest.mock import patch
@@ -21,6 +23,7 @@ from app.models import (
     service_account_app_access,
     AuditLog,
 )
+from app.routes.service_accounts import decrypt_secret
 
 
 class TestRegisterRecreatesMissingSA:
@@ -78,6 +81,65 @@ class TestRegisterRecreatesMissingSA:
             select(AuditLog).where(AuditLog.action == "m2m_sa_recreated")
         )
         assert audits.scalars().first() is not None
+
+    @pytest.mark.asyncio
+    async def test_register_without_token_keeps_stale_secrets_file_of_another_account(
+        self, client: AsyncClient, async_session: AsyncSession, tmp_path: Path
+    ):
+        """Compte propriétaire recréé alors qu'un `sa_<slug>.env` périmé reste en
+        place — celui d'un AUTRE compte : il n'est jamais écrasé. Le nouveau compte
+        part en `sa_cid_<client_id>.env`, et la réponse porte ses identifiants."""
+        orphan_app = Application(
+            name="Stale App",
+            slug="stale-app",
+            api_url="http://192.0.2.10:9004",
+            is_active=True,
+            approval_status="approved",
+        )
+        async_session.add(orphan_app)
+        await async_session.commit()
+
+        stale_client_id = "sa_stale_client_of_another_account"
+        stale_file = tmp_path / "sa_stale-app.env"
+        stale_content = (
+            f"# Service Account: stale-app\n"
+            f"CLIENT_ID={stale_client_id}\n"
+            f"CLIENT_SECRET=le-vieux-secret\n"
+        )
+        stale_file.write_text(stale_content)
+
+        with patch("app.routes.apps.is_docker_network_ip", return_value=True), \
+             patch("app.routes.service_accounts.SECRETS_DIR", tmp_path):
+            response = await client.post(
+                "/api/apps/register",
+                json={
+                    "slug": "stale-app",
+                    "name": "Stale App",
+                    "api_port": 9004,
+                    "frontend_port": 4207,
+                },
+            )
+
+        assert response.status_code == 200, f"{response.status_code}: {response.text}"
+        creds = response.json()["credentials"]
+        new_client_id = creds["client_id"]
+        assert new_client_id and new_client_id != stale_client_id, "un compte neuf doit être créé"
+        assert creds["client_secret"], "client_secret manquant dans la réponse"
+
+        # Le fichier périmé est intact, octet pour octet
+        assert stale_file.read_text() == stale_content
+
+        # Le fichier dérivé porte le nouveau client_id — son nom comme son
+        # contenu — et le secret retourné par la ré-inscription.
+        derived = tmp_path / f"sa_cid_{new_client_id}.env"
+        assert derived.exists(), f"le nouveau compte doit partir en {derived.name}"
+        derived_content = derived.read_text()
+        assert f"\nCLIENT_ID={new_client_id}\n" in derived_content
+        stored_secret = re.search(r"^CLIENT_SECRET=(.+)$", derived_content, re.M).group(1).strip()
+        assert decrypt_secret(stored_secret) == creds["client_secret"]
+
+        # Le périmé et le dérivé : aucun autre fichier de credentials
+        assert sorted(p.name for p in tmp_path.glob("*.env")) == sorted([stale_file.name, derived.name])
 
     @pytest.mark.asyncio
     async def test_register_shared_app_without_owner_sa_does_not_touch_foreign_sa(

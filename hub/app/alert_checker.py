@@ -14,7 +14,7 @@ Seuils/cooldown : Settings (alert_*), defaults conservateurs.
 import asyncio
 import logging
 import time
-from typing import Dict, List
+from typing import Callable, Dict, List
 
 from app.config import get_settings
 
@@ -35,6 +35,10 @@ _alert_task = None
 # - auth_failures : compte les 401+403 (auth_failures_10m) ; 401 est le code
 #   dominant (tokens expirés/invalides, logins échoués) et une option réelle
 #   du filtre Audit → f_code=401.
+# - m2m_orphan_credentials:<slug> (clé dynamique, résolue par _action_for) :
+#   l'impasse naît des 401 « jeton absent » de la porte de ré-inscription,
+#   des lignes error_logs qui portent le slug → onglet Erreurs, filtré sur ce
+#   chemin et ce code.
 # SANS action (les lignes ne sont pas dans l'onglet Erreurs) :
 # - sse_auth_failures : les 401 /api/events/stream sont exclus de error_logs
 #   (http_exception_handler, main.py) et seulement comptés en mémoire ;
@@ -51,13 +55,18 @@ ALERT_ACTIONS: Dict[str, dict] = {
         "action_url": "#audit?tab=errors&f_code=401",
         "action_label": "Ouvrir dans l'Audit",
     },
+    "m2m_orphan_credentials": {
+        "action_url": "#audit?tab=errors&f_path=/api/apps/register&f_code=401",
+        "action_label": "Ouvrir dans l'Audit",
+    },
 }
 
 
 def _action_for(key: str) -> dict | None:
     """Résoud l'action deeplink d'une clé d'alerte : exact via ALERT_ACTIONS,
     puis préfixe pour les clés dynamiques brute_force:* (le coupable — IP ou
-    client_id — n'est connu qu'au moment du fire), sinon None (pas de bouton)."""
+    client_id — n'est connu qu'au moment du fire) et m2m_orphan_credentials:*
+    (action commune à la famille), sinon None (pas de bouton)."""
     if key in ALERT_ACTIONS:
         return ALERT_ACTIONS[key]
     if key.startswith("brute_force:ip:"):
@@ -70,12 +79,62 @@ def _action_for(key: str) -> dict | None:
             "action_url": "#audit?tab=errors&f_path=/api/auth/token",
             "action_label": "Ouvrir dans l'Audit",
         }
+    if key.startswith("m2m_orphan_credentials:"):
+        return ALERT_ACTIONS["m2m_orphan_credentials"]
     return None
 
 
 # ---------------------------------------------------------------------------
 # Partie pure (testée) : seuils + cooldown
 # ---------------------------------------------------------------------------
+
+def _fire_transition_only(
+    state: Dict[str, float],
+    now: float,
+    *,
+    prefix: str,
+    tracked: Dict[str, float],
+    silent_when: Callable[[float], bool],
+    priority: str,
+    title: Callable[[str, float], str],
+    body: Callable[[str, float], str],
+    action_for: Callable[[str], dict | None],
+) -> List[dict]:
+    """Émet les alertes d'une famille « transition-only » : UNE par épisode, sans
+    cooldown (n'emprunte pas `fire`) ; rend celles de ce tour et mute `state`.
+
+    `tracked` associe un slug à la valeur observée (des minutes) ; un slug qui
+    en sort met fin à son épisode.
+    1) Ré-armement AVANT le fire : tout slug sorti du tracking purge sa clé → un
+       épisode ultérieur re-déclenche. Rien ne notifie la fin d'un épisode.
+    2) Fire conditionné : `silent_when(valeur)` → silence, et aucun armement ;
+       clé déjà posée (épisode déjà signalé) → silence.
+    L'action n'est greffée QUE si `action_for(clé)` trouve quelque chose.
+    """
+    for key in [k for k in state if k.startswith(prefix)]:
+        if key.split(":", 1)[1] not in tracked:
+            del state[key]
+    alerts: List[dict] = []
+    for slug, value in tracked.items():
+        if silent_when(value):
+            continue
+        key = f"{prefix}{slug}"
+        if key in state:
+            continue
+        state[key] = now
+        alert = {
+            "key": key,
+            "title": title(slug, value),
+            "body": body(slug, value),
+            "priority": priority,
+        }
+        action = action_for(key)
+        if action:
+            alert["action_url"] = action["action_url"]
+            alert["action_label"] = action["action_label"]
+        alerts.append(alert)
+    return alerts
+
 
 def evaluate_alerts(
     metrics: dict,
@@ -87,9 +146,11 @@ def evaluate_alerts(
 
     - `state` est muté : chaque alerte envoyée y enregistre son horodatage.
     - Une même clé ne re-déclenche pas avant `cooldown_min` minutes.
-      Exception : les clés `app_offline:*` sont transition-only — une seule
-      alerte par épisode offline, sans cooldown ; la clé est purgée quand le
-      slug sort du tracking (récupération), ce qui ré-arme l'alerte.
+      Exception : les clés `app_offline:*` et `m2m_orphan_credentials:*` sont
+      transition-only — une seule alerte par épisode, sans cooldown ; la clé
+      est purgée quand le slug sort du tracking (récupération, résolution),
+      ce qui ré-arme l'alerte. Les deux familles passent par
+      `_fire_transition_only`.
     """
     alerts: List[dict] = []
     cooldown_s = thresholds["cooldown_min"] * 60
@@ -188,34 +249,61 @@ def evaluate_alerts(
     # à la récupération. Seules les apps 'unhealthy' (conteneur actif mais
     # injoignable) figurent dans apps_offline_min — une app volontairement
     # arrêtée ('stopped') n'est plus une erreur (cf. collect_metrics).
-    # 1) Ré-armement AVANT le fire : tout slug sorti du tracking offline
-    #    (récupération) purge sa clé → un épisode ultérieur re-déclenche.
-    for key in [k for k in state if k.startswith("app_offline:")]:
-        if key.split(":", 1)[1] not in metrics["apps_offline_min"]:
-            del state[key]
-    # 2) Fire conditionné : clé déjà posée (épisode déjà signalé) → silence ;
-    #    l'armement ne se fait qu'au-delà du seuil.
-    for slug, minutes in metrics["apps_offline_min"].items():
-        if minutes <= thresholds["app_offline_min"]:
-            continue
-        key = f"app_offline:{slug}"
-        if key in state:
-            continue
-        state[key] = now
-        alert = {
-            "key": key,
-            "title": f"🔧 App injoignable : {slug}",
-            "body": (
-                f"L'app {slug} ne répond pas alors que son conteneur est actif "
-                f"(~{int(minutes)} min)."
+    alerts.extend(_fire_transition_only(
+        state, now,
+        prefix="app_offline:",
+        tracked=metrics["apps_offline_min"],
+        silent_when=lambda minutes: minutes <= thresholds["app_offline_min"],
+        priority="warning",
+        title=lambda slug, minutes: f"🔧 App injoignable : {slug}",
+        body=lambda slug, minutes: (
+            f"L'app {slug} ne répond pas alors que son conteneur est actif "
+            f"(~{int(minutes)} min)."
+        ),
+        # État santé, pas d'erreur HTTP loggée : jamais de bouton.
+        action_for=ALERT_ACTIONS.get,
+    ))
+
+    # Alerte impasse d'identifiants M2M (spec 2026-12-06, § 6.7) — transition-only
+    # comme app_offline : UNE alerte warning par impasse. Elle se fonde sur la
+    # ligne d'état persistante, pas sur les refus : elle survit au redémarrage du
+    # Hub et ne dépend pas de la cadence de l'app. Métrique en minutes, seuil en
+    # secondes ; strictement >.
+    # Ré-armement (dans `_fire_transition_only`, AVANT le fire) : le slug sort
+    # de la métrique — sa clé est purgée, l'alerte peut re-sonner — quand la
+    # ligne d'état est effacée (jeton émis pour le compte propriétaire, app
+    # supprimée) OU quand l'impasse cesse d'être déclarée alors que la ligne
+    # persiste (vivacité, compte inactif). Le vérificateur ne sait pas notifier
+    # une résolution : l'admin n'est pas prévenu de la fin de l'épisode.
+    # Clé absente des métriques = lecture en échec de ce tour (cf. collect_metrics) :
+    # la famille est sautée, ni purge ni émission. « Illisible » n'est pas « plus
+    # d'impasse » — qui lui se lit `{}` et ré-arme : purger sur un échec de
+    # lecture ferait re-sonner l'alerte au tour suivant.
+    m2m_orphan = metrics.get("m2m_orphan")
+    if m2m_orphan is not None:
+        alerts.extend(_fire_transition_only(
+            state, now,
+            prefix="m2m_orphan_credentials:",
+            tracked=m2m_orphan,
+            silent_when=lambda minutes: minutes * 60 <= thresholds.get("m2m_orphan_alert_after_s", 600),
+            priority="warning",
+            title=lambda slug, minutes: f"🔑 Identifiants M2M orphelins : {slug}",
+            # Pas de régénération à l'aveugle : le jeton M2M vit 60 minutes par
+            # défaut (M2M_ACCESS_TOKEN_EXPIRE_MINUTES), une app saine qui n'en a
+            # pas émis depuis orphan_since paraît orpheline si un tiers envoie
+            # des ré-inscriptions sans jeton pour son slug — et régénérer son
+            # secret casserait une app saine.
+            body=lambda slug, minutes: (
+                f"L'app {slug} est refusée à sa ré-inscription depuis ~{int(minutes)} min "
+                f"sans que son compte de service propriétaire n'ait émis de jeton. "
+                f"À vérifier en premier, dans l'Audit (erreurs de /api/auth/token, "
+                f"identifiant tenté) : que ce compte échoue bien à obtenir un jeton. "
+                f"Action requise dans ce cas : régénérer le secret de son compte "
+                f"de service propriétaire."
             ),
-            "priority": "warning",
-        }
-        action = ALERT_ACTIONS.get(key)
-        if action:
-            alert["action_url"] = action["action_url"]
-            alert["action_label"] = action["action_label"]
-        alerts.append(alert)
+            # Clé dynamique : résolue par préfixe, jamais par ALERT_ACTIONS.get(key).
+            action_for=_action_for,
+        ))
 
     return alerts
 
@@ -234,6 +322,7 @@ def thresholds_from_settings() -> dict:
         "bf_login_max": s.alert_bf_login_max,
         "bf_ip_max": s.alert_bf_ip_max,
         "bf_m2m_max": s.alert_bf_m2m_max,
+        "m2m_orphan_alert_after_s": s.m2m_autoheal_alert_after_s,
     }
 
 
@@ -243,13 +332,14 @@ def thresholds_from_settings() -> dict:
 
 async def collect_metrics() -> dict:
     """Collecte légère : 2 comptes + 3 GROUP BY brute-force (fenêtre 60 s)
-    + compteurs mémoire + santé apps."""
+    + impasses d'identifiants M2M + compteurs mémoire + santé apps."""
     from datetime import timedelta
 
     from sqlalchemy import func, select
 
     from app.database import async_session_maker
     from app.health_checker import get_all_health_statuses
+    from app.m2m_heal import declared_impasses
     from app.models import AuditLog, ErrorLog, utcnow
     from app.routes.events import (
         _connected_clients,
@@ -316,6 +406,18 @@ async def collect_metrics() -> dict:
             )
         ).all()
 
+        # Impasses d'identifiants M2M (spec 2026-12-06, § 6.7) : slug → minutes
+        # depuis orphan_since. En dernier dans la session, et isolée : aucune
+        # autre requête n'est encadrée, un échec de celle-ci ne doit donc
+        # faire sauter ni les autres métriques ni les alertes du tour.
+        # « Illisible » n'est pas « plus d'impasse » : en cas d'échec la clé
+        # reste ABSENTE des métriques — une clé vide ré-armerait les alertes.
+        try:
+            m2m_orphan = await declared_impasses(db)
+        except Exception as e:
+            logger.warning(f"⚠️ Impasses M2M non lues, famille d'alertes sautée pour ce tour : {e}")
+            m2m_orphan = None
+
     now = time.time()
     # Seuls les 'unhealthy' (conteneur actif mais injoignable) arment le
     # tracking offline : 'stopped' (app volontairement arrêtée, statut Docker)
@@ -332,7 +434,7 @@ async def collect_metrics() -> dict:
         slug: (now - since) / 60 for slug, since in _offline_since.items()
     }
 
-    return {
+    metrics: dict = {
         "error_count_10m": int(error_count),
         "auth_failures_10m": int(auth_failures),
         "sse_auth_failures_1h": sse_auth_failures_last_hour(),
@@ -345,6 +447,10 @@ async def collect_metrics() -> dict:
             "m2m": {cid: int(c) for cid, c in m2m_groups},
         },
     }
+    # `None` = lecture en échec : la clé reste absente, evaluate_alerts saute la famille.
+    if m2m_orphan is not None:
+        metrics["m2m_orphan"] = m2m_orphan
+    return metrics
 
 
 async def deliver_alerts(alerts: List[dict]) -> int:
