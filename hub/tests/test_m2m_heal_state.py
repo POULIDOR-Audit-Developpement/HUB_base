@@ -524,10 +524,11 @@ async def test_gate_ignores_invalid_token_refusal(client, async_session, jeton):
     """Garde : le refus « Token M2M invalide ou expiré » — jeton présent mais
     invalide (helper `_service_account_from_m2m_token`, avant la porte) —
     n'alimente pas l'état. La spec (§ 6.2) ne compte que les refus « jeton
-    absent » : un jeton reconnu, même périmé, n'atteste pas un secret perdu."""
+    absent » : une requête qui présente un jeton, même invalide ou périmé,
+    n'atteste pas un secret perdu."""
     await _seed_guard_app(async_session)
     if jeton == "expire":
-        bearer, _, _ = create_access_token(OWNER_CLIENT_ID, apps={"guard-app": "owner"},
+        bearer, _, _ = create_access_token(OWNER_CLIENT_ID, apps={},
                                            expires_delta=timedelta(seconds=-60), is_service_account=True)
     else:
         bearer = "ce-jeton-est-invalide"

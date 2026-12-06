@@ -237,7 +237,7 @@ async def run_tick(db: AsyncSession, *, now: datetime | None = None) -> list[str
         await db.execute(select(M2MHealState).order_by(M2MHealState.app_slug))
     ).scalars().all()
     cleared: list[str] = []
-    reasons: list[str] = []
+    motifs: list[str] = []
     for state in states:
         slug = state.app_slug
         app = await load_app_with_sas(db, slug)
@@ -245,18 +245,18 @@ async def run_tick(db: AsyncSession, *, now: datetime | None = None) -> list[str
             owner_sa = _owner_sa(app)
             if owner_sa is None or not _sa_in_use(state, owner_sa):
                 continue
-            reason = "jeton émis par le compte propriétaire"
+            motif = "jeton émis par le compte propriétaire"
         else:
-            reason = "application supprimée"
+            motif = "application supprimée"
         await clear_state(db, slug)
         cleared.append(slug)
-        reasons.append(reason)
+        motifs.append(motif)
     if cleared:
         await db.commit()
     # Journalisé APRÈS le commit : un effacement qui ne tient pas en base n'a
     # pas eu lieu (un commit en échec remonte à la boucle, en avertissement).
-    for slug, reason in zip(cleared, reasons):
-        logger.info(f"🧹 État d'impasse M2M effacé pour '{slug}' ({reason})")
+    for slug, motif in zip(cleared, motifs):
+        logger.info(f"🧹 État d'impasse M2M effacé pour '{slug}' ({motif})")
     return cleared
 
 

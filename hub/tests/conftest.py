@@ -164,11 +164,14 @@ def _docker_daemon_unreachable(monkeypatch):
     socket Unix de l'hôte comme par le proxy de socket d'une pile de test.
 
     `tcp://127.0.0.1:1` (port fermé) : refus de connexion immédiat. La variable
-    est posée pour CHAQUE test : `docker.from_env()` la lit à chaque appel, aucun
-    test ne peut donc plus atteindre le démon réel, quel que soit l'environnement
-    qui lance la suite. Un test qui a besoin d'un démon le simule (convention des
-    fixtures `_health_checker_docker_neutralized` et voisines) ou pose son propre
-    `DOCKER_HOST` par-dessus.
+    est posée pour CHAQUE test et `docker.from_env()` la lit à chaque appel : tout
+    client Docker créé pendant un test vise le port fermé, quel que soit
+    l'environnement qui lance la suite. Un test qui a besoin d'un démon le simule
+    (convention des fixtures `_health_checker_docker_neutralized` et voisines) ou
+    pose son propre `DOCKER_HOST` par-dessus.
+    Portée fonction : une fixture de portée module ou session, elle, s'exécute
+    AVANT cette parade — aucune n'appelle Docker à ce jour, à ne pas oublier si
+    une devait le faire.
     """
     monkeypatch.setenv("DOCKER_HOST", "tcp://127.0.0.1:1")
 
