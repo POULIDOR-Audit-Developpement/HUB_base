@@ -5,6 +5,40 @@
 
 ---
 
+## [3.124.0] - 6 décembre 2026
+
+### 🧭 Impasses M2M : le Hub mémorise les refus de ré-inscription et alerte
+
+> Livraison 2 de l'auto-réparation des identifiants M2M orphelins. Aucun accès Docker dans cette version : la réparation automatique arrive dans une livraison ultérieure.
+
+- **Table `m2m_heal_state`** (migration `073`, idempotente ; modèle `M2MHealState`) : une ligne par slug d'app — `refusals`, `orphan_since`, `last_refusal_at`, `last_refusal_ip`, et les colonnes réservées à la réparation (`heal_times`, `last_heal_at`, `gave_up_at`, `last_error`, `pending_secret_enc`, `pending_since`). L'état survit à un redémarrage du Hub et aux tentatives espacées.
+- **Alimentation** : chaque refus « jeton absent » à la porte de ré-inscription (`POST /api/apps/register`, depuis une adresse Docker autorisée) incrémente la ligne par un upsert atomique (`INSERT … ON CONFLICT DO UPDATE`, PostgreSQL comme SQLite), commité explicitement avant le 401. Un refus « compte non propriétaire » ou « jeton invalide » ne compte pas.
+- **Évaluation** (`hub/app/m2m_heal.py`, `assess_impasse` — pure) : impasse déclarée à partir de 3 refus (`M2M_AUTOHEAL_MIN_REFUSALS`), si le dernier refus date de moins d'une heure (`M2M_AUTOHEAL_LIVENESS_S`), si le compte propriétaire existe et est actif, si l'app est approuvée et ni atelier ni distante, et si le compte n'a émis aucun jeton depuis `orphan_since`.
+- **Alerte `m2m_orphan_credentials:<slug>`** (`alert_checker.py`) : priorité warning, émise 10 minutes après `orphan_since` (`M2M_AUTOHEAL_ALERT_AFTER_S`), ré-armée quand la ligne d'état disparaît — aucune notification de résolution, elle peut re-sonner. Son corps invite à vérifier d'abord l'échec du jeton du compte propriétaire. Les familles « transition-only » (`app_offline`, M2M) partagent un helper `_fire_transition_only` ; un échec de lecture de l'état fait sauter la famille au lieu de la purger.
+- **Tick d'une minute** (`M2M_AUTOHEAL_TICK_S`, 0 = désactivé) : efface les lignes d'impasse résolues (jeton émis par le compte propriétaire) et celles des apps supprimées, avec une ligne de journal par effacement. Démarré et arrêté par le lifespan.
+- **Réglages** : `M2M_AUTOHEAL_MIN_REFUSALS`, `M2M_AUTOHEAL_LIVENESS_S`, `M2M_AUTOHEAL_ALERT_AFTER_S`, `M2M_AUTOHEAL_TICK_S` — dans `config.py`, le bloc `environment` de `hub-api` et `.env.example`. `docs/GUIDE_ADMIN.md` § 401 complété.
+
+### 🔐 Erreurs 401 : le nom de l'app dans la ligne d'erreur
+
+- La porte de ré-inscription rattache le slug à ses exceptions 401 ; le handler global le journalise dans `error_logs.source_app_slug` (valeur de l'exception, prioritaire sur l'en-tête `X-Slug`).
+- L'en-tête `X-Slug` est tronqué à 50 caractères avant écriture dans `error_logs` et `audit_logs` : une valeur plus longue faisait perdre la ligne sous PostgreSQL.
+- La porte rend toujours le 401, même si l'écriture de l'état d'impasse échoue (rollback et avertissement journalisés).
+
+### 🔑 Fichier de secrets : nommé d'après l'app propriétaire, jamais celui d'un autre compte
+
+- `regenerate_client_secret` nomme le fichier d'après l'app liée dont le compte est propriétaire au sens de la convention de nom, à défaut `sa_sa_id<id>.env`. La convention de nom et ses helpers vivent dans `hub/app/sa_owner.py`, ré-exportés par `routes/apps.py`.
+- `save_service_account_credentials` n'écrase jamais un fichier `sa_<nom>.env` dont le `CLIENT_ID` désigne un autre compte (ou dont le `CLIENT_ID` est illisible) : écriture dérivée en `sa_cid_<client_id>.env`, avec avertissement. La règle vaut pour tous ses appelants.
+- **Après déploiement** : un fichier de secrets écrasé avant cette version n'est pas réparé par une régénération de son vrai propriétaire. Vérifier le `CLIENT_ID` de tout fichier `sa_*.env` douteux, puis le renommer ou le supprimer (procédure dans `docs/GUIDE_ADMIN.md` § 401).
+
+### 🧪 Tests : la suite n'atteint plus le démon Docker réel
+
+- **Incident du 06/12/2026** : `test_vpn.py::TestVpnToggle::test_toggle_enable` atteignait le vrai démon Docker (socket de l'hôte, ou proxy de socket d'une pile de test) et **redémarrait le conteneur VPN** à chaque suite complète. Fixture `autouse` `_docker_daemon_unreachable` dans `conftest.py` : `DOCKER_HOST` vise un port fermé pour chaque test.
+- `test_register_rotation_syncs_secrets_file.py` passe désormais aussi lorsque `SECRETS_ENCRYPTION_KEY` est définie (il échouait dans l'image).
+- Tests de réglages rendus indépendants de l'environnement ; forme atomique de l'upsert épinglée pour SQLAlchemy 2.0 comme 2.1.
+- **83 tests de plus** (2 431 sur l'hôte ; 16 avertissements pré-existants, aucun nouveau).
+
+---
+
 ## [3.123.3] - 4 décembre 2026
 
 ### 🐛 Register : la rotation du secret M2M synchronise désormais `sa_<slug>.env` — fin des credentials fichier ≠ hash DB
