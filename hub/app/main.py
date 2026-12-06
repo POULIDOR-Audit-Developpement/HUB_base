@@ -774,11 +774,13 @@ async def _log_error_to_db(
     try:
         request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
         # App source : le slug rattaché à l'exception là où l'app visée est
-        # connue (ex. porte de ré-inscription) prime sur l'en-tête X-Slug,
-        # tronqué à la taille de la colonne par sécurité.
+        # connue (ex. porte de ré-inscription) prime sur l'en-tête X-Slug.
+        # L'un ou l'autre est tronqué à la taille de la colonne (50) : sous
+        # PostgreSQL, une valeur plus longue fait perdre toute la ligne,
+        # avalée en avertissement.
         source_app_slug = (
-            source_app_slug[:50] if source_app_slug
-            else getattr(request.state, "source_app_slug", None)
+            (source_app_slug or getattr(request.state, "source_app_slug", None) or "")[:50]
+            or None
         )
 
         # Import local (pattern des tâches) : respecte le patch test de

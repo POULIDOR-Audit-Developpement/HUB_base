@@ -51,6 +51,21 @@ async def test_error_log_keeps_x_slug_header_when_exception_has_none(client: Asy
     assert logs[-1].source_app_slug == "from-header"
 
 
+@pytest.mark.asyncio
+async def test_error_log_truncates_x_slug_header_to_column_size(client: AsyncClient, async_session):
+    """L'en-tête X-Slug est tronqué à la taille de la colonne (50), comme l'est
+    le slug porté par l'exception. Sinon, sous PostgreSQL, une valeur trop
+    longue fait perdre toute la ligne d'erreur, avalée en avertissement — un
+    moyen trivial de masquer ses propres lignes. La base de test (SQLite)
+    n'applique pas la taille : sans troncature, la ligne garde les 80 signes."""
+    slug = "a" * 80
+    response = await client.get("/api/does-not-exist", headers={"X-Slug": slug})
+    assert response.status_code == 404
+    logs = await _logs(async_session, "/api/does-not-exist")
+    assert len(logs) == 1, "la ligne d'erreur doit être journalisée, jamais perdue"
+    assert logs[0].source_app_slug == slug[:50]
+
+
 # --- Compléments aux deux tests ci-dessus : priorité sur l'en-tête et second motif de refus ---
 
 async def _app_with_owner_sa(async_session, *, linked: ServiceAccount = None) -> None:
