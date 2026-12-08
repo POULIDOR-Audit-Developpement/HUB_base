@@ -531,6 +531,75 @@ async def delete_service_account(
     notify_event("service_accounts_updated", {"action": "deleted", "sa_id": service_account_id, "sa_name": sa_name})
 
 
+def _write_credentials_file(sa: ServiceAccount, new_secret: str) -> Optional[str]:
+    """Copie chiffrée des identifiants après rotation, avec le nommage de la
+    livraison 2. Rend le chemin écrit, None sans application liée.
+
+    Nom : une app liée dont le compte est propriétaire AU SENS DE LA CONVENTION DE
+    NOM, et elle seule ; à défaut `sa_id<id>`. Ni `applications[0]` (ordre non
+    garanti, app possiblement celle d'un autre compte), ni l'app unique d'un compte
+    qui n'en est pas propriétaire : il occuperait le nom canonique de l'app —
+    la garde de `save_service_account_credentials` empêche d'écraser, pas d'occuper.
+    """
+    if not sa.applications:
+        return None
+    owner = next(
+        (app for app in sa.applications if is_owner_service_account(sa, app.slug, app.name)),
+        None,
+    )
+    app_slugs = [app.slug for app in sa.applications]
+    secrets_file = save_service_account_credentials(
+        name=owner.slug if owner else f"sa_id{sa.id}",
+        client_id=sa.client_id,
+        client_secret=new_secret,
+        app_slugs=app_slugs
+    )
+    logger.info(f"🔄 Secret régénéré pour SA '{sa.name}', fichier mis à jour: {secrets_file}")
+    return secrets_file
+
+
+async def rotate_sa_secret(db: AsyncSession, sa: ServiceAccount, *, details: str, user_id: int | None = None) -> str:
+    """Rotation du client_secret d'un service account (partagée par le endpoint
+    admin et la réparation automatique M2M).
+
+    Nouveau secret (`ServiceAccount.generate_client_secret()`), hash en base
+    (commit), copie chiffrée dans le fichier de credentials avec le nommage de
+    la livraison 2 (`_write_credentials_file`), audit `sa_secret_regenerated`
+    (commit). Rend le nouveau secret en clair — à ne présenter qu'UNE SEULE
+    FOIS.
+
+    `sa.applications` doit être chargée avant l'appel (selectinload) : la copie
+    la lit et la relation est lazy="raise".
+
+    Le chemin réellement écrit (dérivation `sa_cid_*` comprise — seule
+    `save_service_account_credentials` décide de la cible) est posé sur
+    l'attribut transient `sa._secrets_file`, hors base : `regenerate_client_secret`
+    le restitue tel quel dans sa réponse, sans re-dériver le nommage ni réécrire
+    le fichier.
+    """
+    # Générer un nouveau secret
+    new_secret = ServiceAccount.generate_client_secret()
+    sa.client_secret_hash = get_password_hash(new_secret)
+    
+    await db.commit()
+    
+    secrets_file = _write_credentials_file(sa, new_secret)
+    # Chemin réel pour la réponse du endpoint (None sans app liée)
+    sa._secrets_file = secrets_file
+
+    # Audit de la rotation (l'ancien secret est invalidé immédiatement :
+    # opération sensible qui doit rester imputable — cf. incidents SA 11/2026).
+    await log_action(
+        db=db, user_id=user_id,
+        action="sa_secret_regenerated",
+        target=sa.name, service_account_id=sa.id,
+        details=details,
+    )
+    await db.commit()
+    
+    return new_secret
+
+
 @router.post("/{service_account_id}/regenerate-secret", response_model=ServiceAccountCreated)
 async def regenerate_client_secret(
     service_account_id: int,
@@ -557,42 +626,11 @@ async def regenerate_client_secret(
             detail="Service account non trouvé"
         )
     
-    # Générer un nouveau secret
-    new_secret = ServiceAccount.generate_client_secret()
-    sa.client_secret_hash = get_password_hash(new_secret)
-    
-    await db.commit()
-    
-    # Mettre à jour le fichier de credentials si le compte a une application liée.
-    # Nom : une app liée dont le compte est propriétaire AU SENS DE LA CONVENTION DE
-    # NOM, et elle seule ; à défaut `sa_id<id>`. Ni `applications[0]` (ordre non
-    # garanti, app possiblement celle d'un autre compte), ni l'app unique d'un compte
-    # qui n'en est pas propriétaire : il occuperait le nom canonique de l'app —
-    # la garde de `save_service_account_credentials` empêche d'écraser, pas d'occuper.
-    secrets_file = None
-    if sa.applications:
-        owner = next(
-            (app for app in sa.applications if is_owner_service_account(sa, app.slug, app.name)),
-            None,
-        )
-        app_slugs = [app.slug for app in sa.applications]
-        secrets_file = save_service_account_credentials(
-            name=owner.slug if owner else f"sa_id{sa.id}",
-            client_id=sa.client_id,
-            client_secret=new_secret,
-            app_slugs=app_slugs
-        )
-        logger.info(f"🔄 Secret régénéré pour SA '{sa.name}', fichier mis à jour: {secrets_file}")
-    
-    # Audit de la rotation (l'ancien secret est invalidé immédiatement :
-    # opération sensible qui doit rester imputable — cf. incidents SA 11/2026).
-    await log_action(
-        db=db, user_id=admin.id,
-        action="sa_secret_regenerated",
-        target=sa.name, service_account_id=sa.id,
+    new_secret = await rotate_sa_secret(
+        db, sa,
         details="Rotation du client_secret M2M (ancien secret invalidé)",
+        user_id=admin.id,
     )
-    await db.commit()
     
     return ServiceAccountCreated(
         id=sa.id,
@@ -600,7 +638,7 @@ async def regenerate_client_secret(
         description=sa.description,
         client_id=sa.client_id,
         client_secret=new_secret,  # ⚠️ Affiché une seule fois!
-        secrets_file=secrets_file,  # 📁 Fichier mis à jour
+        secrets_file=sa._secrets_file,  # 📁 Fichier mis à jour
         is_active=sa.is_active,
         can_admin_read=sa.can_admin_read,
         created_at=sa.created_at,

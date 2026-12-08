@@ -25,10 +25,23 @@ import logging
 import re
 
 import pytest
+from sqlalchemy import select
 
-from app.models import Application, ServiceAccount
+from app.models import Application, ServiceAccount, AuditLog
 from app.routes.service_accounts import decrypt_secret, save_service_account_credentials
 from tests.conftest import get_auth_header
+
+
+async def _seed_owner_sa(session):
+    """Compte propriétaire d'une app liée (convention de nom) : le cas nominal
+    de la rotation — le fichier de secrets porte le slug de l'app."""
+    bal = Application(name="Facturation Pro", slug="facturation-pro", api_url="http://localhost:8000")
+    sa = ServiceAccount(name="SA - Facturation Pro", client_id="sa_bal00000000000000000000001",
+                        client_secret_hash="x", is_active=True)
+    sa.applications.append(bal)
+    session.add_all([bal, sa])
+    await session.commit()
+    return sa
 
 
 def test_save_never_overwrites_another_accounts_file(tmp_path, monkeypatch):
@@ -191,3 +204,19 @@ async def test_regenerate_secret_without_app_writes_no_file(client, admin_token,
     assert response.status_code == 200
     assert response.json()["secrets_file"] is None
     assert not list(tmp_path.glob("*.env"))
+
+
+@pytest.mark.asyncio
+async def test_regenerate_secret_delegates_to_rotate_sa_secret(client, admin_token, async_session, tmp_path, monkeypatch):
+    """Filet de l'extraction de `rotate_sa_secret` : la factorisation ne change
+    rien au comportement observable du endpoint (hash renouvelé en base,
+    audit `sa_secret_regenerated` unique)."""
+    monkeypatch.setattr("app.routes.service_accounts.SECRETS_DIR", tmp_path)
+    sa = await _seed_owner_sa(async_session)
+    before = sa.client_secret_hash
+    response = await client.post(f"/api/service-accounts/{sa.id}/regenerate-secret", headers=get_auth_header(admin_token))
+    assert response.status_code == 200
+    await async_session.refresh(sa)
+    assert sa.client_secret_hash != before
+    actions = [a.action for a in (await async_session.execute(select(AuditLog))).scalars().all()]
+    assert actions.count("sa_secret_regenerated") == 1
