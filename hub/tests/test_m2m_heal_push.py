@@ -2,13 +2,26 @@
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 """
-Localisation du conteneur API d'une app pour la réparation M2M (spec
-2026-12-06, § 6.3.1) : `find_api_containers` pur — statut `running`,
-`APP_SLUG=<slug>` dans l'environnement, service compose `api` (à défaut nom
-`<slug>-api`), hors atelier (projet ne finissant pas par `-ws`) — et
-`find_api_container` : exactement un candidat, sinon `HealError`. Aucun test
-ne touche au Docker réel : `_list_containers` est toujours remplacé.
+Réparation M2M côté Hub — localisation du conteneur puis poussée des
+identifiants (spec 2026-12-06, § 6.3.1 et § 6.3.3, annexe A).
+
+Localisation : `find_api_containers` pur — statut `running`, `APP_SLUG=<slug>`
+dans l'environnement, service compose `api` (à défaut nom `<slug>-api`), hors
+atelier (projet ne finissant pas par `-ws`) — et `find_api_container` :
+exactement un candidat, sinon `HealError`.
+
+Poussée : `push_credentials` écrit `.hub_credentials` sous le compte
+applicatif (propriétaire du dossier de stockage), le secret transporté par la
+variable d'environnement de l'exec `HUB_M2M_PAYLOAD` (base64) — jamais en
+argument ni sur une ligne de commande ; repli unique sous `root` limité à
+ouvrir le dossier. Aucun test ne touche au Docker réel : `_list_containers`
+est toujours remplacé et `exec_run` est simulé par `_FakeExec` ; seul
+`test_push_script_writes_expected_file` exécute le vrai script shell via
+subprocess sur `tmp_path`.
 """
+import base64
+import os
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -54,3 +67,79 @@ async def test_no_candidate(monkeypatch):
     with pytest.raises(HealError) as exc:
         await m2m_heal.find_api_container("app-a")
     assert exc.value.reason == "container_not_found"
+
+
+# ---------------------------------------------------------------------------
+# Poussée des identifiants (spec § 6.3.3, annexe A)
+# ---------------------------------------------------------------------------
+
+
+def test_storage_dir_default_and_env_override():
+    empty = SimpleNamespace(attrs={"Config": {"Env": ["APP_SLUG=app-a", "HUB_CLIENT_STORAGE_DIR="]}})
+    assert m2m_heal.storage_dir(empty) == "/app/storage"
+    no_env = SimpleNamespace(attrs={"Config": {"Env": ["APP_SLUG=app-a"]}})
+    assert m2m_heal.storage_dir(no_env) == "/app/storage"
+    custom = SimpleNamespace(attrs={"Config": {"Env": ["APP_SLUG=app-a", "HUB_CLIENT_STORAGE_DIR=/data/hub"]}})
+    assert m2m_heal.storage_dir(custom) == "/data/hub"
+
+
+class _FakeExec:
+    """Conteneur factice : exec_run enregistre (script, user, environment) et suit un scénario."""
+
+    def __init__(self, *, uid_out="1000:1000", version_out="1.2.3\n", push_exits=(0, 0),
+                 push_out=('86 600 appuser\n', '86 600 appuser\n')):
+        self.calls: list = []
+        self.uid_out = uid_out          # verbatim du brief : assignations omises,
+        self.version_out = version_out  # requises par exec_run (correctif mécanique)
+        self._it = iter(zip(push_exits, push_out))
+
+    def exec_run(self, cmd, user="", environment=None, **kwargs):
+        script = cmd[-1]
+        self.calls.append((script, user, environment))
+        if "stat -c \"%u:%g\"" in script:
+            return (0, self.uid_out)
+        if script.startswith("sed -n"):
+            return (0, self.version_out)
+        if "base64 -d" in script:
+            code, out = next(self._it)
+            return (code, out)
+        return (0, "prep_ok\n")
+
+
+@pytest.mark.asyncio
+async def test_push_runs_as_storage_owner_and_keeps_secret_out_of_args():
+    c = _FakeExec()
+    out = await m2m_heal.push_credentials(c, client_id="sa_x", secret="le-secret", version="9.9.9")
+    assert out["uid"] == "1000" and out["gid"] == "1000"
+    pushes = [call for call in c.calls if "base64 -d" in call[0]]
+    assert len(pushes) == 1
+    script, user, environment = pushes[0]
+    assert user == "1000:1000"                      # jamais le compte par défaut
+    assert "le-secret" not in script and "le-secret" not in str(environment)   # transport base64
+    assert base64.b64decode(environment["HUB_M2M_PAYLOAD"]).decode() == "sa_x\nle-secret\n1.2.3"
+
+
+@pytest.mark.asyncio
+async def test_push_falls_back_to_root_once_then_denied():
+    c = _FakeExec(push_exits=(1, 1, 0), push_out=("sh: 1: cannot create …: Permission denied\n",) * 2 + ("86 600 appuser\n",))
+    out = await m2m_heal.push_credentials(c, client_id="sa_x", secret="le-secret", version="")
+    opens = [call for call in c.calls if "chmod 777" in call[0]]
+    assert len(opens) == 1 and opens[0][1] == "root"   # un seul repli, limité à ouvrir le dossier
+    assert out["mode"] == "600"
+
+
+@pytest.mark.asyncio
+async def test_push_denied_after_fallback():
+    c = _FakeExec(push_exits=(1, 1), push_out=("cannot create …: Permission denied\n",) * 2)
+    with pytest.raises(HealError) as exc:
+        await m2m_heal.push_credentials(c, client_id="sa_x", secret="le-secret", version="")
+    assert exc.value.reason == "push_denied"
+
+
+def test_push_script_writes_expected_file(tmp_path):
+    payload = base64.b64encode("sa_x\nle-secret\n1.2.3".encode()).decode()
+    subprocess.run(["sh", "-c", m2m_heal.SCRIPT_PUSH.format(dir=str(tmp_path))],
+                   env={**os.environ, "HUB_M2M_PAYLOAD": payload}, check=True, capture_output=True)
+    target = tmp_path / ".hub_credentials"
+    assert target.read_text() == "sa_x\nle-secret\n1.2.3"
+    assert oct(target.stat().st_mode & 0o777) == "0o600"

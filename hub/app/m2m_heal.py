@@ -12,11 +12,18 @@ ne commite : la porte ou l'appelant en décide.
 Tick : `run_tick` efface les lignes d'état résolues ou sans app, et commite
 ses effacements — chacun journalisé avec son motif ;
 `periodic_m2m_heal_tick` l'exécute toutes les
-`m2m_autoheal_tick_s` secondes, chaque tour dans une session neuve. Aucune
-réparation dans cette livraison.
+`m2m_autoheal_tick_s` secondes, chaque tour dans une session neuve.
+
+Réparation : `find_api_container` désigne l'unique conteneur API de l'app
+(§ 6.3.1) ; `push_credentials` y écrit `.hub_credentials` sous le compte
+applicatif (propriétaire du dossier de stockage), avec un repli unique sous
+root limité à ouvrir le dossier (§ 6.3.3, annexe A). Le secret ne voyage que
+par la variable d'environnement de l'exec `HUB_M2M_PAYLOAD` (base64) : jamais
+en argument ni sur une ligne de commande d'un processus.
 """
 
 import asyncio
+import base64
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -391,3 +398,146 @@ async def find_api_container(slug: str) -> Any:
     if len(found) > 1:
         raise HealError("container_ambiguous", detail=", ".join(sorted(c.name for c in found)))
     return found[0]
+
+
+# ---------------------------------------------------------------------------
+# Poussée des identifiants dans le conteneur (spec § 6.3.3, annexe A)
+# ---------------------------------------------------------------------------
+
+def storage_dir(container) -> str:
+    """Le dossier de stockage des identifiants dans le conteneur (§ 6.3.3b) :
+    `HUB_CLIENT_STORAGE_DIR` de son environnement déclaré s'il est non vide,
+    sinon `/app/storage`."""
+    for entry in _container_env(container):
+        if entry.startswith("HUB_CLIENT_STORAGE_DIR="):
+            value = entry.split("=", 1)[1]
+            if value:
+                return value
+    return "/app/storage"
+
+
+def _denied(output: str) -> bool:
+    """La sortie d'exec signale-t-elle un refus de permission ? (annexe A :
+    dossier appartenant à root, fichiers intégrés à l'image)."""
+    return "Permission denied" in output or "Operation not permitted" in output
+
+
+def _truncated(output: str, limit: int = 200) -> str:
+    """Sortie d'exec réduite pour un `detail` d'`HealError` journalisable."""
+    return output.strip()[:limit]
+
+
+# Scripts `sh -c` exécutés dans le conteneur, `{dir}` à formater. Le prototype
+# de l'annexe A est conservé tel quel ; l'implémentation fixe en plus le compte
+# de l'exec (§ 6.3.3a — le prototype tournait sous le compte par défaut, qui
+# était déjà le compte applicatif sur les deux apps essayées).
+
+# uid:gid du propriétaire du dossier de stockage, à défaut du fichier
+# d'identifiants existant — sous le compte par défaut, un `stat` ne demande
+# aucune capacité.
+SCRIPT_UID = (
+    'stat -c "%u:%g" "{dir}" 2>/dev/null'
+    ' || stat -c "%u:%g" "{dir}/.hub_credentials" 2>/dev/null'
+)
+
+# Troisième ligne du fichier existant (version), lue sous le compte applicatif ;
+# vide si le fichier est absent ou sans troisième ligne — l'appelant la remplace
+# alors par la version du conteneur (§ 6.3.3b).
+SCRIPT_READ_VERSION = 'sed -n "3p" "{dir}/.hub_credentials" 2>/dev/null || true'
+
+# Écriture atomique de `.hub_credentials` (mode 600) sous le compte applicatif.
+# Le contenu décode `HUB_M2M_PAYLOAD` (base64 de « client_id », « secret »,
+# « version » séparés par des sauts de ligne)
+# : jamais en argument ni sur une ligne de commande. Temporaire nettoyé par le
+# trap (piège annexe A : un échec à mi-course ne doit pas laisser un fichier
+# en clair), taille vérifiée contre le contenu envoyé.
+SCRIPT_PUSH = """set -e; umask 077; f="{dir}/.hub_credentials"; t="$f.tmp.$$"
+trap 'rm -f "$t"' EXIT
+printf %s "$HUB_M2M_PAYLOAD" | base64 -d > "$t"; chmod 600 "$t"; mv -f "$t" "$f"
+if [ "$(stat -c %s "$f")" != "$(printf %s "$HUB_M2M_PAYLOAD" | base64 -d | wc -c)" ]; then
+  printf 'unexpected size %s\\n' "$(stat -c %s "$f")"; exit 3
+fi
+stat -c "%s %a %U" "$f\""""
+
+# Repli, une seule fois par réparation, sous root : retirer le fichier périmé
+# et les temporaires, ouvrir le dossier, rouvrir les locks. Jamais de `chown`
+# (piège annexe A : `docker exec -u root` n'a ni CAP_CHOWN ni
+# CAP_DAC_OVERRIDE) — la seconde poussée sous le compte applicatif devient
+# propriétaire du fichier.
+SCRIPT_OPEN = """set -e; d="{dir}"
+rm -f "$d"/.hub_credentials.tmp.* "$d/.hub_credentials"
+chmod 777 "$d"
+chmod 666 "$d/.hub_register.lock" "$d/hub_jwks_cache.json" 2>/dev/null || true"""
+
+
+async def exec_sh(container, script: str, *, user: str = "", environment: dict | None = None) -> tuple[int, str]:
+    """Un `sh -c` dans le conteneur via le SDK Docker (`exec_run` bloquant,
+    relégué à un fil : n'appartient pas à la boucle d'événements). Rend le
+    couple (code de sortie, sortie stdout+stderr décodée)."""
+    result = await asyncio.to_thread(
+        container.exec_run, ["sh", "-c", script], user=user, environment=environment,
+    )
+    output = result[1]
+    if isinstance(output, bytes):
+        output = output.decode(errors="replace")
+    return result[0], output
+
+
+async def push_credentials(container, *, client_id: str, secret: str, version: str) -> dict:
+    """Écrit `.hub_credentials` dans le conteneur (§ 6.3.3b-d, annexe A) et
+    rend `{"uid", "gid", "mode", "owner"}` d'après le `stat` de la poussée.
+
+    Ordre : compte applicatif (uid:gid du propriétaire du dossier de stockage,
+    trouvé sous le compte par défaut) ; lecture de la troisième ligne du
+    fichier existant — vide, elle est remplacée par `version` (la version du
+    conteneur, à défaut vide) ; poussée sous ce compte, contenu transporté par
+    l'environnement d'exec `HUB_M2M_PAYLOAD` (base64) — le secret n'apparaît
+    ni en argument ni sur une ligne de commande. Refus de permission : un seul
+    repli sous root (`SCRIPT_OPEN`, limité à ouvrir le dossier) puis une
+    seconde poussée sous le compte applicatif ; si elle échoue encore, la
+    cause est dans l'app (§ 6.3.3d).
+
+    Lève `HealError("push_denied")` si la seconde poussée échoue encore,
+    `HealError("push_error", detail=<sortie tronquée>)` sinon (stat
+    illisible, taille rendue différente du contenu envoyé, etc.).
+    """
+    directory = storage_dir(container)
+
+    code, out = await exec_sh(container, SCRIPT_UID.format(dir=directory))
+    uid, _, gid = out.strip().partition(":")
+    if code != 0 or not uid or not gid:
+        raise HealError("push_error", detail=f"compte applicatif introuvable ({_truncated(out)})")
+    account = f"{uid}:{gid}"
+
+    code, out = await exec_sh(
+        container, SCRIPT_READ_VERSION.format(dir=directory), user=account,
+    )
+    third_line = out.strip()
+    content = f"{client_id}\n{secret}\n{third_line or version}"
+    payload = base64.b64encode(content.encode()).decode()
+
+    async def push_once() -> tuple[int, str]:
+        return await exec_sh(
+            container, SCRIPT_PUSH.format(dir=directory),
+            user=account, environment={"HUB_M2M_PAYLOAD": payload},
+        )
+
+    code, out = await push_once()
+    if code != 0 and _denied(out):
+        # Repli unique (§ 6.3.3c) : l'ouverture est best effort, c'est la
+        # seconde poussée qui décide ; le traçage (§ 6.3.6) appartient à
+        # l'orchestration (`heal_app`).
+        await exec_sh(container, SCRIPT_OPEN.format(dir=directory), user="root")
+        code, out = await push_once()
+        if code != 0:
+            raise HealError("push_denied")
+    elif code != 0:
+        raise HealError("push_error", detail=_truncated(out))
+
+    # `stat -c "%s %a %U"` : taille, mode, propriétaire — une taille différente
+    # du contenu envoyé est déjà rejetée par SCRIPT_PUSH (exit 3) ; ici seule
+    # la ligne attendue fait foi.
+    parts = out.strip().split()
+    if len(parts) != 3:
+        raise HealError("push_error", detail=_truncated(out))
+    return {"uid": uid, "gid": gid, "mode": parts[1], "owner": parts[2]}
