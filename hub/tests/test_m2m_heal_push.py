@@ -143,6 +143,46 @@ async def test_push_denied_after_fallback():
     assert exc.value.reason == "push_denied"
 
 
+@pytest.mark.asyncio
+async def test_push_size_mismatch_is_a_push_error():
+    """Le script de poussée quitte avec 3 quand la taille du fichier écrit
+    diffère du contenu envoyé (§ 6.3.3, taille vérifiée) : ce n'est pas un
+    refus de permission — aucun repli sous root, un seul essai — et la
+    poussée conclut `push_error`, la sortie du script en `detail` (la taille
+    rendue : journalisable, jamais de secret)."""
+    # La 2e valeur (0) est un appât non consommé : une seconde poussée
+    # n'appartient qu'au repli sur refus de permission (§ 6.3.3c).
+    c = _FakeExec(push_exits=(3, 0), push_out=("unexpected size 42\n", "86 600 appuser\n"))
+    with pytest.raises(HealError) as exc:
+        await m2m_heal.push_credentials(c, client_id="sa_x", secret="le-secret", version="")
+    assert exc.value.reason == "push_error"
+    assert exc.value.detail == "unexpected size 42"
+    pushes = [call for call in c.calls if "base64 -d" in call[0]]
+    assert len(pushes) == 1, "un seul essai : le repli n'est ouvert que sur un refus de permission"
+    assert not [call for call in c.calls if "chmod 777" in call[0]], "jamais de repli root"
+
+
+def test_push_script_exits_3_on_size_mismatch(tmp_path):
+    """Le contrat dont `push_credentials` tire `push_error` : le vrai script
+    compare la taille du fichier écrit au contenu décodé et quitte avec 3
+    (sortie « unexpected size ») quand elles diffèrent. Un `wc` truqué simule
+    l'écart ; le reste du script (`stat`, `base64`) est réel."""
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    shims = tmp_path / "shims"
+    shims.mkdir()
+    (shims / "wc").write_text("#!/bin/sh\necho 1\n")
+    (shims / "wc").chmod(0o755)
+    payload = base64.b64encode("sa_x\nle-secret\n1.2.3".encode()).decode()   # 20 octets
+    done = subprocess.run(
+        ["sh", "-c", m2m_heal.SCRIPT_PUSH.format(dir=str(storage))],
+        env={**os.environ, "HUB_M2M_PAYLOAD": payload, "PATH": f"{shims}:{os.environ['PATH']}"},
+        capture_output=True, text=True,
+    )
+    assert (done.returncode, done.stdout) == (3, "unexpected size 20\n")
+    assert "le-secret" not in done.stdout + done.stderr
+
+
 def test_push_script_writes_expected_file(tmp_path):
     payload = base64.b64encode("sa_x\nle-secret\n1.2.3".encode()).decode()
     subprocess.run(["sh", "-c", m2m_heal.SCRIPT_PUSH.format(dir=str(tmp_path))],
