@@ -65,10 +65,44 @@ Si un conteneur Docker est arrêté, le Hub le détecte automatiquement (`DOCKER
 2. ⚠️ Supprime aussi le service account associé
 3. Les backups existants sont conservés
 
-### Régénérer le secret d'un compte de service
+### Réparation automatique des identifiants M2M
+
+Quand une application approuvée est en impasse M2M — refus répétés au jeton
+(`M2M_AUTOHEAL_MIN_REFUSALS=3`), identifiants orphelins ou invalidés — le Hub peut
+la réparer seul : il fait tourner le secret du **compte de service propriétaire** de
+l'application, pousse les nouveaux identifiants **dans le conteneur** (transport
+chiffré, jamais affichés ni journalisés), attend que l'application les adopte et,
+si elle ne le fait pas dans le délai (`M2M_AUTOHEAL_ADOPT_TIMEOUT_S=420`), la
+redémarre quand `M2M_AUTOHEAL_RESTART=true`. Une réparation interrompue reprend
+sans seconde rotation ; au-delà de 3 réparations en 24 h, le Hub abandonne et
+alerte jusqu'au réarmement.
+
+**Déclenchement** : automatique quand `M2M_AUTOHEAL_ENABLED=true` (interrupteur,
+`false` par défaut — une rotation de secret et une exécution dans un conteneur ne
+s'activent pas sans décision de l'exploitant), ou manuel par un admin :
+
+```bash
+curl -X POST http://<IP_HUB>:8000/api/apps/<slug>/m2m-heal -H "Authorization: Bearer <jeton admin>"
+curl -X POST http://<IP_HUB>:8000/api/apps/<slug>/m2m-heal-reset -H "Authorization: Bearer <jeton admin>"  # efface l'état et l'abandon
+```
+
+**Traçage** : entrées d'audit `m2m_heal_*`, alerte « Identifiants M2M orphelins »,
+événement SSE vers les admins. Espacement global de 10 s entre réparations.
+
+**Préconditions et limites** : l'app doit être `approved`, locale, hors atelier,
+avec un compte propriétaire canonique unique et actif (deux comptes homonymes →
+refus `owner_ambiguous` : dédoublonnez les comptes de service). Une app dont le
+socle est antérieur à 2.46 ne relit le fichier d'identifiants qu'à sa tentative de
+ré-inscription : activez `M2M_AUTOHEAL_RESTART` ou redémarrez son conteneur après
+la poussée. Un ré-enregistrement réussi met à jour la fiche (version) mais ne
+réarme pas le drapeau **Active** si le scanner l'avait désactivée — basculez-la
+depuis **Administration → Applications**.
+
+### Régénérer le secret d'un compte de service (secours manuel)
 
 Une application ne peut réinscrire ou modifier sa fiche qu'avec le jeton de son
-compte de service (M2M). Si elle a perdu ses identifiants, le Hub lui répond
+compte de service (M2M). Si elle a perdu ses identifiants M2M et que la
+réparation automatique n'est pas disponible, le Hub lui répond
 `401 — Token M2M requis pour réinscrire cette application` :
 
 1. **Administration → Comptes de service** (outil « Service Accounts ») → bouton **Régénérer le secret** sur la ligne du compte de l'application

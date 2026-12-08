@@ -224,6 +224,19 @@ L'application est déjà inscrite et le Hub refuse de la réinscrire : elle a pe
 ses identifiants M2M ou présente un jeton invalide. Seul le jeton du compte de
 service de l'application peut la modifier.
 
+**Sur un Hub où la réparation automatique est activée** (`M2M_AUTOHEAL_ENABLED=true`,
+cf. GUIDE_ADMIN « Réparation automatique des identifiants M2M »), cette situation
+se répare seule : le Hub tourne le secret du compte propriétaire, pousse les
+nouveaux identifiants dans le conteneur et attend l'adoption (avec redémarrage de
+l'app si `M2M_AUTOHEAL_RESTART=true`). Sinon, un admin peut déclencher la même
+réparation à la demande :
+
+```bash
+curl -X POST http://<IP_HUB>:8000/api/apps/<slug>/m2m-heal -H "Authorization: Bearer <jeton admin>"
+```
+
+Procédure manuelle en secours (sans le mécanisme) :
+
 1. Ouvrir **Administration → Comptes de service** (outil « Service Accounts »)
 2. Régénérer le secret du compte de l'application — le nouveau secret n'est affiché qu'une fois
 3. Placer `M2M_CLIENT_ID` et `M2M_CLIENT_SECRET` dans l'environnement de l'application
