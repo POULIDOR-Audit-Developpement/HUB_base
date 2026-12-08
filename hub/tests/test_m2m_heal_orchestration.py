@@ -340,3 +340,39 @@ async def test_missing_canonical_owner_refuses(async_session):
         select(ServiceAccount).where(ServiceAccount.client_id == OWNER_CLIENT_ID)
     )
     assert result.scalar_one().client_secret_hash == before
+
+
+async def test_duplicate_link_to_the_same_owner_sa_is_not_ambiguous(async_session, monkeypatch):
+    """Fix recette : un doublon de lien vers le MÊME SA n'est pas une
+    ambiguïté (un seul secret à tourner) — la garde ne compte que des SA
+    DISTINCTS (ids différents).
+
+    Contexte : la table `service_account_app_access` n'a pas de contrainte
+    d'unicité (anomalie de données réelle du parc). Le chargeur de relation
+    dédoublonne déjà par identité SQLAlchemy : on place donc le même SA en
+    double DANS la collection chargée pour exercer `_owner_candidates` tel
+    qu'appelé par le heal, puis le flux complet doit suivre son cours normal
+    (JAMAIS `refused/owner_ambiguous`). Deux SA DISTINCTS restent, eux, une
+    ambiguïté (`test_duplicate_owner_names_are_ambiguous_and_never_rotate`)."""
+    app = await m2m_heal.load_app_with_sas(async_session, "guard-app")
+    owner = await _owner_sa(async_session)
+    from app.models import service_account_app_access
+
+    await async_session.execute(
+        service_account_app_access.insert().values(
+            service_account_id=owner.id, app_id=app.id,
+        )
+    )
+    await async_session.commit()
+
+    app.service_accounts.append(owner)   # le même SA en deux exemplaires
+    assert len(m2m_heal._owner_candidates(app)) == 1, \
+        "un lien (ou une entrée) dupliquée vers le même SA n'est pas un second propriétaire"
+    await async_session.rollback()       # jette la mutation mémoire (rien de commité)
+
+    monkeypatch.setattr(m2m_heal, "_sleep", AsyncMock(side_effect=_mark_adopted(async_session, "SA - Guard App")))
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto")
+    assert outcome.status in {"adopted", "failed"}
+    assert outcome.status != "refused" and outcome.reason != "owner_ambiguous", \
+        "un lien dupliqué vers le même SA n'est pas une ambiguïté"
+    assert await m2m_heal.load_state(async_session, "guard-app") is None

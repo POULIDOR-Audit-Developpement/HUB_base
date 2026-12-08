@@ -667,15 +667,24 @@ async def _notify_admins(slug: str, status: str, reason: Optional[str] = None, r
 
 
 def _owner_candidates(app: Application) -> list:
-    """Les comptes liés répondant à la convention de nom propriétaire
-    (`_sa_matches_owner_name`) : 0 → `owner_missing`, ≥ 2 → `owner_ambiguous`
-    — miroir de `container_ambiguous`, aucune rotation dans les deux cas.
-    `_owner_sa` ne voit que le PREMIER candidat : l'ambiguïté ne serait pas
-    détectée par l'évaluation seule."""
-    return [
-        sa for sa in app.service_accounts
-        if _sa_matches_owner_name(sa.name, app.slug, app.name)
-    ]
+    """Les comptes de service propriétaires DISTINCTS liés à l'app
+    (`_sa_matches_owner_name`), dédoublonnés par `sa.id` : la table de liens
+    `service_account_app_access` n'a pas de contrainte d'unicité (anomalie de
+    données réelle du parc) et un doublon de lien vers le MÊME compte n'est
+    pas une ambiguïté — un seul secret à tourner. 0 compte → `owner_missing`,
+    ≥ 2 comptes distincts → `owner_ambiguous` — miroir de
+    `container_ambiguous`, aucune rotation dans les deux cas (amendement du
+    08/12/2026). `_owner_sa` ne voit que le PREMIER candidat : l'ambiguïté
+    ne serait pas détectée par l'évaluation seule."""
+    seen: set = set()
+    owners: list = []
+    for sa in app.service_accounts:
+        if sa.id in seen:
+            continue
+        if _sa_matches_owner_name(sa.name, app.slug, app.name):
+            seen.add(sa.id)
+            owners.append(sa)
+    return owners
 
 
 # ----- Cadence (§ 6.4) -----
