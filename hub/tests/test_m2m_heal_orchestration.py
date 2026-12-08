@@ -342,6 +342,41 @@ async def test_missing_canonical_owner_refuses(async_session):
     assert result.scalar_one().client_secret_hash == before
 
 
+async def test_concurrent_starts_respect_the_global_spacing(async_session, monkeypatch, settings, _impasse_and_fakes):
+    """Fix revue finale B1 : la réservation du créneau global
+    (`m2m_autoheal_spacing_s`) est ATOMIQUE — lecture du dernier démarrage,
+    décision et écriture SANS aucun await entre elles. Deux démarrages à
+    moins de 10 s d'intervalle ne peuvent pas tous deux passer : le second
+    est refusé `rate_limited` (le tick le relancera au tour suivant) — sinon
+    deux tâches lisaient le même horodatage avant que l'une n'écrive et
+    tournaient deux secrets à la seconde, le scénario exact « restauration de
+    base » de la spec § 6.4."""
+    clock = _impasse_and_fakes
+    settings.m2m_autoheal_spacing_s = 10
+    marked = {"done": False}
+
+    async def _sleep_mark_and_advance(delay=None):
+        # Le temps s'écoule (5 s par attente d'adoption) ET la première
+        # attente fait adopter l'app — les deux starts restent à < 10 s
+        # d'intervalle d'horloge.
+        if delay:
+            clock["now"] = clock["now"] + timedelta(seconds=delay)
+        if not marked["done"]:
+            marked["done"] = True
+            result = await async_session.execute(
+                select(ServiceAccount).where(ServiceAccount.name == "SA - Guard App")
+            )
+            result.scalar_one().last_used_at = utcnow()
+            await async_session.commit()
+
+    monkeypatch.setattr(m2m_heal, "_sleep", _sleep_mark_and_advance)
+
+    first = await m2m_heal.heal_app("guard-app", trigger="manual")
+    assert first.status == "adopted"
+    second = await m2m_heal.heal_app("guard-app", trigger="manual")   # 5 s plus tard, < 10 s
+    assert second == HealOutcome(status="refused", reason="rate_limited")
+
+
 async def test_duplicate_link_to_the_same_owner_sa_is_not_ambiguous(async_session, monkeypatch):
     """Fix recette : un doublon de lien vers le MÊME SA n'est pas une
     ambiguïté (un seul secret à tourner) — la garde ne compte que des SA

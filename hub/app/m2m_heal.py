@@ -718,6 +718,17 @@ def _count_recent(times: list, at: datetime, seconds: float) -> int:
     return count
 
 
+def _is_in_flight(state: Optional[M2MHealState]) -> bool:
+    """La ligne porte une réparation EN COURS (à reprendre, pas à relancer) :
+    un secret en attente de poussée, ou une attente d'adoption non conclue —
+    dans les deux cas sans erreur conclue. `resume_pending` la reprend,
+    l'espacement global la laisse passer : repousser un secret en attente
+    continue la MÊME réparation, ce n'est pas un nouveau démarrage."""
+    return state is not None and state.last_error is None and (
+        state.pending_secret_enc is not None or state.last_heal_at is not None
+    )
+
+
 # ----- La réparation -----
 
 
@@ -735,13 +746,15 @@ async def heal_app(slug: str, *, trigger: str, now: datetime | None = None) -> H
 
     Étapes : préconditions → garde propriétaire (0/≥ 2 comptes canoniques →
     refus avec remède, aucune rotation) → cadence → déjà-en-cours +
-    espacement global → localisation du conteneur → rotation UNE fois (ou
-    secret en attente déchiffré) → poussée → attente d'adoption toutes les
-    `ADOPT_POLL_S` s (`last_used_at` postérieur au début de la rotation),
-    délai `m2m_autoheal_adopt_timeout_s`, redémarrage puis `RESTART_GRACE_S`
-    de plus si `m2m_autoheal_restart`. Le secret en clair ne vit qu'en mémoire
-    du processus ; la ligne d'état ne porte que sa forme chiffrée, effacée dès
-    la poussée réussie. Toute fin est tracée (audit + SSE), sans secret.
+    espacement global (réservation atomique du créneau ; un démarrage dans
+    la fenêtre est refusé `rate_limited`) → localisation du conteneur →
+    rotation UNE fois (ou secret en attente déchiffré) → poussée → attente
+    d'adoption toutes les `ADOPT_POLL_S` s (`last_used_at` postérieur au
+    début de la rotation), délai `m2m_autoheal_adopt_timeout_s`, redémarrage
+    puis `RESTART_GRACE_S` de plus si `m2m_autoheal_restart`. Le secret en
+    clair ne vit qu'en mémoire du processus ; la ligne d'état ne porte que
+    sa forme chiffrée, effacée dès la poussée réussie. Toute fin est tracée
+    (audit + SSE), sans secret.
     """
     # Local : la fabrique est résolue à l'exécution (patchée en test), jamais
     # liée à l'import du module (même motif que periodic_m2m_heal_tick).
@@ -831,12 +844,25 @@ async def _heal(db: AsyncSession, slug: str, *, trigger: str, now: datetime | No
     if slug in _running:
         logger.info(f"⏳ Réparation M2M '{slug}' déjà en cours")
         return HealOutcome("refused", "already_running")
-    if not resume:
-        if _last_heal_start is not None:
-            remaining = settings.m2m_autoheal_spacing_s - (at - _last_heal_start).total_seconds()
-            if remaining > 0:
-                await _sleep(remaining)
-        _last_heal_start = _as_utc_naive(_utcnow())
+    if not resume and not _is_in_flight(state):
+        # Réservation ATOMIQUE du créneau global (fix revue finale B1) :
+        # lecture du dernier démarrage, décision, écriture du nouveau — SANS
+        # aucun await entre les trois. Sinon deux tâches concurrentes (le
+        # tick lançant N heals d'un coup après une restauration de base,
+        # deux clics admin rapprochés) lisaient le même horodatage et
+        # démarraient à moins de `m2m_autoheal_spacing_s` d'intervalle. Un
+        # démarrage dans la fenêtre est refusé ; le tick le relancera au
+        # tour suivant. Une réparation EN COURS (secret en attente, attente
+        # d'adoption) continue la même réparation : pas un nouveau démarrage.
+        started_at = _as_utc_naive(_utcnow())
+        if (_last_heal_start is not None
+                and (started_at - _last_heal_start).total_seconds() < settings.m2m_autoheal_spacing_s):
+            logger.info(
+                f"⏳ Réparation M2M '{slug}' : espacement global de "
+                f"{settings.m2m_autoheal_spacing_s} s non écoulé depuis le dernier démarrage"
+            )
+            return HealOutcome("refused", "rate_limited")
+        _last_heal_start = started_at
     _running.add(slug)
     try:
         return await _run_repair(
@@ -1040,10 +1066,7 @@ async def resume_pending(db: AsyncSession, now: datetime | None = None) -> list[
     ).scalars().all()
     resumed: list[str] = []
     for state in states:
-        in_flight = state.last_error is None and (
-            state.pending_secret_enc is not None or state.last_heal_at is not None
-        )
-        if not in_flight:
+        if not _is_in_flight(state):
             continue
         slug = state.app_slug
         try:
