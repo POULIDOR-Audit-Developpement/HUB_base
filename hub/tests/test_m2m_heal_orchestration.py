@@ -13,7 +13,11 @@ Aucun test ne touche ni au démon Docker ni au temps réel : `_find_container`,
 attend l'adoption jusqu'au délai le franchit instantanément) et
 `send_to_admins` est neutralisé. La rotation réelle (`rotate_sa_secret`)
 n'écrit que dans un répertoire de secrets jetable.
+
+Aucune tâche de réparation ne survit au test qui l'a créée : là où le tick
+crée une tâche de fond, le test l'observe (corps remplacé) et attend sa fin.
 """
+import asyncio
 import functools
 import json
 import logging
@@ -265,14 +269,33 @@ async def test_tick_does_not_resume_a_concluded_push_failure(async_session, monk
     """Une poussée CONCLUE en échec (`last_error` posé) n'est pas reprise au
     tick : elle retentera par la fenêtre de cadence au prochain `heal_app`
     (sans nouvelle rotation — le secret en attente y est déchiffré), jamais
-    en storm de repoussées à chaque minute."""
+    en storm de repoussées à chaque minute.
+
+    Déterministe (fix F4) : la ligne conclue n'étant pas reprise, le tick la
+    laisse au déclenchement automatique (interrupteur ouvert) et crée une
+    tâche de fond `auto`. Le corps de cette tâche est remplacé par un
+    enregistreur : la tâche créée est OBSERVÉE — une, bien `auto` — et
+    s'achève au tour de boucle suivant. Laiscée telle quelle, elle courait
+    après la fin du test (elle poussait vraiment le secret en attente, puis
+    bouclait jusqu'au délai) : les assertions ne passaient que parce qu'elle
+    perdait la course contre la relecture du test."""
     await _three_refusals(async_session)
     await _set_state(async_session, last_heal_at=utcnow(), pending_since=utcnow(),
                      pending_secret_enc="secret-1", last_error="push_denied")
     pushes: list = []
     monkeypatch.setattr(m2m_heal, "_push", AsyncMock(side_effect=lambda c, **kw: pushes.append(kw) or {"uid": "1000"}))
+    started: list = []
+
+    async def _record_start(slug, trigger):
+        started.append((asyncio.current_task(), slug, trigger))
+
+    monkeypatch.setattr(m2m_heal, "_heal_in_background", _record_start)
 
     assert await m2m_heal.run_tick(async_session, now=utcnow()) == []
+    await asyncio.sleep(0)   # la tâche créée par le tick s'exécute ici — et s'achève
+    assert [(slug, trigger) for _, slug, trigger in started] == [("guard-app", "auto")], \
+        "non reprise, mais toujours une impasse déclarée : confiée à l'automatisme, un seul départ"
+    assert all(task.done() for task, _, _ in started), "aucune tâche de réparation ne survit au test"
     assert pushes == [], "une réparation conclue n'est pas une réparation interrompue"
     state = await m2m_heal.load_state(async_session, "guard-app")
     assert state.last_error == "push_denied" and state.pending_secret_enc == "secret-1"
