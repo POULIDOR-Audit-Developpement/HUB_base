@@ -5,6 +5,42 @@
 
 ---
 
+## [3.125.0] - 9 décembre 2026
+
+### ⚡ Réparation automatique des identifiants M2M orphelins (livraison 3)
+
+- Quand une application approuvée est en impasse M2M (refus répétés au jeton,
+  identifiants orphelins ou invalidés), le Hub répare seul : rotation du secret
+  du compte propriétaire, poussée des nouveaux identifiants dans le conteneur
+  (transport base64 par variable d'environnement de l'exec, exécution sous le
+  compte applicatif, repli root unique limité à ouvrir le dossier), attente
+  d'adoption sur `last_used_at`, redémarrage optionnel de l'app
+  (`M2M_AUTOHEAL_RESTART`).
+- Déclenchement : tick automatique quand `M2M_AUTOHEAL_ENABLED=true`
+  (interrupteur, `false` par défaut) ou endpoint admin
+  `POST /api/apps/{slug}/m2m-heal` ; réarmement
+  `POST /api/apps/{slug}/m2m-heal-reset`.
+- Garde-fous : une rotation par réparation (reprise sans seconde rotation via
+  le secret chiffré en ligne d'état), cadence 1/h et 3/24 h puis abandon et
+  alerte, espacement global de 10 s tenu en démarrages concurrents, secret
+  jamais en clair sur disque ni dans les journaux, compte propriétaire
+  canonique unique exigé (`owner_missing`/`owner_ambiguous` — un lien
+  dupliqué vers le même SA n'est pas une ambiguïté), déclencheur manuel sans
+  impasse déclarée.
+- Recette en conditions réelles : impasse provoquée sur apps de test (séquence
+  d'audit nominale), heal automatique avec restart, persistance après
+  redémarrage du Hub, réparation de l'incident réel de fiche gelée par
+  ré-enregistrement refusé (une application du parc : fiche 0.4.10 → version
+  courante, register qui passe, réarmement du drapeau Active).
+- Documentation : GUIDE_ADMIN « Réparation automatique des identifiants M2M »,
+  GUIDE_INSTALLATION (section 401).
+
+| Fonctionnalité | Description |
+|----------------|-------------|
+| **À compléter** | Décrivez les changements de cette version |
+
+---
+
 ## [3.124.0] - 6 décembre 2026
 
 ### 🧭 Impasses M2M : le Hub mémorise les refus de ré-inscription et alerte
