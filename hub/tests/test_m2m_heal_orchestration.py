@@ -17,7 +17,7 @@ n'écrit que dans un répertoire de secrets jetable.
 import functools
 import json
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -562,3 +562,54 @@ async def test_resumed_adoption_wait_concludes_not_adopted_when_the_container_is
         "redémarrage impossible" in r.getMessage() and "container_not_found" in r.getMessage()
         for r in caplog.records if r.levelno == logging.WARNING
     ), "le motif du redémarrage non tenté est journalisé"
+
+
+# ===== Cadence : horodatages « aware » dans heal_times (§ 6.4 — fix F3) =====
+# `heal_times` est du JSON. Les écritures du Hub y posent des ISO naïfs (UTC) ;
+# une édition manuelle de la base peut y déposer un horodatage « aware » (avec
+# un décalage). La comparaison naïf − aware levait `TypeError` hors de tout
+# garde : la réparation de l'app plantait à chaque tentative, jusqu'au
+# réarmement. La fenêtre de cadence porte sur l'INSTANT : un horodatage aware
+# est converti en UTC naïf à la lecture, jamais dépouillé de son fuseau.
+
+
+def _aware_iso(naive_utc: datetime, hours: int) -> str:
+    """Le même instant que `naive_utc` (UTC naïf), écrit en ISO avec un
+    décalage de `hours` — la forme d'un horodatage aware dans `heal_times`."""
+    return naive_utc.replace(tzinfo=timezone.utc).astimezone(timezone(timedelta(hours=hours))).isoformat()
+
+
+async def test_aware_heal_time_within_the_hour_is_rate_limited(async_session):
+    """Une réparation d'il y a 30 min, écrite avec un décalage : elle compte
+    pour la cadence horaire (1 par heure), sans faire lever `heal_app`."""
+    now = utcnow()
+    await _set_state(async_session, heal_times=json.dumps([_aware_iso(now - timedelta(minutes=30), hours=2)]))
+
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto", now=now)
+    assert outcome == HealOutcome(status="refused", reason="rate_limited")
+
+
+async def test_aware_heal_time_outside_the_hour_is_converted_not_stripped(async_session):
+    """Une réparation d'il y a 90 min (même décalage) est HORS de la fenêtre
+    horaire : la réparation repart. Dépouiller l'horodatage de son fuseau au
+    lieu de le convertir y verrait 30 min dans le FUTUR (90 min − 2 h de
+    décalage) — un instant qui compte : c'est la conversion qui est prouvée."""
+    now = utcnow()
+    await _set_state(async_session, heal_times=json.dumps([_aware_iso(now - timedelta(minutes=90), hours=2)]))
+
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto", now=now)
+    assert outcome.status in {"adopted", "failed"}, "hors de la fenêtre horaire : la réparation est lancée"
+
+
+@pytest.mark.parametrize("raw, want", [
+    ("2026-12-09T09:30:00", 1),             # naïf : dans la fenêtre
+    ("2026-12-09T09:30:00Z", 1),            # aware UTC
+    ("2026-12-09T11:30:00+02:00", 1),       # aware, autre fuseau : même instant
+    ("2026-12-09T10:30:00+02:00", 0),       # il y a 90 min, autre fuseau : hors fenêtre
+    ("2026-12-09T11:00:00+02:00", 0),       # il y a exactement une heure : hors fenêtre
+    ("2026-12-09T12:30:00+02:00", 1),       # dans 30 min (horloge en retard) : compte
+    ("pas une date", 0),                    # illisible : ignoré, jamais une exception
+])
+def test_count_recent_reads_aware_timestamps_as_instants(raw, want):
+    """Fenêtre d'une heure fermée à 10 h 00 UTC : seuls les instants comptent."""
+    assert m2m_heal._count_recent([raw], datetime(2026, 12, 9, 10, 0), 3600) == want

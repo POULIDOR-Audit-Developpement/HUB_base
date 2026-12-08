@@ -701,18 +701,22 @@ def _heal_times(state: M2MHealState) -> list:
 
 
 def _count_recent(times: list, at: datetime, seconds: float) -> int:
-    """Les horodatages (JSON : chaînes ISO) dans la fenêtre glissante. Un
-    horodatage postérieur à `at` (horloge d'évaluation en retard sur les
+    """Les horodatages (JSON : chaînes ISO) dans la fenêtre glissante.
+
+    La fenêtre porte sur l'instant : un horodatage « aware » (un décalage
+    dans l'ISO — `Z`, `+02:00` : une édition manuelle de la ligne) est
+    ramené en UTC naïf à la lecture, sur l'horloge du Hub (`_as_utc_naive`)
+    — la comparaison naïf − aware lèverait hors de tout garde. Une valeur
+    illisible est ignorée : une ligne corrompue ne bloque pas la réparation.
+    Un horodatage postérieur à `at` (horloge d'évaluation en retard sur les
     écritures) compte : mieux vaut refuser trop tôt que réparer trop souvent."""
     count = 0
     for raw in times:
-        if isinstance(raw, datetime):
-            moment = raw
-        else:
-            try:
-                moment = datetime.fromisoformat(raw)
-            except (TypeError, ValueError):
-                continue
+        try:
+            moment = raw if isinstance(raw, datetime) else datetime.fromisoformat(raw)
+            moment = _as_utc_naive(moment)
+        except (TypeError, ValueError):
+            continue
         if (at - moment).total_seconds() < seconds:
             count += 1
     return count
