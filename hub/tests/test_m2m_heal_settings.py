@@ -4,11 +4,12 @@
 """
 Réglages de l'auto-réparation des identifiants M2M orphelins — valeurs par défaut.
 
-Ces quatre champs (spec 2026-12-06, livraison 2) sont lus par l'évaluation des
-impasses (min_refusals, liveness_s), le vérificateur d'alertes (alert_after_s)
-et la tâche périodique d'évaluation (tick_s). Ils parviennent au conteneur
-hub-api par le bloc `environment` de docker-compose.yml et sont documentés
-dans .env.example.
+Les quatre champs de la livraison 2 (spec 2026-12-06) sont lus par l'évaluation
+des impasses (min_refusals, liveness_s), le vérificateur d'alertes
+(alert_after_s) et la tâche périodique d'évaluation (tick_s) ; les six de la
+livraison 3 pilotent la réparation elle-même (interrupteur, redémarrage, délai
+d'adoption, cadence, espacement). Ils parviennent au conteneur hub-api par le
+bloc `environment` de docker-compose.yml et sont documentés dans .env.example.
 """
 from app.config import Settings
 
@@ -34,3 +35,10 @@ def test_m2m_autoheal_defaults(monkeypatch):
     assert settings.m2m_autoheal_liveness_s == 3600
     assert settings.m2m_autoheal_alert_after_s == 600
     assert settings.m2m_autoheal_tick_s == 60
+
+
+def test_m2m_autoheal_repair_defaults(settings):
+    assert settings.m2m_autoheal_enabled is False
+    assert settings.m2m_autoheal_restart is False
+    assert settings.m2m_autoheal_adopt_timeout_s == 420
+    assert (settings.m2m_autoheal_per_hour, settings.m2m_autoheal_per_day, settings.m2m_autoheal_spacing_s) == (1, 3, 10)

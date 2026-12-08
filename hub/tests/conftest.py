@@ -193,6 +193,17 @@ _SETTINGS_FIELDS_TO_SNAPSHOT = (
     "m2m_autoheal_liveness_s",
     "m2m_autoheal_alert_after_s",
     "m2m_autoheal_tick_s",
+    # Livraison 3 : mutés par les tests d'orchestration de la réparation M2M
+    # (interrupteur, redémarrage, délai d'adoption, cadence, espacement) et
+    # par test_push_denied_keeps_pending_secret (clé de chiffrement des
+    # secrets en attente).
+    "m2m_autoheal_enabled",
+    "m2m_autoheal_restart",
+    "m2m_autoheal_adopt_timeout_s",
+    "m2m_autoheal_per_hour",
+    "m2m_autoheal_per_day",
+    "m2m_autoheal_spacing_s",
+    "secrets_encryption_key",
 )
 
 

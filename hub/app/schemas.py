@@ -1141,6 +1141,12 @@ class PendingAppsResponse(BaseModel):
     total: int
 
 
+class M2MHealResponse(BaseModel):
+    """Réponse des endpoints de réparation M2M (lancement et remise à zéro)"""
+    status: str
+    reason: Optional[str] = None
+
+
 class AppCredentialsResponse(BaseModel):
     """Réponse contenant les credentials M2M d'une application"""
     app_slug: str

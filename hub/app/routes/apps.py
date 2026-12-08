@@ -2,7 +2,7 @@
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import delete, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -45,6 +45,7 @@ from app.schemas import (
     AppRegisterRequest, AppRegisterResponse, AppCredentialsResponse,
     AppDiscoveryItem, DiscoverResponse,
     AppApprovalRequest, AppApprovalResponse, PendingAppsResponse,
+    M2MHealResponse,
     BatchImportRequest, BatchImportResponse, BatchAppResult,
     AppOpenApiPush, AppOpenApiResponse,
     AllocatePortsRequest, AllocatePortsResponse,
@@ -3466,6 +3467,114 @@ async def approve_or_reject_app(
         approved_by=admin.username,
         approved_at=app.approved_at
     )
+
+
+@router.post("/{slug}/m2m-heal", response_model=M2MHealResponse, status_code=status.HTTP_202_ACCEPTED)
+async def request_m2m_heal(
+    slug: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(get_current_admin)
+):
+    """
+    🔒 Déclenche manuellement la réparation des identifiants M2M d'une
+    application (admin uniquement).
+
+    La réparation part en tâche de fond : 202 « started » signifie lancée,
+    pas terminée — le suivi arrive par SSE et l'audit (`m2m_heal_started`,
+    `m2m_heal_pushed`, `m2m_heal_adopted`, `m2m_heal_failed`...). Un refus
+    SYNchrone répond 409 « refused » avec sa raison (`already_running` :
+    une réparation du même slug est déjà en cours).
+
+    Non soumis à `M2M_AUTOHEAL_ENABLED` : c'est l'automatisme (`trigger=auto`)
+    que l'interrupteur ferme, pas la demande d'un admin — `start_heal`
+    garde ses propres préconditions.
+    """
+    result = await db.execute(
+        select(Application)
+        .where(Application.slug == slug)
+    )
+    app = result.scalar_one_or_none()
+
+    if not app:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Application '{slug}' non trouvée"
+        )
+
+    client_ip = request.client.host if request.client else None
+    refusal = m2m_heal.start_heal(slug, trigger="manual")
+
+    # Audit : `source_app_slug` posé AVANT le commit (même transaction que
+    # l'entrée — cf. m2m_heal._audit).
+    entry = await log_action(
+        db=db,
+        user_id=admin.id,
+        action="m2m_heal_requested",
+        target=slug,
+        ip_address=client_ip,
+        details=(
+            f"Demande de réparation M2M par {admin.username} : démarrée" if refusal is None
+            else f"Demande de réparation M2M par {admin.username} refusée : {refusal}"
+        ),
+    )
+    entry.source_app_slug = slug
+    await db.commit()
+
+    if refusal is None:
+        logger.info(f"🔧 Réparation M2M '{slug}' demandée par {admin.username}")
+        return M2MHealResponse(status="started", reason=None)
+
+    logger.info(f"⏳ Réparation M2M '{slug}' refusée pour {admin.username} : {refusal}")
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        content={"status": "refused", "reason": refusal},
+    )
+
+
+@router.post("/{slug}/m2m-heal-reset", response_model=M2MHealResponse)
+async def reset_m2m_heal_state(
+    slug: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    admin: User = Depends(get_current_admin)
+):
+    """
+    🔒 Efface l'état d'impasse M2M d'une application (admin uniquement) :
+    refus comptés, attente d'adoption, abandon (`gave_up_at`) — la ligne
+    d'état disparaît, la prochaine impasse repart de zéro. Aucune réparation
+    n'est lancée ici ; pour cela, appeler `/m2m-heal`.
+    """
+    result = await db.execute(
+        select(Application)
+        .where(Application.slug == slug)
+    )
+    app = result.scalar_one_or_none()
+
+    if not app:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Application '{slug}' non trouvée"
+        )
+
+    client_ip = request.client.host if request.client else None
+    cleared = await m2m_heal.clear_state(db, slug)
+
+    # Audit : `source_app_slug` posé AVANT le commit (même transaction que
+    # l'entrée — cf. m2m_heal._audit).
+    entry = await log_action(
+        db=db,
+        user_id=admin.id,
+        action="m2m_heal_reset",
+        target=slug,
+        ip_address=client_ip,
+        details=f"État de réparation M2M effacé par {admin.username}",
+    )
+    entry.source_app_slug = slug
+    await db.commit()
+
+    logger.info(f"♻️ État M2M de '{slug}' effacé par {admin.username} (ligne effacée : {cleared})")
+    return M2MHealResponse(status="reset", reason=None)
 
 
 @router.delete("/{slug}/pending")

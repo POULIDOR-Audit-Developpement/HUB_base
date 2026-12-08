@@ -1,0 +1,378 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+"""
+Orchestration de la réparation M2M (spec 2026-12-06, § 6.3 et § 6.4) :
+`heal_app` — préconditions, garde propriétaire, cadence, rotation unique,
+poussée, attente d'adoption — `start_heal`, `resume_pending` et le
+branchement du tick.
+
+Aucun test ne touche ni au démon Docker ni au temps réel : `_find_container`,
+`_push`, `_restart`, `_sleep` et `_utcnow` sont remplacés par la fixture
+(horloge factice qui n'avance QUE par les attentes — une réparation qui
+attend l'adoption jusqu'au délai le franchit instantanément) et
+`send_to_admins` est neutralisé. La rotation réelle (`rotate_sa_secret`)
+n'écrit que dans un répertoire de secrets jetable.
+"""
+import functools
+import json
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from cryptography.fernet import Fernet
+from sqlalchemy import select
+
+from app import m2m_heal
+from app.auth import get_password_hash
+from app.m2m_heal import HealError, HealOutcome
+from app.models import ApprovalStatus, Application, AuditLog, M2MHealState, ServiceAccount, utcnow
+
+OWNER_CLIENT_ID = "sa_guard000000000000000000001"
+
+
+@functools.cache
+def _owner_secret_hash() -> str:
+    """Hachage du secret du compte propriétaire, calculé une seule fois (bcrypt : ~250 ms)."""
+    return get_password_hash("guard-secret")
+
+
+async def _seed_guard_app(db) -> Application:
+    """Sème l'app « guard-app » (approuvée, active) et son compte propriétaire
+    « SA - Guard App » (actif, `last_used_at` antérieur à tout refus du test)."""
+    app = Application(
+        name="Guard App", slug="guard-app", api_url="http://localhost:8000",
+        is_active=True, approval_status=ApprovalStatus.approved,
+    )
+    owner = ServiceAccount(
+        name="SA - Guard App", client_id=OWNER_CLIENT_ID,
+        client_secret_hash=_owner_secret_hash(), is_active=True,
+        last_used_at=utcnow() - timedelta(hours=1),
+    )
+    owner.applications.append(app)
+    db.add(owner)
+    await db.commit()
+    return app
+
+
+async def _owner_sa(db) -> ServiceAccount:
+    """Le compte propriétaire « SA - Guard App », relu de la base."""
+    app = await m2m_heal.load_app_with_sas(db, "guard-app")
+    return next(sa for sa in app.service_accounts if sa.name == "SA - Guard App")
+
+
+async def _refusals(db, count: int) -> M2MHealState:
+    """`count` refus « jeton absent » espacés de 15 s, commités ; rend la ligne d'état."""
+    t0 = utcnow()
+    for rank in range(count):
+        await m2m_heal.record_refusal(db, "guard-app", "10.42.0.1", now=t0 + timedelta(seconds=15 * rank))
+    await db.commit()
+    return await m2m_heal.load_state(db, "guard-app")
+
+
+async def _three_refusals(db) -> M2MHealState:
+    return await _refusals(db, 3)
+
+
+async def _set_state(db, **champs) -> M2MHealState:
+    """Met à jour les champs donnés de la ligne d'état de « guard-app »."""
+    state = await m2m_heal.load_state(db, "guard-app")
+    for key, value in champs.items():
+        setattr(state, key, value)
+    await db.commit()
+    return state
+
+
+async def _record_heal(db, hours_ago=None) -> None:
+    """Compte une réparation dans la ligne d'état : `hours_ago` heures dans le
+    passé, à l'instant sinon."""
+    state = await m2m_heal.load_state(db, "guard-app")
+    at = utcnow() - timedelta(hours=hours_ago) if hours_ago is not None else utcnow()
+    times = json.loads(state.heal_times or "[]")
+    times.append(at.isoformat())
+    state.heal_times = json.dumps(times)
+    state.last_heal_at = at
+    await db.commit()
+
+
+def _mark_adopted(db, sa_name):
+    """Rend la coroutine-function utilisable comme effet de `_sleep` : au
+    premier appel elle pose `owner_sa.last_used_at = utcnow()` et commite ; les
+    suivants ne font rien (l'app a adopté une fois pour toutes).
+
+    Correctif mécanique (cf. rapport T4) : le brief écrivait
+    `side_effect=_mark_adopted(session, nom)` en décrivant « une coroutine » —
+    un OBJET coroutine n'est appelable ni réutilisable par `AsyncMock`
+    (TypeError « 'coroutine' object is not an iterator », Python 3.12) : on
+    rend la fonction asynchrone elle-même, idempotente au-delà du 1er appel.
+    """
+    marked = {"done": False}
+
+    async def _effect(_delay=None):
+        if marked["done"]:
+            return
+        marked["done"] = True
+        result = await db.execute(select(ServiceAccount).where(ServiceAccount.name == sa_name))
+        result.scalar_one().last_used_at = utcnow()
+        await db.commit()
+
+    return _effect
+
+
+def _fake_container() -> SimpleNamespace:
+    """Le conteneur factice rendu par `_find_container` : simple identifiant
+    opaque — les tests ne poussent jamais réellement dedans."""
+    return SimpleNamespace(
+        name="guard-app-api", status="running",
+        attrs={"Config": {"Env": ["APP_SLUG=guard-app"]}},
+        labels={"com.docker.compose.service": "api", "com.docker.compose.project": "guard-app"},
+    )
+
+
+@pytest.fixture(autouse=True)
+async def _impasse_and_fakes(async_session, monkeypatch, settings, tmp_path):
+    """L'app « guard-app » en impasse déclarée (trois refus), le temps, le
+    Docker et les notifications simulés.
+
+    L'interrupteur est OUVERT par défaut du fichier (les déclenchements `auto`
+    des tests passent) ; pas d'espacement (les réparations s'enchaînent sans
+    attente) ; pas de redémarrage. La rotation réelle écrit ses copies de
+    secrets dans `tmp_path`, jamais dans `/code/secrets`.
+    """
+    await _seed_guard_app(async_session)
+    await _three_refusals(async_session)
+    settings.m2m_autoheal_enabled = True
+    settings.m2m_autoheal_restart = False
+    settings.m2m_autoheal_spacing_s = 0
+    clock = {"now": utcnow()}
+
+    monkeypatch.setattr(m2m_heal, "_utcnow", lambda: clock["now"])
+
+    async def _sleep_and_advance(delay=0):
+        clock["now"] = clock["now"] + timedelta(seconds=delay)
+
+    monkeypatch.setattr(m2m_heal, "_sleep", _sleep_and_advance)
+    monkeypatch.setattr(m2m_heal, "_find_container", AsyncMock(return_value=_fake_container()))
+    monkeypatch.setattr(
+        m2m_heal, "_push",
+        AsyncMock(return_value={"uid": "1000", "gid": "1000", "mode": "600", "owner": "appuser"}),
+    )
+    monkeypatch.setattr(m2m_heal, "_restart", AsyncMock(return_value=None))
+    monkeypatch.setattr(m2m_heal, "_running", set())
+    monkeypatch.setattr(m2m_heal, "_last_heal_start", None)
+    monkeypatch.setattr("app.routes.events.send_to_admins", AsyncMock())
+    monkeypatch.setattr("app.routes.service_accounts.SECRETS_DIR", tmp_path / "secrets")
+    yield clock
+
+
+# ===== Ordre nominal et échecs de la mécanique (spec § 6.3) =====
+
+async def test_happy_path_rotates_pushes_and_waits_for_adoption(async_session, monkeypatch):
+    pushed: list = []
+    monkeypatch.setattr(m2m_heal, "_push", AsyncMock(side_effect=lambda c, **kw: pushed.append(kw) or {"uid": "1000"}))
+    monkeypatch.setattr(m2m_heal, "_sleep", AsyncMock(side_effect=_mark_adopted(async_session, "SA - Guard App")))
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto", now=utcnow())
+    assert outcome == HealOutcome(status="adopted", reason=None)
+    actions = [a.action for a in (await async_session.execute(select(AuditLog))).scalars().all()]
+    assert [a for a in actions if a.startswith("m2m_heal") or a == "sa_secret_regenerated"] == [
+        "m2m_heal_started", "sa_secret_regenerated", "m2m_heal_pushed", "m2m_heal_adopted"]
+    assert pushed[0]["client_id"] == "sa_guard000000000000000000001"
+    assert await m2m_heal.load_state(async_session, "guard-app") is None     # résolu : ligne effacée
+
+
+async def test_two_candidates_is_ambiguous_and_never_rotates(async_session, monkeypatch):
+    before = (await _owner_sa(async_session)).client_secret_hash
+    monkeypatch.setattr(m2m_heal, "_find_container", AsyncMock(side_effect=HealError("container_ambiguous")))
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto")
+    assert outcome.status == "failed" and outcome.reason == "container_ambiguous"
+    async_session.expire_all()   # relit la base : le hash n'a pas bougé
+    assert (await _owner_sa(async_session)).client_secret_hash == before
+
+
+async def test_push_denied_keeps_pending_secret(async_session, monkeypatch, settings):
+    settings.secrets_encryption_key = Fernet.generate_key().decode()
+    monkeypatch.setattr(m2m_heal, "_push", AsyncMock(side_effect=HealError("push_denied")))
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto")
+    assert outcome.status == "failed" and outcome.reason == "push_denied"
+    state = await m2m_heal.load_state(async_session, "guard-app")
+    assert state.pending_secret_enc.startswith("ENC:")      # en attente, chiffré, jamais en clair
+    assert state.last_error == "push_denied"
+
+
+async def test_resume_pushes_without_second_rotation(async_session, monkeypatch):
+    rotations: list = []
+    monkeypatch.setattr(m2m_heal, "rotate_sa_secret", AsyncMock(side_effect=lambda *a, **k: rotations.append(1) or "secret-1"))
+    monkeypatch.setattr(m2m_heal, "_push", AsyncMock(side_effect=[HealError("push_denied"), {"uid": "1000"}]))
+    monkeypatch.setattr(m2m_heal, "_sleep", AsyncMock(side_effect=_mark_adopted(async_session, "SA - Guard App")))
+    await m2m_heal.heal_app("guard-app", trigger="manual")
+    outcome = await m2m_heal.heal_app("guard-app", trigger="manual")
+    assert outcome.status == "adopted"
+    assert len(rotations) == 1
+
+
+async def test_not_adopted_counts_and_alerts(async_session, monkeypatch, settings):
+    # `settings` ajouté à la signature : le corps du brief y fait référence
+    # (correctif mécanique — cf. rapport T4, même classe).
+    settings.m2m_autoheal_restart = False
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto")
+    assert outcome == HealOutcome(status="failed", reason="not_adopted")
+    state = await m2m_heal.load_state(async_session, "guard-app")
+    assert state.last_error == "not_adopted"
+    assert len(json.loads(state.heal_times)) == 1, "la tentative compte pour la cadence (§ 6.4)"
+
+
+async def test_gave_up_after_three_heals_in_24h(async_session):
+    for _ in range(3):
+        await _record_heal(async_session, hours_ago=None)
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto")
+    assert outcome == HealOutcome(status="refused", reason="gave_up")
+
+
+async def test_auto_disabled_refuses_but_manual_proceeds(async_session, settings):
+    settings.m2m_autoheal_enabled = False
+    assert (await m2m_heal.heal_app("guard-app", trigger="auto")).reason == "precondition_failed"
+    assert (await m2m_heal.heal_app("guard-app", trigger="manual")).status in {"adopted", "failed"}
+
+
+async def test_tick_resumes_adoption_wait_after_restart(async_session, monkeypatch, settings):
+    await _three_refusals(async_session)
+    await _set_state(async_session, last_heal_at=utcnow(), pending_secret_enc=None)   # poussé, pas encore adopté
+    monkeypatch.setattr(m2m_heal, "_sleep", AsyncMock(return_value=None))             # le temps s'écoule sans attendre
+    later = utcnow() + timedelta(seconds=settings.m2m_autoheal_adopt_timeout_s + 1)
+    assert await m2m_heal.run_tick(async_session, now=later) == []
+    assert (await m2m_heal.load_state(async_session, "guard-app")).last_error == "not_adopted"
+
+
+async def test_tick_resumes_the_push_of_an_interrupted_repair(async_session, monkeypatch):
+    """Reprise (§ 6.3.2) : rotation posée, poussée interrompue par un
+    redémarrage du Hub (aucune erreur conclue) → le tick reprend À LA
+    POUSSÉE du secret en attente — une seule rotation, jamais deux."""
+    await _three_refusals(async_session)
+    await _set_state(async_session, last_heal_at=utcnow(), pending_since=utcnow(),
+                     pending_secret_enc="secret-1")   # clé de test vide : chiffrement non appliqué
+    rotations: list = []
+    monkeypatch.setattr(m2m_heal, "rotate_sa_secret", AsyncMock(side_effect=lambda *a, **k: rotations.append(1) or "secret-1"))
+    monkeypatch.setattr(m2m_heal, "_sleep", AsyncMock(side_effect=_mark_adopted(async_session, "SA - Guard App")))
+
+    assert await m2m_heal.run_tick(async_session, now=utcnow()) == []
+    assert len(rotations) == 0, "la rotation a déjà eu lieu : la reprise ne tourne JAMAIS le secret"
+    assert await m2m_heal.load_state(async_session, "guard-app") is None, "l'app a adopté : ligne résolue"
+
+
+async def test_tick_does_not_resume_a_concluded_push_failure(async_session, monkeypatch):
+    """Une poussée CONCLUE en échec (`last_error` posé) n'est pas reprise au
+    tick : elle retentera par la fenêtre de cadence au prochain `heal_app`
+    (sans nouvelle rotation — le secret en attente y est déchiffré), jamais
+    en storm de repoussées à chaque minute."""
+    await _three_refusals(async_session)
+    await _set_state(async_session, last_heal_at=utcnow(), pending_since=utcnow(),
+                     pending_secret_enc="secret-1", last_error="push_denied")
+    pushes: list = []
+    monkeypatch.setattr(m2m_heal, "_push", AsyncMock(side_effect=lambda c, **kw: pushes.append(kw) or {"uid": "1000"}))
+
+    assert await m2m_heal.run_tick(async_session, now=utcnow()) == []
+    assert pushes == [], "une réparation conclue n'est pas une réparation interrompue"
+    state = await m2m_heal.load_state(async_session, "guard-app")
+    assert state.last_error == "push_denied" and state.pending_secret_enc == "secret-1"
+
+
+# ===== Amendements du 08/12/2026 (décision mainteneur) =====
+
+async def test_manual_heal_proceeds_without_declared_impasse(async_session, monkeypatch):
+    """Amendement A : `manual` n'exige PAS d'impasse déclarée — seulement les
+    préconditions structurelles (approuvée, ni atelier ni distante, compte
+    propriétaire actif)."""
+    await m2m_heal.clear_state(async_session, "guard-app")
+    await async_session.commit()
+    monkeypatch.setattr(m2m_heal, "_sleep", AsyncMock(side_effect=_mark_adopted(async_session, "SA - Guard App")))
+
+    manual = await m2m_heal.heal_app("guard-app", trigger="manual")
+    assert manual.status in {"adopted", "failed"}
+    assert manual.status != "refused", "sans ligne d'état, le manuel ne peut pas être refusé"
+
+
+async def test_auto_heal_without_declared_impasse_refuses(async_session):
+    """Amendement A, pendant `auto` : sans impasse déclarée, l'automatisme
+    reste refusé (`precondition_failed`) — JAMAIS de rotation."""
+    await m2m_heal.clear_state(async_session, "guard-app")
+    await async_session.commit()
+
+    auto = await m2m_heal.heal_app("guard-app", trigger="auto")
+    assert auto == HealOutcome(status="refused", reason="precondition_failed")
+    assert await m2m_heal.load_state(async_session, "guard-app") is None
+
+
+async def test_duplicate_owner_names_are_ambiguous_and_never_rotate(async_session):
+    """Amendement B : deux comptes liés répondant à la convention de nom
+    propriétaire → refus `owner_ambiguous` (miroir de `container_ambiguous`),
+    AUCUNE rotation — le hash ne bouge pas."""
+    second = ServiceAccount(
+        name="SA - Guard App", client_id="sa_guard000000000000000000002",
+        client_secret_hash=_owner_secret_hash(), is_active=True,
+        last_used_at=utcnow() - timedelta(hours=1),
+    )
+    second.applications.append(await m2m_heal.load_app_with_sas(async_session, "guard-app"))
+    async_session.add(second)
+    await async_session.commit()
+
+    before = (await _owner_sa(async_session)).client_secret_hash
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto")
+    assert outcome == HealOutcome(status="refused", reason="owner_ambiguous")
+    async_session.expire_all()
+    assert (await _owner_sa(async_session)).client_secret_hash == before
+
+
+async def test_missing_canonical_owner_refuses(async_session):
+    """Amendement B : plus aucun compte lié répondant à la convention → refus
+    `owner_missing`, aucune rotation. Déclencheur `manual` : en `auto`,
+    l'évaluation ne déclarerait pas l'impasse (owner_sa_missing) et le refus
+    serait `precondition_failed` avant même la garde (cf. rapport, ruling 2)."""
+    sa = await _owner_sa(async_session)
+    before = sa.client_secret_hash
+    sa.name = "SA - Autre"
+    await async_session.commit()
+    async_session.expire_all()
+
+    outcome = await m2m_heal.heal_app("guard-app", trigger="manual")
+    assert outcome == HealOutcome(status="refused", reason="owner_missing")
+    result = await async_session.execute(
+        select(ServiceAccount).where(ServiceAccount.client_id == OWNER_CLIENT_ID)
+    )
+    assert result.scalar_one().client_secret_hash == before
+
+
+async def test_duplicate_link_to_the_same_owner_sa_is_not_ambiguous(async_session, monkeypatch):
+    """Fix recette : un doublon de lien vers le MÊME SA n'est pas une
+    ambiguïté (un seul secret à tourner) — la garde ne compte que des SA
+    DISTINCTS (ids différents).
+
+    Contexte : la table `service_account_app_access` n'a pas de contrainte
+    d'unicité (anomalie de données réelle du parc). Le chargeur de relation
+    dédoublonne déjà par identité SQLAlchemy : on place donc le même SA en
+    double DANS la collection chargée pour exercer `_owner_candidates` tel
+    qu'appelé par le heal, puis le flux complet doit suivre son cours normal
+    (JAMAIS `refused/owner_ambiguous`). Deux SA DISTINCTS restent, eux, une
+    ambiguïté (`test_duplicate_owner_names_are_ambiguous_and_never_rotate`)."""
+    app = await m2m_heal.load_app_with_sas(async_session, "guard-app")
+    owner = await _owner_sa(async_session)
+    from app.models import service_account_app_access
+
+    await async_session.execute(
+        service_account_app_access.insert().values(
+            service_account_id=owner.id, app_id=app.id,
+        )
+    )
+    await async_session.commit()
+
+    app.service_accounts.append(owner)   # le même SA en deux exemplaires
+    assert len(m2m_heal._owner_candidates(app)) == 1, \
+        "un lien (ou une entrée) dupliquée vers le même SA n'est pas un second propriétaire"
+    await async_session.rollback()       # jette la mutation mémoire (rien de commité)
+
+    monkeypatch.setattr(m2m_heal, "_sleep", AsyncMock(side_effect=_mark_adopted(async_session, "SA - Guard App")))
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto")
+    assert outcome.status in {"adopted", "failed"}
+    assert outcome.status != "refused" and outcome.reason != "owner_ambiguous", \
+        "un lien dupliqué vers le même SA n'est pas une ambiguïté"
+    assert await m2m_heal.load_state(async_session, "guard-app") is None

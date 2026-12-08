@@ -372,7 +372,18 @@ class Settings(BaseSettings):
     m2m_autoheal_liveness_s: int = 3600    # le dernier refus doit dater de moins de (s)
     m2m_autoheal_alert_after_s: int = 600  # impasse non résolue depuis (s) → alerte
     m2m_autoheal_tick_s: int = 60          # période (s) d'évaluation de l'état, 0 = désactivé
-    
+
+    # --- Réparation des impasses (spéc. 2026-12-06, livraison 3) ---
+    # Quand enabled=true, une impasse déclarée est réparée : rotation du secret
+    # du compte propriétaire, poussée dans le conteneur de l'app, attente
+    # d'adoption. false : réparation manuelle seule (l'alerte subsiste).
+    m2m_autoheal_enabled: bool = False        # interrupteur de l'automatisme
+    m2m_autoheal_restart: bool = False        # redémarrer le conteneur après le délai d'adoption
+    m2m_autoheal_adopt_timeout_s: int = 420   # délai (s) d'attente de l'adoption du nouveau secret
+    m2m_autoheal_per_hour: int = 1            # réparations max par heure et par app
+    m2m_autoheal_per_day: int = 3             # réparations max par 24 h et par app, puis abandon
+    m2m_autoheal_spacing_s: int = 10          # espacement global (s) entre deux démarrages de réparation
+
     # Intervalle de purge des logs (en heures)
     log_purge_interval_hours: int = 24
     
