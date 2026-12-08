@@ -20,7 +20,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects import postgresql, sqlite
@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.config import get_settings
+from app.docker_scanner import docker_scanner
 from app.models import ApprovalStatus, Application, M2MHealState, ServiceAccount, utcnow
 from app.sa_owner import is_owner_service_account
 
@@ -310,3 +311,83 @@ def stop_m2m_heal_task():
     termine la tâche qu'au tour de boucle suivant."""
     if _task is not None and not _task.done():
         _task.cancel()
+
+
+# ---------------------------------------------------------------------------
+# Localisation du conteneur API d'une app (spec § 6.3.1)
+# ---------------------------------------------------------------------------
+
+class HealError(Exception):
+    """Échec d'une étape de réparation M2M : `reason` est le code stable du
+    motif (ex. `container_not_found`), `detail` le contexte journalisable —
+    noms de conteneurs, jamais de secret."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(f"{reason} ({detail})" if detail else reason)
+        self.reason = reason
+        self.detail = detail
+
+
+def _container_env(container) -> list[str]:
+    """L'environnement déclaré du conteneur (`attrs.Config.Env`), `[]` à défaut."""
+    attrs = getattr(container, "attrs", None) or {}
+    return (attrs.get("Config") or {}).get("Env") or []
+
+
+def find_api_containers(containers: list, slug: str) -> list:
+    """Les conteneurs API de l'app `slug`, parmi `containers` ; pur, sans Docker.
+
+    Candidat (§ 6.3.1) : statut `running` ; `APP_SLUG=<slug>` dans
+    l'environnement ; service compose `api` — à défaut, sans labels compose,
+    nom exact `<slug>-api` — ; projet compose n'étant pas un atelier (ne
+    finissant pas par `-ws`). `docker_scanner` ne liste que les conteneurs
+    running, le filtre de statut garde la fonction vraie sur n'importe quelle
+    liste (c'est elle que les tests exercent, jamais le démon réel).
+    """
+    found = []
+    for container in containers:
+        if getattr(container, "status", None) != "running":
+            continue
+        if f"APP_SLUG={slug}" not in _container_env(container):
+            continue
+        labels = getattr(container, "labels", None) or {}
+        project = labels.get("com.docker.compose.project") or ""
+        if project.endswith("-ws"):
+            continue
+        service = labels.get("com.docker.compose.service")
+        if service is not None:
+            if service != "api":
+                continue
+        elif container.name != f"{slug}-api":
+            continue
+        found.append(container)
+    return found
+
+
+def _list_containers() -> list:
+    """Les conteneurs running, via le client partagé de `docker_scanner`.
+
+    Point d'injection des tests : ils remplacent toujours cette fonction, le
+    démon Docker n'est jamais contacté. Hors Docker, une liste vide — la
+    réparation conclura `container_not_found`, motifs consignés ailleurs.
+    """
+    if not docker_scanner.is_available:
+        return []
+    return docker_scanner.client.containers.list(all=False) or []
+
+
+async def find_api_container(slug: str) -> Any:
+    """Le conteneur API de l'app `slug` : exactement un candidat, sinon
+    `HealError` — `container_not_found` si aucun, `container_ambiguous` si
+    plusieurs (`detail` : leurs noms, pour lever le doute).
+
+    Le listing passe par `asyncio.to_thread` : un appel docker SDK est bloquant
+    et n'appartient pas à la boucle d'événements.
+    """
+    containers = await asyncio.to_thread(_list_containers)
+    found = find_api_containers(containers, slug)
+    if not found:
+        raise HealError("container_not_found")
+    if len(found) > 1:
+        raise HealError("container_ambiguous", detail=", ".join(sorted(c.name for c in found)))
+    return found[0]
