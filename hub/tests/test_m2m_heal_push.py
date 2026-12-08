@@ -121,11 +121,18 @@ async def test_push_runs_as_storage_owner_and_keeps_secret_out_of_args():
 
 @pytest.mark.asyncio
 async def test_push_falls_back_to_root_once_then_denied():
+    # Scénario du brief amendé (ruling T4) : le brief seedait deux refus push
+    # (1,1) mais attendait un retour out["mode"] — auto-contradictoire, car le
+    # flux déterministe (§ 6.3.3c-d) lève push_denied après UN SEUL repli. La
+    # 3e valeur (0) reste un appât non consommé : aucun second repli.
     c = _FakeExec(push_exits=(1, 1, 0), push_out=("sh: 1: cannot create …: Permission denied\n",) * 2 + ("86 600 appuser\n",))
-    out = await m2m_heal.push_credentials(c, client_id="sa_x", secret="le-secret", version="")
+    with pytest.raises(HealError) as exc:
+        await m2m_heal.push_credentials(c, client_id="sa_x", secret="le-secret", version="")
+    assert exc.value.reason == "push_denied"
     opens = [call for call in c.calls if "chmod 777" in call[0]]
     assert len(opens) == 1 and opens[0][1] == "root"   # un seul repli, limité à ouvrir le dossier
-    assert out["mode"] == "600"
+    pushes = [call for call in c.calls if "base64 -d" in call[0]]
+    assert len(pushes) == 2                            # poussée initiale + une repousse : rien de plus
 
 
 @pytest.mark.asyncio
