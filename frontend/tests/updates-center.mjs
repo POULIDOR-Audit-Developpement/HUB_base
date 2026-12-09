@@ -395,6 +395,9 @@ assert.equal(typeof early.catch, 'function',
 
 // Chemin nominal : la promesse reste chaînable (le harnais n'a ni api ni
 // DOM — rejet attendu, avalé explicitement pour l'assertion de contrat).
+// Revue T4 : remettre le drapeau à false, sinon cet appel reprend le
+// early-return (garde L74) et n'exerce jamais le chemin nominal.
+uc.setLoadInFlight(false);
 const nominal = uc.loadUpdatesCenter(false)
     .catch(function () { /* harnais sans api : rejet attendu */ });
 assert.ok(nominal instanceof Promise, 'appel nominal → une Promise');
