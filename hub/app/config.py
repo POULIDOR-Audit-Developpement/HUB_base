@@ -468,6 +468,16 @@ class Settings(BaseSettings):
     # côté hôte (git fetch des dépôts) prend ~10 s sur le parc réel.
     update_service_url: str = "http://host.docker.internal:8778"
     update_timeout: float = 30.0
+    # === Moteur de mise à jour de l'hôte (jobs, spec 2026-12-06) ===
+    # MÊME service (update_service_url) et MÊME jeton (atelier_service_token_file)
+    # que ci-dessus : le client app/update_engine.py n'ajoute ni surface ni
+    # secret. Les deux cadences pilotent la tâche de fond qui reflète les
+    # jobs du moteur dans update_jobs — POLL_ACTIVE_S tant qu'un job miroiré
+    # n'est pas terminal, POLL_IDLE_S sinon ; TIMEOUT borne chaque échange
+    # avec le moteur (soumission, approbation, journal, réglage de la source).
+    update_engine_poll_active_s: float = 2.0
+    update_engine_poll_idle_s: float = 30.0
+    update_engine_timeout: float = 30.0
 
     # Host du Hub (IP ou hostname accessible par les clients)
     # Si non défini, sera détecté automatiquement

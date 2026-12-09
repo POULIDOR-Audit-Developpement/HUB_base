@@ -235,6 +235,10 @@ services:
       - M2M_AUTOHEAL_PER_HOUR=${M2M_AUTOHEAL_PER_HOUR:-1}
       - M2M_AUTOHEAL_PER_DAY=${M2M_AUTOHEAL_PER_DAY:-3}
       - M2M_AUTOHEAL_SPACING_S=${M2M_AUTOHEAL_SPACING_S:-10}
+      # Client du moteur de mise à jour de l'hôte (spéc. 2026-12-06, livraison 3) : cf. .env.example
+      - UPDATE_ENGINE_POLL_ACTIVE_S=${UPDATE_ENGINE_POLL_ACTIVE_S:-2.0}
+      - UPDATE_ENGINE_POLL_IDLE_S=${UPDATE_ENGINE_POLL_IDLE_S:-30.0}
+      - UPDATE_ENGINE_TIMEOUT=${UPDATE_ENGINE_TIMEOUT:-30.0}
     volumes:
       # Secrets et clés JWT
       - ./secrets:/code/secrets:rw
