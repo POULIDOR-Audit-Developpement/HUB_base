@@ -487,6 +487,38 @@ async def test_identity_literal_ws_folder_is_a_prod_and_not_skipped(
         "le projet vivant du dossier <slug>-ws sans marqueur est une prod"
 
 
+async def test_identity_truncates_the_wide_fallbacks_instead_of_a_dataerror(
+        parc, monkeypatch, caplog):
+    """Replis plus larges que les colonnes (fix mineurs 09/12) : un dossier
+    de 150 caractères donne un ``compose_project`` tronqué à 100 ; un chemin
+    dépassant la colonne ``host_path`` (512) est tronqué lui aussi — dans les
+    deux cas journalisé, JAMAIS de ``DataError`` à l'écriture qui perdrait la
+    résolution entière."""
+    long_folder = "a" * 150          # limite Linux : 255 octets par composant
+    app_dir = _make_app(parc, long_folder, SLUG)
+    _git(monkeypatch, origin=SSH_ORIGIN)
+    _docker_unavailable(monkeypatch)
+
+    ident = await resolve_app_identity(SLUG)
+    assert len(ident.compose_project) == 100, "tronqué à la largeur de la colonne"
+    assert ident.compose_project == long_folder.lower()[:100]
+    assert len(ident.path) <= 512
+
+    # Le garde de host_path : un chemin plus large que la colonne est tronqué
+    # et signalé (le disque de test ne peut pas porter un composant de 600
+    # caractères — on remplace le résolveur, seul le chemin importe ici).
+    huge = Path("/srv") / ("b" * 600)
+    def _fake_resolve(slug):
+        return huge
+    monkeypatch.setattr(ident_mod, "_resolve_app_dir", _fake_resolve)
+    with caplog.at_level(logging.WARNING, logger="hub.update_identity"):
+        ident = await resolve_app_identity(SLUG)
+    assert len(ident.path) == 512
+    assert ident.path == str(huge)[:512]
+    assert any("host_path" in record.getMessage()
+               for record in caplog.records if record.name == "hub.update_identity")
+
+
 async def test_identity_orphan_workshop_project_is_skipped(parc, monkeypatch):
     """Atelier fantôme (conteneurs -ws sans marqueur) pendant que la prod est
     arrêtée : repli sur le dossier — jamais le projet de l'atelier."""
