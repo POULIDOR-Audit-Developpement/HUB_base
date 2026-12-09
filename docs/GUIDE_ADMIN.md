@@ -393,6 +393,49 @@ démarrage, porte de santé, certificat en service). Suivi identique.
 
 ---
 
+## Le centre de mises à jour
+
+L'onglet **« Mises à jour »** du Hub est le point d'entrée unique :
+
+- **Carte Hub** : version courante → cible du parc, badge « étapes hôte
+  requises » le cas échéant, bouton **« Mettre à jour le Hub »** (même flux
+  plan → approbation → suivi que les apps — le suivi continue pendant que
+  `hub-api` est recréé par la mise à jour elle-même) et bouton **« Retour
+  arrière »** quand un point de restauration existe.
+- **Liste des apps** : version → cible par app, badges d'état (à jour / à
+  mettre à jour / en atelier / non gérée / distante / étape hôte requise /
+  en cours), boutons **Mettre à jour** et **Retour arrière**.
+- **Suivi partagé** : les étapes du moteur avec durées, journal en direct
+  (rafraîchi toutes les 2 s, en pause quand l'onglet est caché), verdict et
+  remède.
+- **Historique** : les derniers jobs (verdict, durée, journal consultable).
+
+**Retour arrière manuel** : le bouton n'apparaît que si un point de
+restauration existe (la dernière mise à jour réussie du composant). La
+confirmation est explicite — *« la base et la configuration reviennent à
+l'état d'avant la mise à jour X ; ce qui a été écrit depuis est perdu ;
+indisponibilité ~1-2 min »* — et l'opération est **audité** avec le point
+choisi. La base est restaurée automatiquement (DROP/replay du dump) ; les
+volumes de fichiers ne sont pas touchés. Un seul point de restauration par
+composant : il est remplacé à chaque mise à jour réussie et conservé après
+un retour arrière (jusqu'à la prochaine mise à jour réussie) — mais un
+retour arrière ne peut pas être « annulé » : après un rollback réussi, il
+faut refaire une mise à jour pour revenir en avant.
+
+**Notifications** : chaque verdict (`réussie`, `échec`, `retour arrière`,
+annulation) et chaque « étape hôte requise » notifie **une fois** les
+administrateurs actifs (message + cloche temps réel), avec un lien vers la
+vue concernée. Un job passé par « étape hôte requise » ne notifie que cette
+étape ; le verdict final reste visible dans le centre.
+
+**API admin (scripting)** : `POST /api/admin/updates/hub` (mise à jour du
+Hub), `POST /api/admin/updates/apps/{slug}/rollback` (corps
+`{"confirm": true}`), `GET /api/admin/updates/apps/{slug}`
+(`can_rollback`/`rollback_target`), `GET /api/admin/updates/status`
+(passthrough du statut du parc).
+
+---
+
 ## Sécurité — checklist
 
 - [ ] Mot de passe admin changé au premier login
