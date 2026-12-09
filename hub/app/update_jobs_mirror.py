@@ -239,6 +239,10 @@ def verdict_notification(job_row, origin_view) -> Optional[dict]:
     mode = getattr(job_row, "mode", None)
     kind = getattr(job_row, "kind", None)
     subject = getattr(job_row, "subject", None) or "?"
+    # Le sujet Hub, pas le kind : un retour MANUEL du Hub arrive
+    # kind="rollback" + subject="hub" (le lien suit déjà le sujet,
+    # cf. _action_for) — les libellés « du Hub » doivent suivre.
+    is_hub = (kind == "hub" or subject == "hub")
     action_url, action_label = _action_for(kind, subject)
     motif = f" — motif : {reason}" if reason else ""
 
@@ -262,7 +266,7 @@ def verdict_notification(job_row, origin_view) -> Optional[dict]:
             body += f" Remède conseillé : {remedy}."
         priority = PRIORITY_URGENT
     elif state == "rollback_failed":
-        title = f"Retour arrière en échec pour « {subject} »" if kind != "hub" \
+        title = f"Retour arrière en échec pour « {subject} »" if not is_hub \
             else "Retour arrière du Hub en échec"
         body = ("La mise à jour a échoué et le retour arrière n'a pas abouti : "
                 f"une intervention manuelle sur l'hôte est nécessaire{motif}.")
@@ -270,10 +274,10 @@ def verdict_notification(job_row, origin_view) -> Optional[dict]:
             body += f" Remède conseillé : {remedy}."
         priority = PRIORITY_URGENT
     elif state == "rolled_back":
-        title = f"Retour arrière effectué pour « {subject} »" if kind != "hub" \
+        title = f"Retour arrière effectué pour « {subject} »" if not is_hub \
             else "Retour arrière du Hub effectué"
         restored = "l'application a été restaurée dans son état précédent" \
-            if kind != "hub" else "le Hub a été restauré dans son état précédent"
+            if not is_hub else "le Hub a été restauré dans son état précédent"
         body = f"La mise à jour a échoué{motif} : {restored}."
         priority = PRIORITY_WARNING
     elif state == "cancelled":
