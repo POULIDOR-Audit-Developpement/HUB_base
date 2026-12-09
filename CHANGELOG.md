@@ -1,3 +1,65 @@
+## [3.127.1] - 10 décembre 2026
+
+### 📣 Pour les utilisateurs
+- **Corrigé** : une application installée depuis le catalogue se terminait
+  avec une fiche « distante » pointant une adresse interne — le centre
+  refusait ensuite toute mise à jour (« remote_app »). Les nouvelles
+  installations produisent désormais une fiche locale correcte. (Les fiches
+  déjà touchées se réparent par la check-list de migration du parc.)
+- **Amélioré** : le token GitHub n'apparaît plus dans la réponse du
+  réglage qui l'enregistre — il ne transite plus dans aucune réponse HTTP.
+- **Corrigé** : la notification d'un retour arrière du Hub s'intitule
+  désormais « Retour arrière du Hub effectué » (le sujet brut « hub » ne
+  s'affiche plus).
+
+### 🔧 Défaut produit : install-catalogue → fiche `is_remote=true` (HOST_IP)
+
+- `_install_values` (routes/updates.py) : `HOST_IP` vaut désormais
+  `settings.get_hub_host()` (la même valeur que `HUB_HOST`/`HUB_URL` du même
+  bloc) au lieu de `get_server_ip()` — depuis le conteneur hub-api, cette
+  détection UDP retournait l'IP Docker interne (10.42.x), que le moteur
+  propageait en `APP_HOST` dans le `.env` de l'app, que le socle renvoyait en
+  `custom_host` au register, et le Hub posait alors `is_remote=true` → 422
+  `remote_app` à toute mise à jour suivante. `get_server_ip` est retiré de
+  updates.py ; les autres usages (détection d'affichage network.py, fallbacks
+  config.py) inchangés.
+- Gardes de test : `test_install_values_host_ip_matches_hub_host` (rouge sur
+  toute réintroduction — fixture `hub_host` déterministe) et
+  `test_register_custom_host_equals_hub_host_stays_not_remote`
+  (`custom_host == get_hub_host()` → `is_remote=false`, `api_url` sur le hub
+  host).
+
+### 🔧 Masquage des réglages secrets dans la réponse du PUT
+
+- `PUT /api/settings/{key}` : pour une clé secrète (`_is_secret_setting_key` :
+  token/secret/password/passphrase/private_key/api_key/credential), la réponse
+  renvoie `{"key": key, "value": None}` — l'écho en clair du PAT GitHub
+  (test épinglé L277-278) ne transite plus nulle part ; les logs et le SSE
+  étaient déjà masqués. Clé ordinaire : écho inchangé. Consommateurs vérifiés
+  : le front ignore la réponse, hub-mcp ne fait que du GET.
+
+### 🔧 Wording de notification d'un retour arrière du Hub
+
+- `verdict_notification` (miroir) : un retour manuel est `kind="rollback"`
+  avec `subject="hub"` — la condition `kind != "hub"` le faisait passer pour
+  une app (« Retour arrière effectué pour « hub » »). Le calcul `is_hub`
+  couvre désormais kind ET sujet pour les branches `rolled_back`/
+  `rollback_failed` (titres + fragment « restauré » du body). Aucune fausse
+  positive possible : au niveau du démon, `kind=hub` ⇔ `subject="hub"` et un
+  sujet d'app ne peut pas s'appeler « hub » (réservé) ; un rollback n'atteint
+  jamais `succeeded`.
+
+### 🧪 Test de contrat : `loadUpdatesCenter` promet toujours
+
+- `frontend/tests/updates-center.mjs` : pin du contrat — `loadUpdatesCenter`
+  est `async` depuis sa création et retourne donc toujours une Promise
+  (early-return compris) ; le mineur L4 « `.catch` sur undefined » était
+  syntaxiquement impossible. La garde `ucLoadInFlight` (rechargement sauté
+  pendant un chargement en cours) reste tracée au ledger comme amélioration
+  candidate (trailing edge), non traitée en 3.127.1.
+
+---
+
 ## [3.127.0] - 9 décembre 2026
 
 ### 🆕 Nouvelle version
@@ -61,7 +123,6 @@
 > Ce fichier documente toutes les modifications apportées à la documentation et à l'API.
 > Les agents IA peuvent utiliser `/api/docs/changelog` pour consulter cet historique.
 
----
 
 ## [3.125.1] - 9 décembre 2026
 
