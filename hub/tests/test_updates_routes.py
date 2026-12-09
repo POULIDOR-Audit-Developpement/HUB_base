@@ -26,8 +26,10 @@ import httpx
 import respx
 from sqlalchemy import select
 
-from app.config import get_settings
-from app.models import Application, AuditLog, UpdateJob
+from app.config import get_server_ip, get_settings
+from app.host_commands import get_apps_dir
+from app.models import Application, ApprovalStatus, AuditLog, \
+    PortAllocation, UpdateJob
 from app.update_identity import REMEDIES, HubAppIdentity, IdentityError
 from tests.conftest import get_auth_header
 
@@ -37,6 +39,7 @@ TOKEN = "token-secret-123"
 JOB_ID = "20261209-073000-app-exemple-app-ab12"
 SUBMIT_PATH = f"{PREFIX}/apps/exemple-app"
 SUBMITTED_ID = "20261209-080000-app-exemple-app-be21"
+INSTALL_PATH = f"{SUBMIT_PATH}/install"
 # Marqueur lisible : la moindre fuite du PAT dans la réponse ou l'audit
 # saute aux yeux.
 PAT = "ghp_PAT-MARQUEUR-jamais-echo-0123456789abcdef"
@@ -45,11 +48,12 @@ SOURCE_URL = "https://github.com/acme/parc.git"
 # Hint verbatim des 503 moteur injoignable (contrat front).
 UNREACHABLE_HINT = "systemctl status hubctl-update"
 
-# Les NEUF routes qui parlent au moteur (pas /adopt — scan local) : les
+# Les DIX routes qui parlent au moteur (pas /adopt — scan local) : les
 # deux 503 (jeton absent, moteur injoignable) sont éprouvés sur TOUTES,
 # avec des corps valides pour les POST/PUT qui en exigent un (sinon la
 # validation 422 précède le handler) et le chemin moteur réel de chacune
-# (la soumission POST /apps/{slug} parle à POST /jobs).
+# (les soumissions — mise à jour POST /apps/{slug}, installation
+# POST /apps/{slug}/install — parlent à POST /jobs).
 ENGINE_CALLS = (
     ("get", f"{PREFIX}/jobs/{JOB_ID}/events?after=0", None,
      f"/jobs/{JOB_ID}/events"),
@@ -63,6 +67,7 @@ ENGINE_CALLS = (
     ("get", f"{PREFIX}/source", None, "/source"),
     ("put", f"{PREFIX}/source", {"url": SOURCE_URL, "pat": PAT}, "/source"),
     ("post", SUBMIT_PATH, None, "/jobs"),
+    ("post", INSTALL_PATH, None, "/jobs"),
 )
 
 
@@ -111,9 +116,12 @@ async def _audits(async_session, action: str) -> list:
 
 
 async def _seed_fiche(async_session, **overrides) -> Application:
-    """Une fiche app (locale, gérée, distante : faux par défaut)."""
+    """Une fiche app (locale, gérée, distante : faux par défaut) — dépôt
+    déclaré (les soumissions, mise à jour comme installation, en exigent
+    un)."""
     values = dict(name="Exemple App", slug="exemple-app",
-                  api_url="http://exemple-app:8000", is_active=True)
+                  api_url="http://exemple-app:8000", is_active=True,
+                  git_repo_url="https://github.com/acme/exemple.git")
     values.update(overrides)
     app_row = Application(**values)
     async_session.add(app_row)
@@ -393,13 +401,14 @@ async def test_engine_unreachable_503(client, admin_token, admin_user,
     TOUTES les routes qui lui parlent (suivi temps réel, actions,
     réglage Source, soumission d'app)."""
     _use_engine(monkeypatch, tmp_path)
-    # La soumission doit passer les refus de fiche et résoudre l'identité
-    # (disque/Docker absents en test : identité simulée) avant de parler
-    # au moteur — c'est le moteur qui est en panne ici.
+    # Les soumissions passent les refus de fiche (dépôt déclaré) et, pour
+    # la mise à jour, résolvent l'identité (disque/Docker absents en test :
+    # identité simulée) avant de parler au moteur — c'est le moteur qui est
+    # en panne ici.
     await _seed_fiche(async_session)
     _ok_identity(monkeypatch)
     admin = get_auth_header(admin_token)
-    assert len(ENGINE_CALLS) == 9  # garde : aucune route moteur oubliée
+    assert len(ENGINE_CALLS) == 10  # garde : aucune route moteur oubliée
     for verb, path, body, engine_path in ENGINE_CALLS:
         with respx.mock(assert_all_called=False) as mock:
             getattr(mock, verb)(f"{ENGINE_HOST}{engine_path}").mock(
@@ -420,7 +429,7 @@ async def test_token_missing_503(client, admin_token, admin_user,
     await _seed_fiche(async_session)
     _ok_identity(monkeypatch)
     admin = get_auth_header(admin_token)
-    assert len(ENGINE_CALLS) == 9  # garde : aucune route moteur oubliée
+    assert len(ENGINE_CALLS) == 10  # garde : aucune route moteur oubliée
     for verb, path, body, _engine_path in ENGINE_CALLS:
         kwargs = {"json": body} if body is not None else {}
         r = await getattr(client, verb)(path, headers=admin, **kwargs)
@@ -700,6 +709,221 @@ async def test_last_deployment_from_update_jobs(client, admin_token,
     assert "appe" not in last      # sans job → « jamais déployée » (None)
 
 
+# ── Installation d'une app du catalogue ─────────────────────────────────────
+
+
+async def _seed_catalog_fiche(async_session, **overrides) -> Application:
+    """Une fiche du catalogue : dépôt déclaré, EN ATTENTE d'approbation."""
+    values = dict(name="Exemple App", slug="exemple-app",
+                  api_url="http://exemple-app:8000", is_active=True,
+                  git_repo_url="https://github.com/acme/exemple.git",
+                  approval_status=ApprovalStatus.pending)
+    values.update(overrides)
+    row = Application(**values)
+    async_session.add(row)
+    await async_session.commit()
+    await async_session.refresh(row)
+    return row
+
+
+async def _seed_allocation(async_session, **overrides) -> PortAllocation:
+    """L'allocation de ports (slug, host du Hub) liée à la fiche — les
+    ports que la transaction d'installation transmet au moteur."""
+    values = dict(app_slug="exemple-app",
+                  host=get_settings().get_hub_host(),
+                  api_port=9021, frontend_port=4300,
+                  frontend_https_port=4301, subnet="10.50.7.0/24")
+    values.update(overrides)
+    row = PortAllocation(**values)
+    async_session.add(row)
+    await async_session.commit()
+    await async_session.refresh(row)
+    return row
+
+
+async def test_install_submits_job_with_hub_values_first(
+        client, admin_token, admin_user, async_session, tmp_path,
+        monkeypatch):
+    """POST /apps/{slug}/install : la transaction est SERVEUR — la fiche est
+    approuvée AVANT l'appel au moteur (vérifié DANS l'intercepteur, sur une
+    session ouverte pendant la requête), les values transmises sont celles
+    du Hub (ports alloués, HTTPS = FRONTEND_PORT + 1, APP_SUBNET car alloué)
+    sans un seul secret ni HOST_UID (le moteur les fournit), l'identité est
+    déduite de la fiche (l'app n'est pas encore sur le disque)."""
+    fiche = await _seed_catalog_fiche(async_session)
+    await _seed_allocation(async_session)
+    _use_engine(monkeypatch, tmp_path)
+    settings = get_settings()
+    hub_host = settings.get_hub_host()
+
+    seen = {}
+
+    async def _spy(request):
+        seen["body"] = json.loads(request.content)
+        seen["token"] = request.headers["X-Atelier-Token"]
+        # L'ORDRE : au moment où le moteur est appelé, la fiche doit DÉJÀ
+        # être approuvée en base (session séparée sur la même DB de test).
+        from app.database import async_session_maker
+        async with async_session_maker() as db:
+            row = await db.get(Application, fiche.id)
+            seen["approved_at_call"] = (
+                row.approval_status == ApprovalStatus.approved)
+        return httpx.Response(202, json={"job": _submitted_view(
+            request={"mode": "install"})})
+
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs").mock(side_effect=_spy)
+        r = await client.post(INSTALL_PATH,
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 202
+    assert route.called
+    # L'ordre : fiche approuvée AVANT l'appel au moteur.
+    assert seen["approved_at_call"] is True
+    body = seen["body"]
+    assert body["kind"] == "app" and body["subject"] == "exemple-app"
+    assert body["dry_run"] is False and body["auto_approve"] is False
+    assert body["mode"] == "install"
+    # L'identité : déduite de la fiche, rien à résoudre sur le disque.
+    assert body["identity"] == {
+        "folder": "exemple-app", "compose_project": "exemple-app",
+        "remote_url": "https://github.com/acme/exemple.git",
+        "app_slug": "exemple-app",
+        "path": str(get_apps_dir() / "exemple-app")}
+    # Les valeurs du Hub : EXACTEMENT les neuf clés (+ subnet alloué) —
+    # API_PORT est le port alloué, pas un port deviné.
+    assert body["values"] == {
+        "APP_SLUG": "exemple-app", "APP_NAME": "Exemple App",
+        "API_PORT": "9021", "FRONTEND_PORT": "4300",
+        "FRONTEND_HTTPS_PORT": "4301",
+        "HUB_HOST": hub_host,
+        "HUB_URL": f"http://{hub_host}:{settings.hub_api_port}",
+        "HOST_IP": get_server_ip(),
+        "HUB_API_PORT": str(settings.hub_api_port),
+        "APP_SUBNET": "10.50.7.0/24",
+    }
+    # Ni HOST_UID ni secret : le moteur les fournit (tâche 1).
+    for forbidden in ("HOST_UID", "POSTGRES_PASSWORD",
+                      "SECRETS_ENCRYPTION_KEY"):
+        assert forbidden not in body["values"]
+    assert seen["token"] == TOKEN
+    # La fiche est restée approuvée après coup (horodatée).
+    fiche_after = await async_session.get(Application, fiche.id)
+    assert fiche_after.approval_status == ApprovalStatus.approved
+    assert fiche_after.approved_at is not None
+    # Audits : l'approbation (app_approved_install) puis la soumission.
+    approvals = await _audits(async_session, "app_approved_install")
+    assert len(approvals) == 1
+    assert approvals[0].target == "exemple-app"
+    assert approvals[0].source_app_slug == "exemple-app"
+    assert approvals[0].user_id == admin_user.id
+    audits = await _audits(async_session, "update_job_triggered")
+    assert len(audits) == 1
+    assert audits[0].target == "exemple-app"
+    assert audits[0].response_status == 202
+    assert SUBMITTED_ID in audits[0].details
+
+
+async def test_install_refuses_existing_folder(client, admin_token,
+                                               async_session, tmp_path,
+                                               monkeypatch):
+    """Dossier APPS/<slug> déjà présent → 422 ``folder_exists``, refusé
+    AVANT d'approuver la fiche et de parler au moteur : une installation ne
+    reprend jamais un dossier existant (c'est une mise à jour, alors)."""
+    fiche = await _seed_catalog_fiche(async_session)
+    apps_dir = tmp_path / "APPS"
+    apps_dir.mkdir()
+    (apps_dir / "exemple-app").mkdir()
+    monkeypatch.setattr(get_settings(), "apps_host_path", str(apps_dir))
+    _use_engine(monkeypatch, tmp_path)
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs").respond(
+            202, json={"job": _submitted_view()})
+        r = await client.post(INSTALL_PATH,
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 422
+    assert r.json()["reason_key"] == "folder_exists"
+    assert r.json()["message"]
+    assert not route.called
+    # Aucun effet de bord : la fiche attend toujours, rien de miroiré ni
+    # d'audité.
+    fiche_after = await async_session.get(Application, fiche.id)
+    assert fiche_after.approval_status == ApprovalStatus.pending
+    assert fiche_after.approved_at is None
+    assert await _audits(async_session, "app_approved_install") == []
+    assert await _audits(async_session, "update_job_triggered") == []
+    assert await async_session.get(UpdateJob, SUBMITTED_ID) is None
+
+
+async def test_install_without_repo_url_422(client, admin_token,
+                                            async_session, tmp_path,
+                                            monkeypatch):
+    """Dépôt absent de la fiche → 422 ``no_repo_url``, sans parler au
+    moteur ni toucher à la fiche."""
+    fiche = await _seed_catalog_fiche(async_session, git_repo_url=None)
+    _use_engine(monkeypatch, tmp_path)
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs").respond(
+            202, json={"job": _submitted_view()})
+        r = await client.post(INSTALL_PATH,
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 422
+    assert r.json()["reason_key"] == "no_repo_url"
+    assert r.json()["message"]
+    assert not route.called
+    fiche_after = await async_session.get(Application, fiche.id)
+    assert fiche_after.approval_status == ApprovalStatus.pending
+    assert fiche_after.approved_at is None
+    assert await _audits(async_session, "app_approved_install") == []
+
+
+async def test_install_passes_through_409(client, admin_token, admin_user,
+                                          async_session, tmp_path,
+                                          monkeypatch):
+    """409 du moteur (un job est déjà en cours pour cette app) rendu TEL
+    QUEL : pas de ligne miroir, pas d'audit de déclenchement (la fiche,
+    elle, est restée approuvée — la transaction a tenu son premier engagement)."""
+    await _seed_catalog_fiche(async_session)
+    await _seed_allocation(async_session)
+    _use_engine(monkeypatch, tmp_path)
+    conflict = {"detail": "un job est deja en cours pour cette app",
+                "job": _submitted_view(state="running")}
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs").respond(409, json=conflict)
+        r = await client.post(INSTALL_PATH,
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 409
+    assert r.json() == conflict
+    assert route.called
+    assert await async_session.get(UpdateJob, SUBMITTED_ID) is None
+    assert await _audits(async_session, "update_job_triggered") == []
+
+
+async def test_install_line_mirror_origin_ui(client, admin_token, admin_user,
+                                             async_session, tmp_path,
+                                             monkeypatch):
+    """Sur 202 : ligne miroir immédiate — origin="ui",
+    triggered_by = l'admin, mode install (le request.mode du job) — et la
+    vue rendue est celle du miroir, même shape que GET /jobs/{id}."""
+    await _seed_catalog_fiche(async_session)
+    await _seed_allocation(async_session)
+    _use_engine(monkeypatch, tmp_path)
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(f"{ENGINE_HOST}/jobs").respond(
+            202, json={"job": _submitted_view(request={"mode": "install"})})
+        r = await client.post(INSTALL_PATH,
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 202
+    body = r.json()
+    assert body["id"] == SUBMITTED_ID
+    assert body["origin"] == "ui" and body["triggered_by"] == "admin"
+    assert body["mode"] == "install" and body["state"] == "queued"
+    row = await async_session.get(UpdateJob, SUBMITTED_ID)
+    assert row is not None
+    assert row.origin == "ui" and row.triggered_by == "admin"
+    assert row.mode == "install"
+    assert await _audits(async_session, "update_job_triggered") != []
+
+
 # ── Adoption du parc ────────────────────────────────────────────────────────
 
 
@@ -780,6 +1004,7 @@ async def test_routes_require_admin(client, user_token):
         ("put", f"{PREFIX}/source", {"url": SOURCE_URL}),
         ("post", f"{PREFIX}/adopt", None),
         ("post", SUBMIT_PATH, None),
+        ("post", INSTALL_PATH, None),
     )
     for verb, path, body in calls:
         kwargs = {"json": body} if body is not None else {}

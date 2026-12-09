@@ -23,6 +23,11 @@ n'appelle que ces routes.
   résolue par le Hub (update_identity) et enregistrée sur la fiche, job
   soumis au moteur (mode update, sans auto-approbation — le plan attend
   l'approbation de l'admin), ligne miroir posée dès le 202 ;
+- POST /apps/{slug}/install — installation d'une app du catalogue en UNE
+  transaction serveur : fiche approuvée avant l'appel, values du Hub
+  (ports alloués, NON secrètes — HOST_UID et secrets sont faits par le
+  moteur), identité déduite de la fiche (l'app n'est pas encore sur le
+  disque), job mode install, ligne miroir posée dès le 202 ;
 - POST /adopt — adoption du parc existant (adoption_scan,
   update_identity) + audit des comptes (update_apps_adopted).
 
@@ -46,19 +51,22 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_admin
-from app.config import get_settings
+from app.config import get_server_ip, get_settings
 from app.database import get_db
-from app.models import ACTIVE_STATES, Application, UpdateJob, User
+from app.github_client import normalize_github_url
+from app.host_commands import build_env_values, get_apps_dir
+from app.models import ACTIVE_STATES, Application, ApprovalStatus, \
+    UpdateJob, User, utcnow
+from app.port_allocator import allocate_ports_for_app
 from app.routes.atelier import _read_atelier_token
 from app.routes.audit import log_action
 from app.routes.system_update import TOKEN_MISSING_DETAIL, UNREACHABLE_HINT
 from app.schemas import UpdateJobView
 from app.update_engine import EngineClient, EngineError, EngineUnreachable, \
     _header_safe
-from app.update_identity import IdentityError, identity_request, \
+from app.update_identity import IdentityError, adoption_scan, identity_request, \
     record_identity, resolve_app_identity
 from app.update_jobs_mirror import job_from_view
-from app.update_identity import adoption_scan
 
 logger = logging.getLogger("hub.updates")
 
@@ -461,13 +469,28 @@ async def submit_app_update(
     # deux fois.
     await record_identity(db, app, ident)
     await db.commit()
+    return await _submit_and_track(
+        request, current_admin, db, slug,
+        {"mode": "update", "identity": identity_request(ident)},
+        details_fmt=f"app {{slug}} dry_run=False job {{job_id}}")
 
+
+async def _submit_and_track(request: Request, admin: User,
+                            db: AsyncSession, slug: str,
+                            job_request: dict, details_fmt: str):
+    """Le sort commun des soumissions d'app (mise à jour, installation) :
+    un POST /jobs au moteur, son (code, corps) restitué — 409 « un job est
+    déjà en cours », 400 demande refusée : la shape est décidée par le
+    moteur, jamais déduite ni masquée ; hors contrat → 502 ; 503 hint
+    verbatim — et, sur 202, la ligne miroir immédiate (``origin="ui"``,
+    ``triggered_by`` = l'admin) + l'audit ``update_job_triggered`` (cible =
+    slug, slug AUSSI posé sur ``source_app_slug``), sous couvert d'échec
+    d'audit. Rend la vue du miroir — la même que GET /jobs/{id}.
+    """
     engine = _engine_for_request()
     try:
-        status, payload = await engine.create_job(
-            "app", slug,
-            request={"mode": "update",
-                     "identity": identity_request(ident)})
+        status, payload = await engine.create_job("app", slug,
+                                                  request=job_request)
     except EngineUnreachable as e:
         raise _unreachable_503(e)
     except EngineError as e:
@@ -493,25 +516,152 @@ async def submit_app_update(
     row = await db.get(UpdateJob, job_id)
     if row is None:
         row = UpdateJob(**job_from_view(view), origin="ui",
-                        triggered_by=current_admin.username)
+                        triggered_by=admin.username)
         db.add(row)
     else:
         # Le miroir a gagné la course entre le 202 et ce commit : il avait
         # posé origin="cli" (job inconnu de lui au poll précédent) — la
         # soumission UI est l'origine réelle, on la rétablit.
         row.origin = "ui"
-        row.triggered_by = current_admin.username
+        row.triggered_by = admin.username
     try:
         entry = await log_action(
-            db, current_admin.id, "update_job_triggered",
+            db, admin.id, "update_job_triggered",
             target=str(slug)[:100],
-            details=f"app {slug} dry_run=False job {job_id}",
+            details=details_fmt.format(slug=slug, job_id=job_id),
             request=request, response_status=202)
         entry.source_app_slug = str(slug)[:50]
         await db.commit()
     except Exception as e:  # noqa: BLE001 — l'audit ne masque pas le 202
         logger.warning(f"audit update_job_triggered impossible : {e}")
     return UpdateJobView.from_row(row)
+
+
+# ── Installation d'une app du catalogue ─────────────────────────────────────
+
+
+def _install_values(app: Application, allocation,
+                    settings) -> dict[str, str]:
+    """Les valeurs de la transaction d'installation — NON secrètes, toute
+    décision reste celle du Hub (« le HUB décide, l'app suit »).
+
+    Logique de ``host_commands.build_env_values`` (ports de la fiche,
+    frontend HTTPS = frontend + 1) et de l'allocation de ports liée au
+    slug ; le nom vient de la fiche. Le moteur complète le reste (HOST_UID,
+    secrets générés à la création, variantes de clés .env — tâche 1) :
+    le Hub n'en fournit JAMAIS. ``APP_SUBNET`` n'y entre que si alloué.
+    """
+    hub_host = settings.get_hub_host()
+    base = build_env_values(app.slug, allocation.api_port,
+                            allocation.frontend_port, hub_host)
+    values = {
+        "APP_SLUG": base["APP_SLUG"],
+        "APP_NAME": app.name,
+        "API_PORT": base["API_PORT"],
+        "FRONTEND_PORT": base["FRONTEND_PORT"],
+        "FRONTEND_HTTPS_PORT": base["FRONTEND_HTTPS_PORT"],
+        "HUB_HOST": base["HUB_HOST"],
+        "HUB_URL": f"http://{hub_host}:{settings.hub_api_port}",
+        "HOST_IP": get_server_ip(),
+        "HUB_API_PORT": str(settings.hub_api_port),
+    }
+    if allocation.subnet:
+        values["APP_SUBNET"] = allocation.subnet
+    return values
+
+
+@router.post("/apps/{slug}/install", status_code=202)
+async def install_app_from_catalog(
+    slug: str,
+    request: Request,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Installe une app du catalogue en UNE transaction serveur.
+
+    (1) 404 app inconnue du Hub ; refus 422 ``{"message", "reason_key"}`` :
+    dépôt absent de la fiche (``no_repo_url``), atelier (``workshop_app``),
+    distante (``remote_app``), non gérée (``unmanaged``) ou dossier
+    ``APPS/<slug>`` déjà présent (``folder_exists`` — une installation ne
+    reprend jamais un dossier existant : passez par la mise à jour) — tous
+    AVANT tout effet de bord ; (2) la fiche qui attendait l'approbation est
+    approuvée PUIS commitée AVANT l'appel au moteur (l'installation vaut
+    approbation, audit ``app_approved_install``) ; (3) ``values`` non
+    secrètes (ports alloués de la fiche, nom, adresses du Hub — cf.
+    ``_install_values``) et identité déduite de la fiche — l'app n'est pas
+    encore sur le disque, rien à résoudre ; (4) POST /jobs mode ``install``
+    : 202 → ligne miroir immédiate (origin="ui") + audit
+    ``update_job_triggered``, 409/400/404 restitués tels quels (ni miroir
+    ni audit), hors contrat → 502, les deux 503 (jeton absent / moteur
+    injoignable) distincts.
+    """
+    found = await db.execute(
+        select(Application).where(Application.slug == slug))
+    app = found.scalars().first()
+    if app is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Application « {slug} » inconnue du Hub.")
+    if not (app.git_repo_url or "").strip():
+        return _refuse(
+            "no_repo_url",
+            "cette app n'a pas de dépôt Git sur sa fiche : ajoutez l'URL du "
+            "dépôt avant de lancer l'installation")
+    if app.is_workshop:
+        return _refuse("workshop_app",
+                       "cette app est un atelier : terminez ou publiez "
+                       "l'atelier avant de la réinstaller")
+    if app.is_remote:
+        return _refuse("remote_app",
+                       "app hébergée sur un serveur distant : installez-la "
+                       "depuis ce serveur, pas depuis le Hub")
+    if app.is_unmanaged:
+        return _refuse("unmanaged",
+                       "app non gérée (launcher-only) : elle ne s'installe "
+                       "pas depuis le catalogue")
+    app_dir = get_apps_dir() / slug
+    if app_dir.exists():
+        return _refuse(
+            "folder_exists",
+            f"le dossier APPS/{slug} existe déjà sur l'hôte : l'installation "
+            "ne reprend jamais un dossier existant (utilisez la mise à jour)")
+    # L'installation VAUT approbation : posée et commitée AVANT l'appel au
+    # moteur — une transaction serveur ne laisse jamais la fiche à moitié
+    # approuvée, et l'audit ne retarde pas l'approbation.
+    if app.approval_status != ApprovalStatus.approved:
+        app.approval_status = ApprovalStatus.approved
+        app.approved_at = utcnow()
+        await db.commit()
+        try:
+            entry = await log_action(
+                db, current_admin.id, "app_approved_install",
+                target=str(slug)[:100],
+                details=f"app {slug} approuvée à l'installation",
+                request=request)
+            entry.source_app_slug = str(slug)[:50]
+            await db.commit()
+        except Exception as e:  # noqa: BLE001 — l'audit ne bloque pas l'appel
+            logger.warning(f"audit app_approved_install impossible : {e}")
+    # Ports de la fiche : l'allocation (slug, host) du Hub, idempotente —
+    # lue si elle existe (catalogue), créée sinon (fiche ancienne).
+    settings = get_settings()
+    allocation, _reused = await allocate_ports_for_app(
+        db, slug, settings.get_hub_host(), settings)
+    values = _install_values(app, allocation, settings)
+    # Identité déduite de la fiche : l'app n'est PAS encore sur le disque,
+    # il n'y a rien à résoudre (contrairement à la mise à jour) — le dossier
+    # sera créé par le moteur à ce chemin exact.
+    identity = {
+        "folder": slug,
+        "compose_project": slug.lower(),
+        "remote_url": normalize_github_url(app.git_repo_url),
+        "app_slug": slug,
+        "path": str(app_dir),
+    }
+    return await _submit_and_track(
+        request, current_admin, db, slug,
+        {"mode": "install", "identity": identity, "values": values},
+        details_fmt=f"app {{slug}} dry_run=False install job {{job_id}}")
 
 
 # ── Adoption du parc ────────────────────────────────────────────────────────
