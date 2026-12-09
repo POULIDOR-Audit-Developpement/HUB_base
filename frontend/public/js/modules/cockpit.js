@@ -96,7 +96,8 @@ async function loadCockpit() {
 /**
  * Données d'alertes, tolérantes aux pannes : CA lue une fois par session,
  * mises à jour via le cache partagé de admin-hub.js (fetchHubUpdatesStatus
- * ne lève jamais, un seul fetch par affichage du hub).
+ * ne lève jamais — route STRICTE du centre : 503 verbalisé côté route,
+ * catch ⇒ null —, un seul fetch par affichage du hub).
  */
 async function refreshCockpitSideData() {
     if (cockpitCaPending) {
@@ -268,7 +269,8 @@ function cockpitKpisHtml(stats) {
 
 function cockpitAlertsHtml() {
     const rows = [];
-    // Mises à jour du socle — cache partagé admin-hub.js, aucun fetch propre.
+    // Mises à jour du socle — cache partagé admin-hub.js (route STRICTE du
+    // centre GET /api/admin/updates/status, livraison 4), aucun fetch propre.
     const count = cockpitUpdatesData ? countHubUpdatesAvailable(cockpitUpdatesData) : null;
     if (count === null) {
         // Fetch partagé encore en vol (premier affichage : /update-status fait
