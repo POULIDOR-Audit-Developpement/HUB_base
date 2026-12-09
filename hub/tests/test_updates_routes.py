@@ -1431,19 +1431,33 @@ async def test_submit_hub_update_waits_for_approval(client, admin_token,
 
 async def test_hub_update_status_passthrough(client, admin_token, tmp_path,
                                              monkeypatch):
-    """GET /status : passthrough du moteur (/update/status — le dict du
-    parc : version courante → cible, update_available, état git), le
-    jeton partagé transmis ; ?refresh=1 forwardé tel quel (le moteur
-    ignore son cache TTL), absent sinon."""
+    """GET /status : passthrough du moteur (/update/status), le jeton
+    partagé transmis ; ?refresh=1 forwardé tel quel (le moteur ignore son
+    cache TTL), absent sinon. Le mock porte la SHAPE RÉELLE du moteur
+    (update_serve._component_status : name, path, version, version_target,
+    branch, commits_behind, drifted, deployment, dirty, update_available,
+    error) — le front lit meta.version/version_target : le test reste la
+    documentation du passthrough, jamais une shape inventée."""
     _use_engine(monkeypatch, tmp_path)
     payload = {
         "service": "ok",
         "checked_at": "2026-12-09T09:00:00+00:00",
-        "meta": {"name": "POULIDOR", "current": "3.126.0",
-                 "target": "3.127.0", "update_available": True},
-        "components": {"HUB_base": {"current": "3.126.0", "target": "3.127.0",
-                                    "commits_behind": 2,
-                                    "update_available": True}},
+        "meta": {
+            "name": "POULIDOR", "path": ".",
+            "version": "3.126.0", "version_target": "3.127.0",
+            "branch": "main", "commits_behind": 2, "dirty": False,
+            "drifted": [], "deployment": False, "update_available": True,
+            "error": None,
+        },
+        "components": {
+            "HUB_base": {
+                "name": "HUB_base", "path": "HUB_base",
+                "version": "3.126.0", "version_target": "3.127.0",
+                "branch": "main", "commits_behind": 2, "dirty": False,
+                "drifted": [], "deployment": False,
+                "update_available": True, "error": None,
+            },
+        },
     }
     with respx.mock(assert_all_called=False) as mock:
         route = mock.get(f"{ENGINE_HOST}/update/status").respond(
