@@ -1,0 +1,423 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+"""Tests des routes admin du proxy de mise à jour (routes/updates.py).
+
+Lectures d'historique (GET /jobs, GET /jobs/{id}) servies du MIROIR
+(base en mémoire) ; suivi temps réel et actions en passthrough moteur
+(respx, patrons test_update_engine / test_system_update_routes) :
+
+- passthrough strict : le (code, corps) du moteur arrive tel quel
+  (202 job soumis, 409 refus nominal, 404 « journal absent » restitué
+  tel quel — ruling de revue du client) ; seul un code HORS contrat
+  devient un 502 verbalisable, jamais un 500 masqué ;
+- audits après action (update_job_approved, update_job_recheck,
+  update_job_resume, update_job_cancelled, update_source_changed,
+  update_apps_adopted) : response_status du POST, cible = sujet, le PAT
+  du réglage Source n'apparaît NI dans la réponse NI dans l'audit ;
+- 503 distingués : jeton atelier absent (TOKEN_MISSING_DETAIL) vs
+  moteur injoignable (hint systemctl status hubctl-update) ;
+- admin only (403 non-admin).
+"""
+import json
+from datetime import datetime
+
+import httpx
+import respx
+from sqlalchemy import select
+
+from app.config import get_settings
+from app.models import AuditLog, UpdateJob
+from tests.conftest import get_auth_header
+
+ENGINE_HOST = "http://test-engine:8778"
+PREFIX = "/api/admin/updates"
+TOKEN = "token-secret-123"
+JOB_ID = "20261209-073000-app-exemple-app-ab12"
+# Marqueur lisible : la moindre fuite du PAT dans la réponse ou l'audit
+# saute aux yeux.
+PAT = "ghp_PAT-MARQUEUR-jamais-echo-0123456789abcdef"
+SOURCE_URL = "https://github.com/acme/parc.git"
+
+# Hint verbatim des 503 moteur injoignable (contrat front).
+UNREACHABLE_HINT = "systemctl status hubctl-update"
+
+
+def _use_engine(monkeypatch, tmp_path, token=TOKEN):
+    """Pointe settings vers un moteur fictif + un fichier token (patron
+    test_system_update_routes)."""
+    token_file = tmp_path / "atelier_token"
+    token_file.write_text(f"{token}\n")
+    monkeypatch.setattr(get_settings(), "update_service_url", ENGINE_HOST)
+    monkeypatch.setattr(get_settings(), "atelier_service_token_file",
+                        str(token_file))
+
+
+def _no_token(monkeypatch, tmp_path):
+    """Pointe le jeton partagé vers un fichier inexistant."""
+    monkeypatch.setattr(get_settings(), "update_service_url", ENGINE_HOST)
+    monkeypatch.setattr(get_settings(), "atelier_service_token_file",
+                        str(tmp_path / "absent_token"))
+
+
+async def _seed_job(async_session, job_id=JOB_ID, **overrides) -> UpdateJob:
+    """Une ligne du miroir (patron test_update_jobs_mirror)."""
+    values = dict(
+        id=job_id, kind="app", subject="exemple-app", state="running",
+        step="switch", plan={"target": "1.1.0"}, verdict=None,
+        versions={"from": "1.0.0", "to": "1.1.0"}, mode="update",
+        origin="ui", triggered_by="admin", switch_started=True,
+        created_at=datetime(2026, 12, 9, 7, 30, 0),
+        updated_at=datetime(2026, 12, 9, 7, 31, 0),
+    )
+    values.update(overrides)
+    row = UpdateJob(**values)
+    async_session.add(row)
+    await async_session.commit()
+    return row
+
+
+async def _audits(async_session, action: str) -> list:
+    result = await async_session.execute(
+        select(AuditLog).where(AuditLog.action == action)
+        .order_by(AuditLog.id))
+    return list(result.scalars().all())
+
+
+# ── Lectures du miroir ──────────────────────────────────────────────────────
+
+
+async def test_list_jobs_reads_mirror(client, admin_token, async_session):
+    """GET /jobs lit le MIROIR (jamais le moteur) : ordre created_at
+    décroissant, filtres active/subject/limit, vue complète (remedy par
+    la règle du moteur, terminal)."""
+    await _seed_job(async_session)  # exemple-app, running, 07:31
+    await _seed_job(async_session, job_id="20261209-073200-hub-hub-cd34",
+                    kind="hub", subject="hub", state="succeeded",
+                    verdict={"reason": "ok", "remedy": None},
+                    created_at=datetime(2026, 12, 9, 7, 32, 0),
+                    updated_at=datetime(2026, 12, 9, 7, 33, 0))
+    await _seed_job(async_session, job_id="20261209-072900-app-autre-ef56",
+                    subject="autre-app", state="failed",
+                    verdict={"reason": "ko", "remedy": "vérifier les logs"},
+                    created_at=datetime(2026, 12, 9, 7, 29, 0))
+    await _seed_job(async_session, job_id="20261209-070000-app-ancien-aa11",
+                    subject="ancien-app", state="blocked_host_step",
+                    verdict=None,
+                    created_at=datetime(2026, 12, 9, 7, 0, 0))
+    headers = get_auth_header(admin_token)
+    r = await client.get(f"{PREFIX}/jobs", headers=headers)
+    assert r.status_code == 200
+    jobs = r.json()["jobs"]
+    # Le plus récent d'abord (created_at décroissant).
+    assert [j["id"] for j in jobs] == [
+        "20261209-073200-hub-hub-cd34", JOB_ID,
+        "20261209-072900-app-autre-ef56", "20261209-070000-app-ancien-aa11"]
+    # Champs de la vue.
+    view = jobs[1]
+    assert view["kind"] == "app" and view["subject"] == "exemple-app"
+    assert view["state"] == "running" and view["step"] == "switch"
+    assert view["mode"] == "update" and view["origin"] == "ui"
+    assert view["triggered_by"] == "admin"
+    assert view["switch_started"] is True
+    assert view["terminal"] is False and view["remedy"] is None
+    assert view["plan"] == {"target": "1.1.0"}
+    assert view["created_at"] == "2026-12-09T07:30:00"
+    # Verdict terminal : terminal=True, remedy = celui du verdict.
+    assert jobs[0]["terminal"] is True and jobs[0]["remedy"] is None
+    failed = jobs[2]
+    assert failed["terminal"] is True
+    assert failed["remedy"] == "vérifier les logs"
+    # blocked_host_step sans verdict : LE remède unique du moteur.
+    assert jobs[3]["remedy"] == "sudo ./install.sh"
+    assert jobs[3]["terminal"] is False
+
+    # ?active=true : seuls les états non terminaux.
+    r_active = await client.get(f"{PREFIX}/jobs?active=true", headers=headers)
+    assert r_active.status_code == 200
+    assert {j["id"] for j in r_active.json()["jobs"]} == {JOB_ID,
+                                                          "20261209-070000-app-ancien-aa11"}
+    # ?subject : un seul sujet.
+    r_subject = await client.get(f"{PREFIX}/jobs?subject=exemple-app",
+                                 headers=headers)
+    assert [j["id"] for j in r_subject.json()["jobs"]] == [JOB_ID]
+    # ?limit borne la page (les plus récents d'abord).
+    r_limit = await client.get(f"{PREFIX}/jobs?limit=2", headers=headers)
+    assert [j["id"] for j in r_limit.json()["jobs"]] == [
+        "20261209-073200-hub-hub-cd34", JOB_ID]
+
+
+async def test_get_job_detail_reads_mirror(client, admin_token,
+                                           async_session):
+    """GET /jobs/{id} : la vue du miroir ; 404 si absent du miroir (sans
+    parler au moteur)."""
+    await _seed_job(async_session)
+    headers = get_auth_header(admin_token)
+    r = await client.get(f"{PREFIX}/jobs/{JOB_ID}", headers=headers)
+    assert r.status_code == 200
+    assert r.json()["id"] == JOB_ID
+    assert r.json()["state"] == "running"
+    with respx.mock(assert_all_called=False) as mock:
+        r404 = await client.get(f"{PREFIX}/jobs/job-inconnu", headers=headers)
+    assert r404.status_code == 404
+    assert not mock.routes  # aucun appel moteur pour une lecture miroir
+
+
+# ── Passthrough moteur (suivi temps réel) ───────────────────────────────────
+
+
+async def test_job_events_passthrough(client, admin_token, tmp_path,
+                                      monkeypatch):
+    """GET /jobs/{id}/events : passthrough du moteur (code et corps), le
+    jeton partagé transmis, ?after relayé."""
+    _use_engine(monkeypatch, tmp_path)
+    events = [{"seq": 6, "step": "switch", "message": "bascule"}]
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.get(
+            f"{ENGINE_HOST}/jobs/{JOB_ID}/events").respond(
+            200, json={"events": events})
+        r = await client.get(f"{PREFIX}/jobs/{JOB_ID}/events?after=5",
+                             headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    assert r.json() == {"events": events}
+    sent = route.calls.last.request
+    assert dict(sent.url.params) == {"after": "5"}
+    assert sent.headers["X-Atelier-Token"] == TOKEN
+
+
+async def test_job_log_passthrough_and_404(client, admin_token, tmp_path,
+                                           monkeypatch):
+    """GET /jobs/{id}/log : passthrough 200 ; « journal absent » (404 du
+    moteur) restitué TEL QUEL — état nominal du suivi, pas un 502
+    (ruling de revue du client)."""
+    _use_engine(monkeypatch, tmp_path)
+    headers = get_auth_header(admin_token)
+    payload = {"step": "switch", "offset": 0, "next_offset": 12,
+               "lines": ["==> préparation de la bascule"]}
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.get(f"{ENGINE_HOST}/jobs/{JOB_ID}/log").respond(
+            200, json=payload)
+        r = await client.get(f"{PREFIX}/jobs/{JOB_ID}/log?step=switch&offset=0",
+                             headers=headers)
+    assert r.status_code == 200
+    assert r.json() == payload
+    assert dict(route.calls.last.request.url.params) == {
+        "step": "switch", "offset": "0"}
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(f"{ENGINE_HOST}/jobs/{JOB_ID}/log").respond(
+            404, json={"erreur": "journal absent"})
+        r404 = await client.get(f"{PREFIX}/jobs/{JOB_ID}/log?offset=0",
+                                headers=headers)
+    assert r404.status_code == 404
+    assert r404.json() == {"erreur": "journal absent"}
+
+
+# ── Actions : passthrough + audit ───────────────────────────────────────────
+
+
+async def test_approve_audits_and_passes_through(client, admin_token,
+                                                 admin_user, async_session,
+                                                 tmp_path, monkeypatch):
+    """POST /jobs/{id}/approve : corps {values} transmis au moteur, 202
+    (corps) tel quel, audit update_job_approved portant le résultat
+    (response_status=202, cible=sujet, l'identifiant du job)."""
+    _use_engine(monkeypatch, tmp_path)
+    await _seed_job(async_session)
+    engine_body = {"job": {"id": JOB_ID, "state": "running"}}
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(
+            f"{ENGINE_HOST}/jobs/{JOB_ID}/approve").respond(
+            202, json=engine_body)
+        r = await client.post(f"{PREFIX}/jobs/{JOB_ID}/approve",
+                              json={"values": {"CONFIRM": "oui"}},
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 202
+    assert r.json() == engine_body
+    sent = route.calls.last.request
+    assert json.loads(sent.content) == {"values": {"CONFIRM": "oui"}}
+    assert sent.headers["X-Atelier-Token"] == TOKEN
+    audits = await _audits(async_session, "update_job_approved")
+    assert len(audits) == 1
+    audit = audits[0]
+    assert audit.response_status == 202
+    assert audit.user_id == admin_user.id
+    assert audit.target == "exemple-app"  # le sujet (app), pas l'id brut
+    assert JOB_ID in audit.details
+
+
+async def test_cancel_409_passthrough(client, admin_token, async_session,
+                                      tmp_path, monkeypatch):
+    """POST /jobs/{id}/cancel : le 409 du moteur (job en cours) est rendu
+    TEL QUEL (jamais un 500 masqué) et l'audit porte le refus
+    (response_status=409)."""
+    _use_engine(monkeypatch, tmp_path)
+    await _seed_job(async_session)
+    conflict = {"detail": "impossible : job en cours"}
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs/{JOB_ID}/cancel").respond(
+            409, json=conflict)
+        r = await client.post(f"{PREFIX}/jobs/{JOB_ID}/cancel",
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 409
+    assert r.json() == conflict
+    assert route.called
+    audits = await _audits(async_session, "update_job_cancelled")
+    assert len(audits) == 1
+    assert audits[0].response_status == 409
+
+
+async def test_engine_off_contract_502_not_audited(client, admin_token,
+                                                   async_session, tmp_path,
+                                                   monkeypatch):
+    """Code HORS contrat du moteur (500 sur une action) → 502 verbalisable
+    (le corps du moteur n'est PAS présenté tel quel) et pas d'audit : seul
+    ce que le contrat du client comprend est restitué ou audité."""
+    _use_engine(monkeypatch, tmp_path)
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(f"{ENGINE_HOST}/jobs/{JOB_ID}/approve").respond(
+            500, json={"detail": "boom interne"})
+        r = await client.post(f"{PREFIX}/jobs/{JOB_ID}/approve",
+                              json={"values": {}},
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 502
+    assert "boom interne" not in r.text
+    assert await _audits(async_session, "update_job_approved") == []
+
+
+async def test_engine_unreachable_503(client, admin_token, async_session,
+                                      tmp_path, monkeypatch):
+    """Moteur injoignable (ConnectError) → 503 avec le hint verbatim sur
+    TOUTES les routes qui lui parlent (lecture temps réel, actions,
+    réglage Source)."""
+    _use_engine(monkeypatch, tmp_path)
+    admin = get_auth_header(admin_token)
+    calls = (
+        ("get", f"{PREFIX}/jobs/{JOB_ID}/events?after=0", None),
+        ("get", f"{PREFIX}/jobs/{JOB_ID}/log?offset=0", None),
+        ("post", f"{PREFIX}/jobs/{JOB_ID}/approve", {"values": {}}),
+        ("post", f"{PREFIX}/jobs/{JOB_ID}/recheck", None),
+        ("post", f"{PREFIX}/jobs/{JOB_ID}/resume", None),
+        ("post", f"{PREFIX}/jobs/{JOB_ID}/cancel", None),
+        ("get", f"{PREFIX}/source", None),
+        ("put", f"{PREFIX}/source", {"url": SOURCE_URL, "pat": PAT}),
+    )
+    for verb, path, body in calls:
+        with respx.mock(assert_all_called=False) as mock:
+            getattr(mock, verb)(
+                f"{ENGINE_HOST}{path[len(PREFIX):].split('?')[0]}").mock(
+                side_effect=httpx.ConnectError("Connection refused"))
+            kwargs = {"json": body} if body is not None else {}
+            r = await getattr(client, verb)(path, headers=admin, **kwargs)
+        assert r.status_code == 503, path
+        assert UNREACHABLE_HINT in r.json()["detail"], path
+
+
+async def test_token_missing_503(client, admin_token, tmp_path, monkeypatch):
+    """Jeton atelier absent → 503 TOKEN_MISSING_DETAIL (« jeton d'atelier
+    absent »), DISTINCT du 503 moteur injoignable : la route lit le jeton
+    elle-même avant tout échange."""
+    _no_token(monkeypatch, tmp_path)
+    admin = get_auth_header(admin_token)
+    calls = (
+        ("get", f"{PREFIX}/jobs/{JOB_ID}/events", None),
+        ("get", f"{PREFIX}/jobs/{JOB_ID}/log", None),
+        ("post", f"{PREFIX}/jobs/{JOB_ID}/approve", {"values": {}}),
+        ("get", f"{PREFIX}/source", None),
+        ("put", f"{PREFIX}/source", {}),
+    )
+    for verb, path, body in calls:
+        kwargs = {"json": body} if body is not None else {}
+        r = await getattr(client, verb)(path, headers=admin, **kwargs)
+        assert r.status_code == 503, path
+        detail = r.json()["detail"]
+        assert "atelier_token" in detail, path
+        assert UNREACHABLE_HINT not in detail, path
+
+
+# ── Réglage Source : le PAT ne fuit jamais ──────────────────────────────────
+
+
+async def test_put_source_never_echoes_pat(client, admin_token, admin_user,
+                                           async_session, tmp_path,
+                                           monkeypatch):
+    """PUT /source : le PAT voyage dans le CORPS vers le moteur (jamais
+    l'URL ni un en-tête), la réponse du moteur ({url, pat_set}) ne
+    l'échoïte pas, l'audit ne cite que l'url."""
+    _use_engine(monkeypatch, tmp_path)
+    engine_body = {"url": SOURCE_URL, "pat_set": True}
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.put(f"{ENGINE_HOST}/source").respond(200,
+                                                          json=engine_body)
+        r = await client.put(f"{PREFIX}/source",
+                             json={"url": SOURCE_URL, "pat": PAT},
+                             headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    assert r.json() == engine_body
+    assert PAT not in r.text  # la réponse n'échoïte jamais le PAT
+    sent = route.calls.last.request
+    assert not sent.url.params  # pas de query string
+    assert "X-Atelier-Token" in sent.headers
+    assert PAT not in sent.headers.get("x-atelier-token", TOKEN)
+    assert json.loads(sent.content) == {"url": SOURCE_URL, "pat": PAT}
+    # Audit : l'url, jamais le PAT.
+    audits = await _audits(async_session, "update_source_changed")
+    assert len(audits) == 1
+    audit = audits[0]
+    assert audit.user_id == admin_user.id
+    assert audit.response_status == 200
+    assert SOURCE_URL in audit.details
+    assert PAT not in (audit.details or "")
+    assert PAT not in (audit.request_path or "")
+
+
+# ── Adoption du parc ────────────────────────────────────────────────────────
+
+
+async def test_adopt_audits_counts(client, admin_token, admin_user,
+                                   async_session, monkeypatch):
+    """POST /adopt : rend {adopted, unresolved} du scan d'identité
+    (adoption_scan remplacé — le scan réel touche le disque et Docker,
+    hors sujet ici) et audite update_apps_adopted avec les comptes."""
+    async def adoption_scan(db):
+        return {"adopted": ["app-a", "app-b"],
+                "unresolved": [{"slug": "app-c", "reason": "no_remote",
+                                "remedy": "déclarer un dépôt"}]}
+
+    monkeypatch.setattr("app.routes.updates.adoption_scan", adoption_scan)
+    r = await client.post(f"{PREFIX}/adopt",
+                          headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    body = r.json()
+    assert body["adopted"] == ["app-a", "app-b"]
+    assert body["unresolved"][0]["slug"] == "app-c"
+    audits = await _audits(async_session, "update_apps_adopted")
+    assert len(audits) == 1
+    assert audits[0].user_id == admin_user.id
+    assert audits[0].response_status == 200
+    assert "adopted=2" in audits[0].details
+    assert "unresolved=1" in audits[0].details
+
+
+# ── Sécurité : admin only ───────────────────────────────────────────────────
+
+
+async def test_routes_require_admin(client, user_token):
+    """User non-admin → 403 sur TOUTES les routes du proxy."""
+    headers = get_auth_header(user_token)
+    calls = (
+        ("get", f"{PREFIX}/jobs", None),
+        ("get", f"{PREFIX}/jobs/{JOB_ID}", None),
+        ("get", f"{PREFIX}/jobs/{JOB_ID}/events", None),
+        ("get", f"{PREFIX}/jobs/{JOB_ID}/log", None),
+        ("post", f"{PREFIX}/jobs/{JOB_ID}/approve", {"values": {}}),
+        ("post", f"{PREFIX}/jobs/{JOB_ID}/recheck", None),
+        ("post", f"{PREFIX}/jobs/{JOB_ID}/resume", None),
+        ("post", f"{PREFIX}/jobs/{JOB_ID}/cancel", None),
+        ("get", f"{PREFIX}/source", None),
+        ("put", f"{PREFIX}/source", {"url": SOURCE_URL}),
+        ("post", f"{PREFIX}/adopt", None),
+    )
+    for verb, path, body in calls:
+        kwargs = {"json": body} if body is not None else {}
+        r = await getattr(client, verb)(path, headers=headers, **kwargs)
+        assert r.status_code == 403, path

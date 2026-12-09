@@ -6,7 +6,7 @@ from typing import Optional, List, Dict, Any
 from datetime import datetime, timezone
 from enum import Enum
 
-from app.models import highest_role
+from app.models import highest_role, TERMINAL_STATES
 from app.host_validation import validate_host
 
 
@@ -2489,3 +2489,55 @@ class UserGroupMembersResult(BaseModel):
     member_count: int
     added: list[int]
     removed: list[int]
+
+
+# ===== Système de mise à jour (livraison 3) =====
+
+# Remède unique de l'étape hôte bloquée (contrat du moteur hubctl :
+# engine_host.HOST_STEP_REMEDY — idempotent, cf. update_serve.job_view).
+BLOCKED_HOST_REMEDY = "sudo ./install.sh"
+
+
+class UpdateJobView(BaseModel):
+    """Vue d'un job de mise à jour pour l'UI — construite d'une ligne du
+    miroir `update_jobs` (l'UI ne parle jamais au moteur).
+
+    `remedy` applique la règle du moteur (update_serve.job_view) :
+    ``sudo ./install.sh`` quand le job est `blocked_host_step` (l'étape
+    hôte reste à faire sur la machine — même remède unique), sinon le
+    remède porté par le verdict ; `terminal` reprend TERMINAL_STATES
+    (le miroir ne bouge plus).
+    """
+
+    id: str
+    kind: str  # app | hub
+    subject: str  # slug de l'app, « hub » pour le Hub
+    state: str
+    step: Optional[str] = None
+    plan: Optional[Dict[str, Any]] = None
+    verdict: Optional[Dict[str, Any]] = None
+    mode: Optional[str] = None  # request.mode : update | install
+    origin: Optional[str] = None  # ui | cli | legacy
+    triggered_by: Optional[str] = None
+    switch_started: bool = False
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    remedy: Optional[str] = None
+    terminal: bool = False
+
+    @classmethod
+    def from_row(cls, row) -> "UpdateJobView":
+        """Conversion d'une ligne du miroir — règle du moteur pour
+        `remedy` (le miroir ne porte pas de colonne dédiée)."""
+        verdict = row.verdict if isinstance(row.verdict, dict) else {}
+        remedy = (BLOCKED_HOST_REMEDY if row.state == "blocked_host_step"
+                  else verdict.get("remedy"))
+        return cls(
+            id=row.id, kind=row.kind, subject=row.subject, state=row.state,
+            step=row.step, plan=row.plan, verdict=row.verdict, mode=row.mode,
+            origin=row.origin, triggered_by=row.triggered_by,
+            switch_started=bool(row.switch_started),
+            created_at=row.created_at, updated_at=row.updated_at,
+            finished_at=row.finished_at, remedy=remedy,
+            terminal=row.state in TERMINAL_STATES)

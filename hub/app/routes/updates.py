@@ -1,0 +1,396 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+"""Routes admin du proxy de mise à jour — /api/admin/updates (livraison 3).
+
+Le Hub est le SEUL interlocuteur du moteur de mise à jour de l'hôte
+(`hubctl update --serve`, :8778 — client app/update_engine.py) : l'UI
+n'appelle que ces routes.
+
+- GET /jobs, GET /jobs/{id} — lus du MIROIR (table update_jobs, tâche de
+  fond update_jobs_mirror) : l'historique reste consultable même moteur
+  arrêté, et l'UI ne fait jamais parler le Hub au moteur pour une relecture ;
+- GET /jobs/{id}/events, GET /jobs/{id}/log — passthrough TEMPS RÉEL du
+  moteur (suivi d'un bascule en cours : le miroir, cadencé à 2 s, serait
+  en retard d'un cycle) ;
+- POST /jobs/{id}/approve|recheck|resume|cancel — passthrough strict du
+  (code, corps) du moteur + audit après coup (update_job_approved,
+  update_job_recheck, update_job_resume, update_job_cancelled) ;
+- GET/PUT /source — réglage Source du parc : le PAT ne voyage que dans le
+  corps de la requête vers le moteur, ne réapparaît JAMAIS (le moteur
+  répond {url, pat_set}) et l'audit ne cite que l'url ;
+- POST /adopt — adoption du parc existant (adoption_scan,
+  update_identity) + audit des comptes (update_apps_adopted).
+
+Communs (patron routes/system_update.py) : un client NEUF par appel
+(get_engine), la route lit le jeton atelier ELLE-MÊME
+(_read_atelier_token) avant tout échange — absent ⇒ 503
+TOKEN_MISSING_DETAIL (« jeton d'atelier absent »), à distinguer du 503
+moteur injoignable (EngineUnreachable, hint systemctl status
+hubctl-update). EngineError 400/404 — refus nominal du moteur, « journal
+absent » : ruling de revue du client — est restitué tel quel (code +
+corps) ; tout autre code hors contrat ⇒ 502 verbalisable. log_action ne
+commite pas : chaque route mutante audite PUIS commite, sans jamais
+masquer la réponse du moteur derrière une panne d'audit.
+"""
+import json
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.auth import get_current_admin
+from app.config import get_settings
+from app.database import get_db
+from app.models import ACTIVE_STATES, UpdateJob, User
+from app.routes.atelier import _read_atelier_token
+from app.routes.audit import log_action
+from app.routes.system_update import TOKEN_MISSING_DETAIL, UNREACHABLE_HINT
+from app.schemas import UpdateJobView
+from app.update_engine import EngineClient, EngineError, EngineUnreachable, \
+    get_engine
+from app.update_identity import adoption_scan
+
+logger = logging.getLogger("hub.updates")
+
+router = APIRouter(prefix="/api/admin/updates", tags=["updates"])
+
+# Codes d'EngineError restitués tels quels (ruling de revue du client) :
+# refus NOMINAUX du moteur portés par les lectures et les actions (400
+# demande invalide, 404 job inconnu ou journal absent). Tout autre code
+# est hors contrat → 502.
+RESTITUTED_ERROR_STATUSES = frozenset({400, 404})
+
+
+class JobApprovalRequest(BaseModel):
+    """Corps de POST /jobs/{id}/approve — {"values": {…}} OBLIGATOIRE :
+    les valeurs non secrètes de la demande d'app (le moteur refuse une
+    approbation sans elles)."""
+
+    values: dict[str, str]
+
+
+class SourceUpdateRequest(BaseModel):
+    """Corps de PUT /source : url et/ou pat ; absent = inchangé. Le PAT
+    ne réapparaît jamais (ni réponse, ni audit, ni journal)."""
+
+    url: str | None = None
+    pat: str | None = None
+
+
+# ── Communs (patron system_update.py) ───────────────────────────────────────
+
+
+def _engine_for_request() -> EngineClient:
+    """Le client du moteur après lecture du jeton PAR LA ROUTE : fichier
+    absent/illisible ⇒ 503 TOKEN_MISSING_DETAIL (« jeton d'atelier
+    absent »), message distinct de celui du moteur injoignable — le front
+    verbalise les deux différemment."""
+    settings = get_settings()
+    token = _read_atelier_token(settings.atelier_service_token_file)
+    if not token:
+        raise HTTPException(status_code=503, detail=TOKEN_MISSING_DETAIL)
+    return get_engine()
+
+
+def _unreachable_503(e: EngineUnreachable) -> HTTPException:
+    """Moteur injoignable (ou jeton inutilisable en en-tête) : 503 avec
+    le hint verbatim (contrat front, cf. spec §8)."""
+    return HTTPException(status_code=503,
+                         detail=f"{e} — {UNREACHABLE_HINT}")
+
+
+def _off_contract_502(e: EngineError) -> HTTPException:
+    """Code hors contrat du moteur (401/403 jeton désynchronisé, 5xx) :
+    502 verbalisable — on ne présente JAMAIS le corps d'une réponse hors
+    contrat comme un état exploitable (le message ne le cite pas)."""
+    logger.warning(f"réponse hors contrat du moteur de mise à jour "
+                   f"(HTTP {e.status})")
+    return HTTPException(
+        status_code=502,
+        detail=f"Le moteur de mise à jour a répondu un code hors contrat "
+               f"(HTTP {e.status}).")
+
+
+def _passthrough(status: int, body: dict) -> Response:
+    """Le (code, corps) du moteur rendu tels quels : la shape est décidée
+    par le moteur, le Hub ne la déduit pas."""
+    return Response(content=json.dumps(body), status_code=status,
+                    media_type="application/json")
+
+
+def _engine_fault(e: EngineError) -> Response:
+    """EngineError : 400/404 restitués tels quels (états nominaux), tout
+    autre code ⇒ 502 (cf. RESTITUTED_ERROR_STATUSES)."""
+    if e.status in RESTITUTED_ERROR_STATUSES:
+        return _passthrough(e.status, e.body)
+    raise _off_contract_502(e)
+
+
+# ── Lectures du miroir ──────────────────────────────────────────────────────
+
+
+@router.get("/jobs")
+async def list_update_jobs(
+    active: bool = False,
+    subject: str | None = None,
+    limit: int = Query(20, ge=1, le=100),
+    _: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Les derniers jobs — lus du MIROIR (jamais du moteur), le plus
+    récent d'abord.
+
+    ?active=true : seuls les états non terminaux (suivi d'une bascule) ;
+    ?subject : un seul sujet (onglet d'une app) ; ?limit : taille de page
+    (défaut 20). Chaque ligne rend une UpdateJobView (remedy par la règle
+    du moteur, terminal par TERMINAL_STATES).
+    """
+    query = (select(UpdateJob)
+             .order_by(UpdateJob.created_at.desc().nulls_last(),
+                       UpdateJob.id.desc())
+             .limit(limit))
+    if active:
+        query = query.where(UpdateJob.state.in_(ACTIVE_STATES))
+    if subject:
+        query = query.where(UpdateJob.subject == subject)
+    rows = (await db.execute(query)).scalars().all()
+    return {"jobs": [UpdateJobView.from_row(row) for row in rows]}
+
+
+@router.get("/jobs/{job_id}")
+async def get_update_job(
+    job_id: str,
+    _: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> UpdateJobView:
+    """Un job — lu du MIROIR ; 404 si absent (job inconnu du Hub : jamais
+    le moteur n'est interrogé pour une relecture)."""
+    row = await db.get(UpdateJob, job_id)
+    if row is None:
+        raise HTTPException(status_code=404,
+                            detail="Job de mise à jour inconnu du miroir.")
+    return UpdateJobView.from_row(row)
+
+
+# ── Passthrough temps réel ──────────────────────────────────────────────────
+
+
+@router.get("/jobs/{job_id}/events")
+async def update_job_events(
+    job_id: str,
+    after: int = 0,
+    _: User = Depends(get_current_admin),
+) -> Response:
+    """Les événements d'un job (suivi incrémental, seq > after) —
+    passthrough du moteur : le front sonde pendant une bascule, le miroir
+    serait en retard d'un cycle."""
+    engine = _engine_for_request()
+    try:
+        events = await engine.events(job_id, after=after)
+    except EngineUnreachable as e:
+        raise _unreachable_503(e)
+    except EngineError as e:
+        return _engine_fault(e)
+    # Le client déballe l'enveloppe {events: […]} : reconstituée ici, la
+    # shape rendue à l'UI est celle du moteur.
+    return _passthrough(200, {"events": events})
+
+
+@router.get("/jobs/{job_id}/log")
+async def update_job_log(
+    job_id: str,
+    step: str | None = None,
+    offset: int = 0,
+    _: User = Depends(get_current_admin),
+) -> Response:
+    """Le journal d'une étape ({step, offset, next_offset, lines}) —
+    passthrough du moteur ; « journal absent » (404 nominal, étape pas
+    encore écrite) restitué tel quel."""
+    engine = _engine_for_request()
+    try:
+        payload = await engine.log_tail(job_id, step=step, offset=offset)
+    except EngineUnreachable as e:
+        raise _unreachable_503(e)
+    except EngineError as e:
+        return _engine_fault(e)
+    return _passthrough(200, payload)
+
+
+# ── Actions : passthrough + audit ───────────────────────────────────────────
+
+
+async def _run_job_action(request: Request, admin: User, db: AsyncSession,
+                          job_id: str, audit_action: str, call) -> Response:
+    """Le sort commun des quatre actions de job : un appel moteur, son
+    (code, corps) restitué tel quel, l'audit du résultat PUIS le commit —
+    la réponse du moteur n'est jamais masquée par une panne d'audit.
+
+    L'audit porte le résultat du POST (response_status), y compris un
+    refus restitué (400/404/409) : cible = sujet connu du miroir (slug
+    d'app, « hub » pour le Hub — l'identifiant du job reste dans les
+    détails), l'identifiant brut sinon.
+    """
+    engine = _engine_for_request()
+    try:
+        status, payload = await call(engine)
+    except EngineUnreachable as e:
+        raise _unreachable_503(e)
+    except EngineError as e:
+        if e.status not in RESTITUTED_ERROR_STATUSES:
+            raise _off_contract_502(e)
+        status, payload = e.status, e.body
+    try:
+        row = await db.get(UpdateJob, job_id)
+        target = row.subject if row is not None else job_id
+        details = f"{row.kind} {job_id}" if row is not None else job_id
+        await log_action(db, admin.id, audit_action,
+                         target=str(target)[:100], details=details,
+                         request=request, response_status=status)
+        await db.commit()
+    except Exception as e:  # noqa: BLE001 — l'audit ne masque pas la réponse
+        logger.warning(f"audit « {audit_action} » impossible : {e}")
+    return _passthrough(status, payload)
+
+
+@router.post("/jobs/{job_id}/approve")
+async def approve_update_job(
+    job_id: str,
+    body: JobApprovalRequest,
+    request: Request,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Approuve le plan d'un job awaiting_approval (valeurs non secrètes
+    de la demande d'app) — passthrough (202 job relancé, 400 valeurs
+    refusées, 409 état entre-temps changé) + audit update_job_approved."""
+    return await _run_job_action(
+        request, current_admin, db, job_id, "update_job_approved",
+        lambda engine: engine.approve(job_id, body.values))
+
+
+@router.post("/jobs/{job_id}/recheck")
+async def recheck_update_job(
+    job_id: str,
+    request: Request,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Recontrôle un job blocked_host_step (l'étape hôte vient d'être
+    faite) — passthrough (409 si le job n'est pas dans cet état) + audit
+    update_job_recheck."""
+    return await _run_job_action(
+        request, current_admin, db, job_id, "update_job_recheck",
+        lambda engine: engine.recheck(job_id))
+
+
+@router.post("/jobs/{job_id}/resume")
+async def resume_update_job(
+    job_id: str,
+    request: Request,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Reprend un job interrompu (redémarrage du Hub ou de l'hôte) —
+    passthrough (409 sinon) + audit update_job_resume."""
+    return await _run_job_action(
+        request, current_admin, db, job_id, "update_job_resume",
+        lambda engine: engine.resume(job_id))
+
+
+@router.post("/jobs/{job_id}/cancel")
+async def cancel_update_job(
+    job_id: str,
+    request: Request,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Annule un job (refusé par le moteur s'il est en cours : 409 rendu
+    tel quel, jamais masqué) + audit update_job_cancelled."""
+    return await _run_job_action(
+        request, current_admin, db, job_id, "update_job_cancelled",
+        lambda engine: engine.cancel(job_id))
+
+
+# ── Réglage Source ──────────────────────────────────────────────────────────
+
+
+@router.get("/source")
+async def get_update_source(
+    _: User = Depends(get_current_admin),
+) -> Response:
+    """L'état du réglage Source ({url, pat_set}) — passthrough du moteur :
+    le PAT n'y figure JAMAIS (décidé par le moteur, cf. tâche 2)."""
+    engine = _engine_for_request()
+    try:
+        view = await engine.get_source()
+    except EngineUnreachable as e:
+        raise _unreachable_503(e)
+    except EngineError as e:
+        return _engine_fault(e)
+    return _passthrough(200, view)
+
+
+@router.put("/source")
+async def set_update_source(
+    body: SourceUpdateRequest,
+    request: Request,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Change le réglage Source (url et/ou pat ; absent = inchangé) —
+    passthrough de la vue {url, pat_set} du moteur, audit
+    update_source_changed : les détails citent l'URL SEULEMENT, JAMAIS le
+    PAT (ni la réponse, ni le journal, ni l'audit ne l'échoïtent)."""
+    engine = _engine_for_request()
+    try:
+        view = await engine.set_source(url=body.url, pat=body.pat)
+        status, payload = 200, view
+    except EngineUnreachable as e:
+        raise _unreachable_503(e)
+    except EngineError as e:
+        if e.status not in RESTITUTED_ERROR_STATUSES:
+            raise _off_contract_502(e)
+        status, payload = e.status, e.body  # 400 : URL invalide, PAT mal formé
+    try:
+        details = f"url={body.url}" if body.url is not None \
+            else "url inchangée"
+        await log_action(db, current_admin.id, "update_source_changed",
+                         target="update-source", details=details,
+                         request=request, response_status=status)
+        await db.commit()
+    except Exception as e:  # noqa: BLE001 — l'audit ne masque pas la réponse
+        logger.warning(f"audit update_source_changed impossible : {e}")
+    return _passthrough(status, payload)
+
+
+# ── Adoption du parc ────────────────────────────────────────────────────────
+
+
+@router.post("/adopt")
+async def adopt_update_apps(
+    request: Request,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Adopte le parc existant : résout et enregistre l'identité de chaque
+    fiche approuvée, locale, gérée et munie d'un dépôt (adoption_scan,
+    update_identity) — rend {"adopted": […], "unresolved": […]} et audite
+    update_apps_adopted avec les comptes.
+
+    adoption_scan n'écrit pas seul : log_action puis commit font de
+    l'adoption une unité de travail complète (fiches d'identité + audit).
+    """
+    result = await adoption_scan(db)
+    try:
+        await log_action(
+            db, current_admin.id, "update_apps_adopted", target="update-adopt",
+            details=f"adopted={len(result.get('adopted', []))} "
+                    f"unresolved={len(result.get('unresolved', []))}",
+            request=request, response_status=200)
+        await db.commit()
+    except Exception as e:  # noqa: BLE001 — l'audit ne masque pas le résultat
+        logger.warning(f"audit update_apps_adopted impossible : {e}")
+    return result
