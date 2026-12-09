@@ -113,6 +113,26 @@ async def test_register_accepts_valid_custom_host(
     assert response.json()["application"]["frontend_url"] == f"http://{expected}:9621"
 
 
+async def test_register_custom_host_equals_hub_host_stays_not_remote(
+        client, async_session, trusted_docker_network):
+    """Garde T1 du handoff : register avec custom_host == get_hub_host()
+    → is_remote reste False et api_url=http://<hub_host>:<port>.
+
+    Une app installée par le catalogue reçoit HOST_IP = hub host dans son
+    .env (le moteur le rend APP_HOST) : son register ne doit JAMAIS basculer
+    la fiche en distante (sinon 422 remote_app à la première mise à jour)."""
+    hub_host = get_settings().get_hub_host()
+    response = await client.post("/api/apps/register", json={
+        "slug": "colocated-app", "name": "Colocated App",
+        "api_port": 9630, "frontend_port": 9631,
+        "custom_host": hub_host,
+    })
+    assert response.status_code == 200, response.text
+    application = response.json()["application"]
+    assert application["is_remote"] is False
+    assert application["api_url"] == f"http://{hub_host}:9630"
+
+
 # ---------------------------------------------------------------- allocate-ports
 
 

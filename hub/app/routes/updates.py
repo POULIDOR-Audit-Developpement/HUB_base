@@ -71,7 +71,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_admin
-from app.config import get_server_ip, get_settings
+from app.config import get_settings
 from app.database import get_db
 from app.github_client import normalize_github_url
 from app.host_commands import build_env_values, get_apps_dir
@@ -806,7 +806,7 @@ def _install_values(app: Application, allocation,
         "FRONTEND_HTTPS_PORT": base["FRONTEND_HTTPS_PORT"],
         "HUB_HOST": base["HUB_HOST"],
         "HUB_URL": f"http://{hub_host}:{settings.hub_api_port}",
-        "HOST_IP": get_server_ip(),
+        "HOST_IP": hub_host,
         "HUB_API_PORT": str(settings.hub_api_port),
     }
     if allocation.subnet:

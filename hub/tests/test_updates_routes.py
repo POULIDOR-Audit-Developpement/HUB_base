@@ -38,7 +38,7 @@ import httpx
 import respx
 from sqlalchemy import select
 
-from app.config import get_server_ip, get_settings
+from app.config import get_settings
 from app.host_commands import get_apps_dir
 from app.models import Application, ApprovalStatus, AuditLog, \
     PortAllocation, UpdateJob
@@ -868,7 +868,7 @@ async def test_install_submits_job_with_hub_values_first(
         "FRONTEND_HTTPS_PORT": "4301",
         "HUB_HOST": hub_host,
         "HUB_URL": f"http://{hub_host}:{settings.hub_api_port}",
-        "HOST_IP": get_server_ip(),
+        "HOST_IP": hub_host,
         "HUB_API_PORT": str(settings.hub_api_port),
         "APP_SUBNET": "10.50.7.0/24",
     }
@@ -892,6 +892,26 @@ async def test_install_submits_job_with_hub_values_first(
     assert audits[0].target == "exemple-app"
     assert audits[0].response_status == 202
     assert SUBMITTED_ID in audits[0].details
+
+
+def test_install_values_host_ip_matches_hub_host(settings):
+    """HOST_IP des values d'installation = hub host, jamais get_server_ip() :
+    depuis le conteneur hub-api, get_server_ip() retourne l'IP Docker interne
+    (10.42.x) — le register poissait la fiche en is_remote=true (422
+    remote_app). HOST_IP est cohérent avec HUB_HOST/HUB_URL du même bloc."""
+    from app.routes.updates import _install_values
+
+    settings.hub_host = "192.0.2.50"
+    fiche = Application(name="Exemple App", slug="exemple-app",
+                        git_repo_url="https://github.com/acme/exemple.git")
+    allocation = PortAllocation(app_slug="exemple-app", host="192.0.2.50",
+                                api_port=9021, frontend_port=4300,
+                                frontend_https_port=4301)
+    values = _install_values(fiche, allocation, settings)
+    assert values["HOST_IP"] == values["HUB_HOST"] == "192.0.2.50"
+    # La clé reste servie à l'app (variantes .env du moteur :
+    # APP_HOST/HOST_IP/SERVER_IP tombent toutes sur HOST_IP).
+    assert "HOST_IP" in values
 
 
 async def test_install_refuses_existing_folder(client, admin_token,
