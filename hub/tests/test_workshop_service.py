@@ -1266,12 +1266,16 @@ async def test_workshop_refuses_when_engine_job_active_on_app(
     assert failed.status == "failed"
     assert "engine_job_active" in failed.logs
     assert "une mise à jour est en cours" in failed.logs
+    assert "sur cette app" in failed.logs, \
+        "un job d'app ne concerne que cette app — pas le parc"
 
 
 async def test_workshop_refuses_when_hub_job_active(
         tmp_path, monkeypatch, async_session):
     """Un job HUB actif touche tout le parc (socle) : l'atelier d'une app
-    quelconque refuse aussi — même raison ``engine_job_active``."""
+    quelconque refuse aussi — même raison ``engine_job_active``, mais le
+    message NOMME le périmètre : « mise à jour du Hub… tout le parc est
+    concerné » (fix mineurs 09/12 — « sur cette app » était trompeur)."""
     _mk_app(tmp_path, monkeypatch, with_ws=True)
     op = await _mk_op(async_session)
     _engine_with(monkeypatch, jobs=[
@@ -1281,6 +1285,9 @@ async def test_workshop_refuses_when_hub_job_active(
     failed = await async_session.get(WorkshopOperation, op.id)
     assert failed.status == "failed"
     assert "engine_job_active" in failed.logs
+    assert "une mise à jour du Hub est en cours" in failed.logs
+    assert "tout le parc est concerné" in failed.logs
+    assert "sur cette app" not in failed.logs
 
 
 async def test_workshop_refuses_when_engine_unreachable(

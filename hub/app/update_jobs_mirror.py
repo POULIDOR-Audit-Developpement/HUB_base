@@ -92,9 +92,9 @@ def job_from_view(view: dict) -> dict:
 
     `mode` est le `request.mode` du job (update|install) ; `plan`, `verdict`,
     `versions`, `timings` sont repris tels quels (JSON du moteur). Vue
-    malformée (id absent) : les colonnes obligatoires restent vides —
-    l'insertion d'une telle ligne échouera et le tour sera perdu, jamais la
-    boucle (le moteur n'écrit pas de vue sans id).
+    malformée (`id` ou `state` absent) : les colonnes obligatoires ressortent
+    vides — `sync_once` ignore la vue AVANT insertion (warning + tour intact),
+    jamais une ligne à état vide dans le miroir.
     """
     request = view.get("request")
     if not isinstance(request, dict):
@@ -163,8 +163,15 @@ async def sync_once(client, db: AsyncSession) -> dict:
     for view in views:
         values = job_from_view(view)
         job_id = values["id"]
-        if not job_id:
-            # Sans identifiant, pas de ligne : vue ignorée, le passage continue.
+        if not job_id or not values["state"]:
+            # Vue hors contrat (id ou state absent : le moteur n'écrit jamais
+            # ça) → ignorée EXPLICITEMENT, jamais insérée : `state` est NOT NULL,
+            # une ligne à état vide ne serait ni active ni terminale — un
+            # mort-vivant du miroir. Journalisé + tour intact (fix mineurs
+            # 09/12 : l'INSERT en échec perdait tout le tour).
+            logger.warning(
+                f"vue moteur hors contrat ignorée (id={job_id or '?'} : "
+                f"{'sans id' if not job_id else 'sans state'})")
             continue
         row = await db.get(UpdateJob, job_id)
         if row is None:
@@ -200,14 +207,15 @@ class EngineStateUnknown(Exception):
     deviner ni continuer sur une supposition."""
 
 
-async def engine_has_active_job(subject: str) -> bool:
+async def engine_has_active_job(subject: str) -> dict | None:
     """Un job actif du moteur touche-t-il ce sujet ? (livraison 3, tâche 11.)
 
     Lecture DIRECTE du moteur (`list_jobs(active=True)`) — pas le miroir,
     qui peut être en retard d'un poll : la décision d'un atelier vaut l'état
-    FRAIS du démon. Vrai si un job actif porte ``subject == subject`` OU
-    ``kind == "hub"`` (un job Hub — mise à jour du socle — touche tout le
-    parc, ateliers comprises).
+    FRAIS du démon. Rend le PREMIER job actif bloquant (``kind == "hub"`` ou
+    ``subject == subject``), ``None`` sinon — vérité inchangée au sens
+    booléen pour les appelants existants, mais le job rendu permet de NOMMER
+    la cause (un job Hub touche tout le parc, pas seulement le sujet).
 
     Moteur hors contrat (``EngineUnreachable`` OU ``EngineError`` : démon
     arrêté, jeton absent, timeout, réponse illisible) → ``EngineStateUnknown``
@@ -224,8 +232,8 @@ async def engine_has_active_job(subject: str) -> bool:
         if not isinstance(job, dict):
             continue
         if job.get("kind") == "hub" or job.get("subject") == subject:
-            return True
-    return False
+            return job
+    return None
 
 
 async def _has_active_job(db: AsyncSession) -> bool:

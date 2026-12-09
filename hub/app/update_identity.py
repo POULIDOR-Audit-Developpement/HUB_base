@@ -50,6 +50,7 @@ _LABEL_PROJECT = "com.docker.compose.project"
 _LABEL_WORKING_DIR = "com.docker.compose.project.working_dir"
 
 COMPOSE_PROJECT_MAX = 100          # largeur de Application.compose_project
+HOST_PATH_MAX = 512                # largeur de Application.host_path
 _GIT_TIMEOUT_S = 20
 
 # Les cinq clés de l'identité embarquée dans la requête d'un job d'app —
@@ -327,6 +328,10 @@ def _live_projects(app_dir: Path, slug: str) -> list[str]:
     L'atelier d'une app est lancé depuis le MÊME dossier que la prod (même
     label ``working_dir``), sous ``<slug>-ws`` : le prendre pour elle, c'est
     mettre à jour les conteneurs de l'atelier en croyant toucher la prod.
+    Exception (fix mineurs 09/12) : le dossier résolu S'APPELLE lui-même
+    ``<slug>-ws`` — une prod littéralement nommée ainsi (sans marqueur, sinon
+    la résolution aurait refusé) — et son projet n'est PAS écarté : c'est lui
+    le projet de prod vivant.
     """
     workshop_project = f"{slug}-ws"
     projects: list[str] = []
@@ -338,7 +343,7 @@ def _live_projects(app_dir: Path, slug: str) -> list[str]:
             continue
         if len(project) > COMPOSE_PROJECT_MAX:
             continue
-        if project == workshop_project:
+        if project == workshop_project and app_dir.name != workshop_project:
             continue
         if _same_dir(Path(working_dir), app_dir) and project not in projects:
             projects.append(project)
@@ -348,7 +353,12 @@ def _live_projects(app_dir: Path, slug: str) -> list[str]:
 def _pick_compose_project(app_dir: Path, slug: str) -> str:
     """Projet compose de l'app : celui du conteneur vivant lancé depuis son
     dossier ; sinon le ``name:`` du compose ; sinon le dossier en
-    minuscules. Bloquant (Docker, disque)."""
+    minuscules. Bloquant (Docker, disque).
+
+    Le repli (dossier en minuscules) est borné à la largeur de la colonne
+    ``compose_project`` (VARCHAR 100, fix mineurs 09/12) : un dossier plus
+    long est tronqué ET signalé — jamais un ``DataError`` à l'écriture qui
+    ferait perdre la résolution entière."""
     live = _live_projects(app_dir, slug)
     if len(live) == 1:
         return live[0]
@@ -357,7 +367,13 @@ def _pick_compose_project(app_dir: Path, slug: str) -> str:
             f"{len(live)} projets compose vivants lancés depuis {app_dir} "
             f"({', '.join(live)}) : aucun choisi — repli sur le fichier "
             "compose, puis le dossier")
-    return _declared_compose_name(app_dir) or app_dir.name.lower()
+    fallback = _declared_compose_name(app_dir) or app_dir.name.lower()
+    if len(fallback) > COMPOSE_PROJECT_MAX:
+        logger.warning(
+            f"projet compose « {fallback} » plus large que la colonne "
+            f"({COMPOSE_PROJECT_MAX}) : tronqué")
+        fallback = fallback[:COMPOSE_PROJECT_MAX]
+    return fallback
 
 
 # ── Origine git ──
@@ -421,10 +437,19 @@ async def resolve_app_identity(slug: str) -> HubAppIdentity:
             f"ni dépôt git ni remote origin dans APPS/{app_dir.name}")
     compose_project = await asyncio.to_thread(_pick_compose_project, app_dir,
                                               slug)
+    # Borné à la largeur de la colonne host_path (VARCHAR 512, fix mineurs
+    # 09/12) : un chemin plus long est tronqué ET signalé — jamais un
+    # ``DataError`` à l'écriture qui ferait perdre la résolution entière.
+    path = str(app_dir)
+    if len(path) > HOST_PATH_MAX:
+        logger.warning(
+            f"chemin d'app de {len(path)} caractères, plus large que la "
+            f"colonne host_path ({HOST_PATH_MAX}) : tronqué")
+        path = path[:HOST_PATH_MAX]
     return HubAppIdentity(
         slug=slug,
         folder=app_dir.name,
-        path=str(app_dir),
+        path=path,
         compose_project=compose_project,
         remote_url=normalize_github_url(origin),
         remote_scheme=_remote_scheme(origin),

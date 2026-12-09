@@ -113,6 +113,27 @@ def test_job_from_view_converts_aware_timestamps():
 # ── sync_once ───────────────────────────────────────────────────────────────
 
 
+async def test_mirror_skips_a_stateless_view_without_losing_the_pass(
+        async_session, caplog):
+    """Vue moteur sans `state` (hors contrat — le moteur n'écrit jamais ça) :
+    IGNORÉE explicitement (warning, aucune ligne à état vide — la colonne est
+    NOT NULL et un état vide ne serait ni actif ni terminal), le tour reste
+    intact : pas d'exception, les vues saines du même passage sont miroirées,
+    le commit a lieu. (Fix mineurs 09/12 : l'INSERT échouait et perdait le
+    tour.)"""
+    with respx.mock(assert_all_called=False) as mock:
+        _mock_jobs(mock, [{"id": "20261209-090000-app-sansetat-e01c"},   # sans state ni kind
+                          _view()])
+        result = await sync_once(_client(), async_session)
+    assert result == {"upserted": 1, "finished": []}, "seule la vue saine compte"
+    assert await async_session.get(
+        UpdateJob, "20261209-090000-app-sansetat-e01c") is None, \
+        "aucune ligne à état vide dans le miroir"
+    assert await async_session.get(UpdateJob, JOB_ID) is not None
+    assert any("hors contrat" in record.getMessage()
+               for record in caplog.records), "l'écart est journalisé"
+
+
 async def test_mirror_upserts_views(async_session):
     """Création puis mise à jour d'état : la vue est recopiée colonne par
     colonne, horodatages convertis, started_at posé à la première vue hors

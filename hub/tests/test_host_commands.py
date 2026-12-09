@@ -89,6 +89,43 @@ async def test_run_cmd_timeout_raises_deploy_timeout():
         await hc.run_cmd(["sleep", "5"], Path("/tmp"), 1)
 
 
+# ── build_env_values (couverture restaurée du test mort test_app_deploy.py) ─
+
+
+def test_build_env_values_canonical_values():
+    """Les valeurs décisionnelles canoniques injectées à chaque déploiement :
+    clés attendues, ports en chaînes, HTTPS du frontend = frontend + 1, app
+    colocalisée (APP_HOST vide)."""
+    vals = hc.build_env_values(slug="exemple-app", api_port=9002,
+                               frontend_port=4204, hub_host="192.0.2.10")
+    assert vals["APP_SLUG"] == "exemple-app"
+    assert vals["API_PORT"] == "9002"
+    assert vals["FRONTEND_PORT"] == "4204"
+    assert vals["FRONTEND_HTTPS_PORT"] == "4205"
+    assert vals["HUB_HOST"] == "192.0.2.10"
+    assert vals["APP_HOST"] == ""
+
+
+def test_build_env_values_forces_hub_http():
+    """INVARIANT du parc : le port API du HUB est HTTP (HTTPS au frontend)
+    → HUB_HTTPS_ENABLED forcé à « false », quelle que soit l'app déployée."""
+    vals = hc.build_env_values(slug="x", api_port=9000, frontend_port=4200,
+                               hub_host="192.0.2.10")
+    assert vals["HUB_HTTPS_ENABLED"] == "false"
+
+
+def test_build_env_values_covers_the_ensured_keys():
+    """Toutes les clés décisionnelles garanties dans le .env final
+    (`ENSURE_KEYS`) sauf celles déduites sont rendues par `build_env_values` :
+    aucune clé canonique ne peut disparaître du contrat sans casser un test
+    vivant (l'invariant HUB_HTTPS_ENABLED=false n'a plus d'autre défenseur)."""
+    vals = hc.build_env_values(slug="x", api_port=9000, frontend_port=4200,
+                               hub_host="192.0.2.10")
+    for key in ("APP_SLUG", "API_PORT", "FRONTEND_PORT", "HUB_HOST",
+                "APP_HOST", "HUB_HTTPS_ENABLED"):
+        assert key in vals, key
+
+
 # ── wait_healthy ────────────────────────────────────────────────────────────
 
 

@@ -232,17 +232,27 @@ function _endWatch(w, job) {
     if (w.resolve) w.resolve(job || null);
 }
 
-async function _appendJobLog(jobId, step) {
+async function _pollJobLog(w, job) {
+    // Journal incrémental du <pre> : /log seul (fix mineurs 09/12a — /events
+    // ne sert qu'aux changements d'état et redondait avec le journal), lu à
+    // CHAQUE tick avec le curseur next_offset ; changement d'étape → retour
+    // au début du journal de la nouvelle étape, préfixé une seule fois.
     try {
-        const data = await api.updateJobLog(jobId, step, 0);
+        const step = job.step || '';
+        const stepChanged = step !== w.logStep;
+        if (stepChanged) { w.logStep = step; w.logOffset = 0; }
+        const data = await api.updateJobLog(w.jobId, step, w.logOffset || 0);
         const lines = (data && Array.isArray(data.lines)) ? data.lines : [];
+        const next = Number(data && data.next_offset);
+        w.logOffset = Number.isFinite(next) ? next : (w.logOffset || 0) + lines.length;
         if (!lines.length) return;
         const pre = document.getElementById('jobWatchLog');
-        if (!pre || !_jobWatch || _jobWatch.jobId !== jobId) return;
+        if (!pre || !_jobWatch || _jobWatch.jobId !== w.jobId) return;
         const text = lines.map(l => (typeof l === 'string')
             ? l : (((l && (l.message || l.msg)) != null) ? String(l.message || l.msg) : JSON.stringify(l))).join('\n');
         if (!text) return;
-        pre.textContent += (pre.textContent ? '\n' : '') + '[' + step + '] ' + text;
+        pre.textContent += (pre.textContent ? '\n' : '')
+            + (stepChanged && step ? '[' + step + '] ' : '') + text;
         pre.scrollTop = pre.scrollHeight;
     } catch (e) { /* journal pas encore écrit pour cette étape : au tick suivant */ }
 }
@@ -271,31 +281,13 @@ async function _jobTick() {
     } catch (e) { return; } // erreur transitoire : retentée au tick suivant
     if (!job || !job.id || _jobWatch !== w) return;
 
-    // Journal en direct : les nouveaux événements du moteur (seq croissants)
-    // alimentent le <pre> à chaque tick — updateJobEvents (contrat T7).
-    try {
-        const ev = await api.updateJobEvents(w.jobId, w.eventsAfter);
-        const list = (ev && Array.isArray(ev.events)) ? ev.events : [];
-        if (list.length) {
-            const pre = document.getElementById('jobWatchLog');
-            const text = list.map(e => (typeof e === 'string')
-                ? e : (((e && (e.message || e.msg || e.text)) != null)
-                    ? String(e.message || e.msg || e.text) : JSON.stringify(e))).join('\n');
-            const lastSeq = Number(list[list.length - 1].seq);
-            w.eventsAfter = Number.isFinite(lastSeq)
-                ? lastSeq : w.eventsAfter + list.length;
-            if (text && pre && _jobWatch === w) {
-                pre.textContent += (pre.textContent ? '\n' : '') + text;
-                pre.scrollTop = pre.scrollHeight;
-            }
-        }
-    } catch (e) { /* événements pas encore écrits : au tick suivant */ }
-
+    // Journal en direct : le <pre> ne rend que /log (incrémental à chaque
+    // changement d'étape) — JAMAIS /events : le journal de l'étape porte déjà
+    // ces lignes, les redonder ici faisait deux fois le même texte
+    // (fix mineurs 09/12a ; les événements ne servent qu'aux changements
+    // d'état, portés par la vue du job ci-dessous).
     _renderJobModal(job);
-    if (job.step && job.step !== w.logStep) {
-        w.logStep = job.step;
-        _appendJobLog(job.id, job.step);
-    }
+    await _pollJobLog(w, job);
     if (job.state !== w.lastState || job.step !== w.lastStep) {
         const step = stepLabel(job.step);
         if (step && !job.terminal) showToast(w.slug, step, 'info');
@@ -312,6 +304,15 @@ async function _jobTick() {
     if (job.terminal) {
         const slug = w.slug;
         const onChange = w.onChange;
+        // Modale de plan orpheline (fix mineurs 09/12b) : le job a passé le
+        // verdict pendant l'attente d'approbation (annulé côté moteur, échec,
+        // décision d'un autre admin) — la modale bloquante ne doit pas rester
+        // ouverte sur un job terminé : fermée ici, le verdict part en toast
+        // (ci-dessous). Hide() sur une modale déjà fermée : sans effet.
+        if (w.planOpened) {
+            const planEl = document.getElementById('updatePlanModal');
+            if (planEl) bootstrap.Modal.getOrCreateInstance(planEl).hide();
+        }
         _toastVerdict(slug, job, job.mode === 'install');
         _endWatch(w, job);
         if (typeof onChange === 'function') {
@@ -335,7 +336,7 @@ function watchJob(view, opts) {
     _jobWatch = {
         jobId: view.id, slug: view.subject || '', startedAt: Date.now(),
         timer: null, lastState: view.state, lastStep: view.step,
-        logStep: undefined, planOpened: false, eventsAfter: 0,
+        logStep: undefined, planOpened: false,
         onChange: opts.onChange, onFinish: opts.onFinish, resolve: null,
     };
     // Le journal du job précédent ne doit jamais se mélanger au courant.

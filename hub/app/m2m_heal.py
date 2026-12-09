@@ -647,17 +647,22 @@ async def _audit(db: AsyncSession, action: str, slug: str, details: str = "") ->
     await db.commit()
 
 
-async def _notify_admins(slug: str, status: str, reason: Optional[str] = None, remedy: str = "") -> None:
+async def _notify_admins(slug: str, status: str, reason: Optional[str] = None, remedy: str = "",
+                         detail: str = "") -> None:
     """SSE aux admins à chaque changement d'état (§ 6.3.6) : slug, statut,
-    raison, remède éventuel — aucun secret. Import paresseux : `m2m_heal` est
-    importé par `routes/apps.py` et `alert_checker.py` (cycle). La
-    notification ne fait jamais échouer la réparation."""
+    raison, remède éventuel — aucun secret. `detail` porte la cause d'un
+    échec (ex. motif d'une relance impossible), journalisable lui aussi.
+    Import paresseux : `m2m_heal` est importé par `routes/apps.py` et
+    `alert_checker.py` (cycle). La notification ne fait jamais échouer la
+    réparation."""
     try:
         from app.routes.events import send_to_admins  # import paresseux (cycle d'import)
 
         data: dict = {"slug": slug, "status": status, "reason": reason}
         if remedy:
             data["remedy"] = remedy
+        if detail:
+            data["detail"] = detail
         await send_to_admins("m2m_heal", data)
     except Exception as e:  # noqa: BLE001 — la notification est best effort
         logger.warning(f"⚠️ Notification M2M non délivrée pour '{slug}' : {type(e).__name__}")
@@ -1012,10 +1017,34 @@ async def _run_repair(
                         logger.warning(
                             f"⚠️ Réparation M2M '{slug}' non adoptée : redémarrage impossible ({e})"
                         )
-                        return await _conclude_failure(db, slug, state, "not_adopted")
+                        return await _conclude_failure(
+                            db, slug, state, "not_adopted",
+                            details=f"redémarrage impossible : {e}",
+                        )
                 restarted = True
                 logger.warning(f"🔁 Réparation M2M '{slug}' non adoptée : redémarrage du conteneur")
-                await _restart(container)
+                try:
+                    restart_done = await _restart(container)
+                except Exception as e:  # noqa: BLE001 — l'échec de relance est tracé, il ne tue pas le tick
+                    logger.warning(
+                        f"⚠️ Réparation M2M '{slug}' non adoptée : relance impossible "
+                        f"({type(e).__name__})"
+                    )
+                    return await _conclude_failure(
+                        db, slug, state, "not_adopted",
+                        details=f"relance impossible : {type(e).__name__}",
+                    )
+                if restart_done is False:
+                    # Le point d'injection peut refuser la relance (retour
+                    # faux) : la cause rejoint l'audit et la SSE comme pour
+                    # une exception.
+                    logger.warning(
+                        f"⚠️ Réparation M2M '{slug}' non adoptée : relance refusée"
+                    )
+                    return await _conclude_failure(
+                        db, slug, state, "not_adopted",
+                        details="relance refusée : le redémarrage n'a pas eu lieu",
+                    )
                 deadline = _as_utc_naive(_utcnow()) + timedelta(seconds=RESTART_GRACE_S)
                 continue
             return await _conclude_failure(db, slug, state, "not_adopted")
@@ -1024,15 +1053,18 @@ async def _run_repair(
 
 async def _conclude_failure(
     db: AsyncSession, slug: str, state: M2MHealState, reason: str,
+    details: str = "",
 ) -> HealOutcome:
-    """Fin en échec : `last_error` (colonne 64), audit `m2m_heal_failed`, SSE
-    aux admins — le motif est un code stable, jamais un secret. La ligne
-    d'état reste : un secret en attente permettra la reprise sans rotation,
-    et l'impasse reste alertable tant qu'elle n'est pas résolue."""
+    """Fin en échec : `last_error` (colonne 64, code stable), audit
+    `m2m_heal_failed` et SSE aux admins — `details` porte la cause quand elle
+    est connue (ex. motif d'une relance impossible), sinon la raison. Le motif
+    est journalisable, jamais un secret. La ligne d'état reste : un secret en
+    attente permettra la reprise sans rotation, et l'impasse reste alertable
+    tant qu'elle n'est pas résolue."""
     state.last_error = reason[:64]
     await db.commit()
-    await _audit(db, "m2m_heal_failed", slug, details=reason)
-    await _notify_admins(slug, "failed", reason)
+    await _audit(db, "m2m_heal_failed", slug, details=details or reason)
+    await _notify_admins(slug, "failed", reason, detail=details)
     logger.warning(f"❌ Réparation M2M '{slug}' en échec : {reason}")
     return HealOutcome("failed", reason)
 

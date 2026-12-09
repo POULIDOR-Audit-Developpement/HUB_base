@@ -628,8 +628,11 @@ async def test_submit_passes_through_409(client, admin_token, admin_user,
                                          async_session, tmp_path,
                                          monkeypatch):
     """409 du moteur (un job est déjà en cours) rendu TEL QUEL : pas de
-    ligne miroir, pas d'audit de déclenchement (l'audit porte les 202)."""
-    await _seed_fiche(async_session)
+    ligne miroir, pas d'audit de déclenchement (l'audit porte les 202) —
+    MAIS l'identité reste enregistrée : fait du parc, résolue et commitée
+    AVANT la soumission, un refus du moteur ne la défait pas (comportement
+    assumé de la tâche 8, épinglé par les mineurs du 09/12)."""
+    fiche = await _seed_fiche(async_session)
     _ok_identity(monkeypatch)
     _use_engine(monkeypatch, tmp_path)
     conflict = {"detail": "un job est deja en cours pour cette app",
@@ -643,6 +646,13 @@ async def test_submit_passes_through_409(client, admin_token, admin_user,
     assert route.called
     assert await async_session.get(UpdateJob, SUBMITTED_ID) is None
     assert await _audits(async_session, "update_job_triggered") == []
+    ident = _ident()
+    assert fiche.host_path == ident.path, \
+        "host_path enregistré malgré le 409"
+    assert fiche.compose_project == ident.compose_project, \
+        "compose_project enregistré malgré le 409"
+    assert fiche.remote_scheme == ident.remote_scheme, \
+        "remote_scheme enregistré malgré le 409"
 
 
 async def test_submit_records_identity_on_fiche(client, admin_token,
