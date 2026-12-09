@@ -3,8 +3,8 @@
 
 """Env allowlistée pour tout sous-processus make/compose lancé par le hub.
 
-Module partagé deploy_service / workshop_service (sans cycle d'import :
-workshop_service importe déjà deploy_service).
+Module partagé host_commands / workshop_service (sans cycle d'import :
+workshop_service importe déjà host_commands).
 """
 import os
 

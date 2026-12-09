@@ -218,7 +218,7 @@ def settings():
     fuie par un test précédent) traverse les frontières de test. github_token :
     muté sans restauration par test_github_catalog (TestRefresh) — sa fuite faisait
     gagner le champ env sur la valeur DB dans test_workshop_service
-    (deploy_service._get_github_token) ; masquée jusqu'à 3.88.1 par le
+    (host_commands.get_github_token) ; masquée jusqu'à 3.88.1 par le
     get_settings.cache_clear() de test_vpn, exposée depuis sa suppression.
     """
     s = get_settings()
@@ -319,7 +319,7 @@ def no_publish(monkeypatch):
     """Neutralise la publication routing (regenerate) — compteur d'appels.
 
     Patche la source (app.routing_service.regenerate — résolue par les hooks à
-    import local : apps.py, deploy_service.py, main.py) ET la référence du
+    import local : apps.py, host_commands.py, main.py) ET la référence du
     router (app.routes.routing.regenerate). Fixture conftest partagée."""
     calls = {"n": 0}
 

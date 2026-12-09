@@ -8,8 +8,8 @@ APPS/X/.workshop.env (7 clés, cf. WS_ENV_KEYS) est le CONTRAT de dualité
 entre hubctl (CLI hôte) et hub-api (UI) : lecture/écriture avec les mêmes
 sémantiques. Complément : APPS/X/.workshop.overrides.env (optionnel,
 committé par l'app) surcharge l'env compose de l'atelier — sous les clés
-du contrat, cf. _ws_override_env. Pattern d'exécution : deploy_service.py
-(task asyncio, lock global, logs en DB).
+du contrat, cf. _ws_override_env. Pattern d'exécution : host_commands.py
+(task asyncio, logs en DB).
 """
 from __future__ import annotations
 
@@ -177,7 +177,7 @@ def _write_ws_env_full(path: Path, config: dict[str, str]) -> None:
     path.write_text(body)
 
 
-# ── Helpers git (via _run_cmd, safe.directory comme deploy_service) ──
+# ── Helpers git (via _run_cmd, safe.directory comme host_commands) ──
 
 async def _git(app_dir: Path, *args: str, timeout: int = T_GIT,
               auth_args: list[str] | None = None) -> str:
@@ -386,7 +386,7 @@ def _alloc_subnet() -> str | None:
 
 # ── Env compose atelier ──
 
-# Allowlist déplacée dans app.compose_env (partagée avec deploy_service) ;
+# Allowlist déplacée dans app.compose_env (partagée avec host_commands) ;
 # alias privés conservés pour les appelants historiques.
 from app.compose_env import (  # noqa: E402
     COMPOSE_ENV_ALLOWLIST as _COMPOSE_ENV_ALLOWLIST,
@@ -572,7 +572,7 @@ async def has_active_workshop_operation(db: AsyncSession, slug: str | None = Non
     return (await db.execute(q)).scalars().first() is not None
 
 
-# ── Exécution des opérations (pattern deploy_service) ──
+# ── Exécution des opérations (pattern host_commands) ──
 
 LOGS_CAP = 100_000
 _WS_MTIME_WARN_S = 60  # dualité : hubctl vient probablement d'agir

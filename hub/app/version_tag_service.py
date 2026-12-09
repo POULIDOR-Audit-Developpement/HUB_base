@@ -3,8 +3,8 @@
 
 """Auto-tag sémantique vX.Y.Z après déploiement réussi (spec 2026-11-28).
 
-Après chaque déploiement réussi — update direct (deploy_service._run_deployment)
-ou ship atelier→prod (workshop_service._op_ship) — le HUB pose le tag léger
+Après chaque déploiement réussi — update via le moteur de mise à jour de
+l'hôte ou ship atelier→prod (workshop_service._op_ship) — le HUB pose le tag léger
 `vX.Y.Z` sur le commit déployé et le pousse sur origin. Version lue dans le
 fichier `VERSION` de l'app (strip `v` éventuel) ; fallback : dernier tag semver
 connu + patch+1 ; rien du tout → skip. Idempotent : tag déjà présent (local ou
@@ -13,7 +13,7 @@ force-push. Non bloquant : l'orchestrateur NE LÈVE JAMAIS ; les deux appels
 sont en try/except log-only (un échec de tag n'échoue jamais un déploiement
 déjà marqué success).
 
-Auth : PAT via `http.extraheader` (parité `_git_auth_args` de deploy_service) —
+Auth : PAT via `http.extraheader` (parité `git_auth_args` de host_commands) —
 le token ne transite ni en ligne de commande ni sur disque.
 """
 from __future__ import annotations
@@ -37,7 +37,7 @@ _T_PUSH = 60   # push vers origin (réseau)
 
 def _git_auth_args(token: str | None) -> list[str]:
     """Args git d'auth PAT — token uniquement en extraheader mémoire
-    (jamais argv, jamais disque), parité deploy_service._git_auth_args."""
+    (jamais argv, jamais disque), parité host_commands.git_auth_args."""
     if not token:
         return []
     basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()

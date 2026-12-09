@@ -20,7 +20,7 @@ Lectures d'historique (GET /jobs, GET /jobs/{id}) servies du MIROIR
 - admin only (403 non-admin).
 """
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import httpx
 import respx
@@ -655,6 +655,49 @@ async def test_submit_records_identity_on_fiche(client, admin_token,
     assert fiche.host_path == ident.path
     assert fiche.compose_project == ident.compose_project
     assert fiche.remote_scheme == ident.remote_scheme
+
+
+async def test_last_deployment_from_update_jobs(client, admin_token,
+                                                async_session):
+    """`last_deployment` des réponses d'apps (badge « Non déployée » /
+    bouton « Déployer » — contrat front inchangé), lu du MIROIR update_jobs
+    depuis le retrait de l'ancienne table de déploiements : dernier job
+    kind="app" TERMINAL du sujet — succeeded → success ; failed, rolled_back,
+    rollback_failed → failed ; cancelled ignoré (un job annulé ne dit ni
+    réussite ni échec) ; sans job terminal → absent de la map."""
+    from app.routes.apps import _load_last_deployments
+
+    base = datetime(2026, 12, 9, 8, 0, 0)
+
+    async def _job(subject, state, offset, jid):
+        async_session.add(UpdateJob(
+            id=jid, kind="app", subject=subject, state=state,
+            created_at=base + offset, updated_at=base + offset,
+            finished_at=base + offset))
+
+    # appa : succès puis échec PLUS RÉCENT → le dernier gagne.
+    await _job("appa", "succeeded", timedelta(0),
+               "20261209-080000-app-appa-aa01")
+    await _job("appa", "failed", timedelta(hours=1),
+               "20261209-090000-app-appa-aa02")
+    await _job("appb", "rolled_back", timedelta(0),
+               "20261209-080000-app-appb-ab01")
+    await _job("appc", "rollback_failed", timedelta(0),
+               "20261209-080000-app-appc-ac01")
+    # appd : job non terminal puis annulé → rien ne compte, absent.
+    await _job("appd", "queued", timedelta(0),
+               "20261209-080000-app-appd-ad01")
+    await _job("appd", "cancelled", timedelta(minutes=30),
+               "20261209-083000-app-appd-ad02")
+    await async_session.commit()
+
+    last = await _load_last_deployments(async_session)
+    assert last["appa"]["status"] == "failed"
+    assert last["appa"]["finished_at"] == base + timedelta(hours=1)
+    assert last["appb"]["status"] == "failed"
+    assert last["appc"]["status"] == "failed"
+    assert "appd" not in last      # annulé ignoré, en cours pas un déploiement
+    assert "appe" not in last      # sans job → « jamais déployée » (None)
 
 
 # ── Adoption du parc ────────────────────────────────────────────────────────

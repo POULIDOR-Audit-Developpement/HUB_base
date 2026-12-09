@@ -266,7 +266,8 @@ def test_identity_request_shape():
 
 def test_identity_module_stands_alone():
     """Module autonome : la stdlib et les modules du parc listés par le plan,
-    rien d'autre — ni deploy_service (supprimé à la tâche 9), ni des routes."""
+    rien d'autre — ni un module de l'ancien déploiement (supprimé), ni des
+    routes."""
     tree = ast.parse(Path(ident_mod.__file__).read_text())
     imported = {alias.name for node in ast.walk(tree)
                 if isinstance(node, ast.Import) for alias in node.names}

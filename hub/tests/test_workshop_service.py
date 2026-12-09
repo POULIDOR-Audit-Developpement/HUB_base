@@ -3,8 +3,8 @@
 
 """Tests du service atelier (workshop_service) — cycle pilotable depuis l'UI HUB.
 
-Pattern : subprocess mockés (_FakeProc/_install_fake_exec, cf. test_app_deploy.py),
-DB sqlite in-memory (conftest). Le contrat .workshop.env (7 clés hubctl v0.6.1)
+Pattern : subprocess mockés (_FakeProc/_install_fake_exec), DB sqlite
+in-memory (conftest). Le contrat .workshop.env (7 clés hubctl v0.6.1)
 est figé ici : toute divergence doit faire crier ces tests.
 """
 import pytest
@@ -138,15 +138,16 @@ async def test_has_active_workshop_operation_multiple_rows(async_session):
 
 
 # ── Opérations create / update ──
-# Patterns subprocess mockés (cf. test_app_deploy.py:132-170) : les commandes
-# passent par _run_cmd importé de deploy_service → monkeypatcher
-# deploy_service.asyncio.create_subprocess_exec.
+# Patterns subprocess mockés : les commandes passent par _run_cmd importé de
+# host_commands → monkeypatcher host_commands.asyncio.create_subprocess_exec
+# (le même module asyncio global d'hier à aujourd'hui : les points de patch
+# historiques restent valables tels quels).
 
 import asyncio
 
 from sqlalchemy import select
 
-import app.deploy_service as ds
+import app.host_commands as ds
 
 
 class _FakeProc:
@@ -212,8 +213,8 @@ async def _mk_op(async_session, op="update", slug="wstest"):
     await async_session.refresh(o)
     # Évince l'objet de l'identity map : les écritures de fond passent par une
     # autre session (maker patché) — sans expunge, async_session.get() rendrait
-    # l'instance en cache ("pending") sans relire la ligne (cf. refresh dans
-    # test_app_deploy.py).
+    # l'instance en cache ("pending") sans relire la ligne (pattern du
+    # _refresh_expunged local).
     async_session.expunge(o)
     return o
 

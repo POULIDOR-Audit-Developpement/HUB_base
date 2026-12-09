@@ -27,7 +27,7 @@ from app.outbox import outbox_service
 from app.models import User, ErrorLog, utcnow
 from app.auth import get_password_hash, cleanup_expired_tokens, get_current_admin, generate_oidc_sub
 from app.config import get_settings, build_cors_config, get_instance_id
-from app.routes import auth, users, apps, service_accounts, audit, docs, events, app_backups, profiles, apps_health, messages, account_requests, snapshots, vpn, oidc, github_catalog, hub_restore, tags, user_groups, app_groups, app_deploy, workshop, jwt_keys, app_certs, pki_ca, admin_backup, atelier, vault, system_update, updates
+from app.routes import auth, users, apps, service_accounts, audit, docs, events, app_backups, profiles, apps_health, messages, account_requests, snapshots, vpn, oidc, github_catalog, hub_restore, tags, user_groups, app_groups, workshop, jwt_keys, app_certs, pki_ca, admin_backup, atelier, vault, system_update, updates
 from app.routes import settings as settings_routes
 from app.routes import network as network_routes
 from app.routes import app_recreate
@@ -523,16 +523,6 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.warning(f"⚠️ Kill-switch snapshots au démarrage a échoué: {exc}")
 
-    # Kill-switch déploiements : requalifier les pending/running orphelins (crash)
-    try:
-        from app.deploy_service import requalify_stuck_deployments
-        async with async_session_maker() as dep_db:
-            requalified = await requalify_stuck_deployments(dep_db)
-        if requalified:
-            logger.info(f"♻️ {requalified} déploiement(s) stuck requalifié(s) en échec")
-    except Exception as exc:
-        logger.warning(f"⚠️ Kill-switch déploiements au démarrage a échoué: {exc}")
-
     logger.info("✅ Hub prêt !")
     yield
     
@@ -607,10 +597,6 @@ async def lifespan(app: FastAPI):
             await _update_jobs_mirror_task
         except asyncio.CancelledError:
             pass
-
-    # Annuler les déploiements automatiques en cours
-    from app.deploy_service import cancel_all_deployments
-    cancel_all_deployments()
 
     # Annuler les opérations atelier en cours
     from app.workshop_service import cancel_all_workshop_operations
@@ -995,7 +981,6 @@ app.include_router(app_socle_check.router)
 app.include_router(vpn.router)
 app.include_router(oidc.router)
 app.include_router(github_catalog.router)
-app.include_router(app_deploy.router)
 app.include_router(workshop.router)
 app.include_router(atelier.router)
 app.include_router(vault.router)

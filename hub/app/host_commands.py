@@ -3,10 +3,9 @@
 
 """Commandes et fichiers du parc côté hôte — helpers partagés (livraison 3, tâche 9).
 
-Corps déplacés tels quels depuis ``deploy_service.py`` (l'ancien moteur de
-déploiement automatique, retiré par la même tâche : les apps passent
-désormais par le moteur de mise à jour de l'hôte) — seuls les noms perdent
-leur soulignement. Consommateurs : ``workshop_service`` (atelier),
+Corps déplacés tels quels depuis l'ancien moteur de déploiement interne
+(retiré par la même tâche : les apps passent désormais par le moteur de mise
+à jour de l'hôte) — seuls les noms perdent leur soulignement. Consommateurs : ``workshop_service`` (atelier),
 ``repo_access`` (préflight git), ``routes/network`` (diagnostic réseau).
 Chaque importateur garde ses noms locaux (alias à l'import) : diff minimal
 et points de monkeypatch des tests stables.

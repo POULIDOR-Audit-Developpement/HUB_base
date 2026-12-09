@@ -23,7 +23,7 @@ from app.routes.app_backups import reassociate_orphan_backups
 
 from app.database import get_db
 from app.direct_entry import require_direct_entry
-from app.models import Application, User, ServiceAccount, UserAppRole, ApprovalStatus, service_account_app_access, DEFAULT_ROLES, UserFavorite, utcnow, AppDependency, AppGroup, AppDeployment, UserWorkshopAccess, get_apps_with_roles_and_workshops, GithubRepoCache
+from app.models import Application, User, ServiceAccount, UserAppRole, ApprovalStatus, service_account_app_access, DEFAULT_ROLES, UserFavorite, utcnow, AppDependency, AppGroup, UpdateJob, UserWorkshopAccess, get_apps_with_roles_and_workshops, GithubRepoCache
 from app.m2m_scope import grant_shared_apps_to_sa
 from app import m2m_heal
 # Convention de propriété des comptes de service : elle vit dans app.sa_owner
@@ -613,16 +613,31 @@ async def get_apps_status(
 
 
 async def _load_last_deployments(db: AsyncSession) -> dict[str, dict]:
-    """Map {slug: {status, finished_at}} du dernier déploiement success/failed par app."""
+    """Map {slug: {status, finished_at}} du dernier déploiement par app.
+
+    Lu du MIROIR update_jobs (l'ancienne table de déploiements est retirée —
+    les apps passent par le moteur de mise à jour de l'hôte) : dernier job
+    kind="app" TERMINAL du sujet, hors `cancelled` (un job annulé ne dit ni
+    réussite ni échec) — `succeeded` → success ; `failed`, `rolled_back`,
+    `rollback_failed` → failed. Sans job terminal → absent de la map (le
+    front montre « jamais déployée »). Champ et sémantique inchangés pour le
+    front (dashboard, fiche app).
+    """
     dep_result = await db.execute(
-        select(AppDeployment.app_slug, AppDeployment.status, AppDeployment.finished_at)
-        .where(AppDeployment.status.in_(["success", "failed"]))
-        .order_by(AppDeployment.id.desc())
+        select(UpdateJob.subject, UpdateJob.state, UpdateJob.finished_at)
+        .where(UpdateJob.kind == "app")
+        .where(UpdateJob.state.in_(("succeeded", "failed",
+                                    "rolled_back", "rollback_failed")))
+        .order_by(UpdateJob.created_at.desc().nulls_last(),
+                  UpdateJob.id.desc())
     )
     last: dict[str, dict] = {}
-    for dep_slug, dep_status, dep_finished in dep_result:
+    for dep_slug, dep_state, dep_finished in dep_result:
         if dep_slug not in last:
-            last[dep_slug] = {"status": dep_status, "finished_at": dep_finished}
+            last[dep_slug] = {
+                "status": "success" if dep_state == "succeeded" else "failed",
+                "finished_at": dep_finished,
+            }
     return last
 
 

@@ -1111,29 +1111,10 @@ class PortAllocation(Base):
     allocated_at = Column(DateTime, default=utcnow)
 
 
-class AppDeployment(Base):
-    """Déploiement automatique d'une app (clone -> .env -> build -> up -> health).
-
-    Lien par app_slug (pas de FK, cohérent avec PortAllocation).
-    Un déploiement à la fois globalement (lock asyncio dans deploy_service).
-    """
-
-    __tablename__ = "app_deployments"
-
-    id = Column(Integer, primary_key=True, index=True)
-    app_slug = Column(String(50), index=True, nullable=False)
-    status = Column(String(16), default="pending", nullable=False)  # pending|running|success|failed
-    current_step = Column(String(50), nullable=True)  # clone|env|build|up|health
-    logs = Column(Text, default="")
-    triggered_by = Column(String(100), nullable=True)  # username admin
-    started_at = Column(DateTime, default=utcnow)
-    finished_at = Column(DateTime, nullable=True)
-
-
 class WorkshopOperation(Base):
     """Opération atelier (create|update|ship|remove) pilotée depuis l'UI.
 
-    Lien par app_slug (pas de FK, cohérent avec AppDeployment/PortAllocation).
+    Lien par app_slug (pas de FK, cohérent avec PortAllocation).
     Une opération à la fois globalement (lock asyncio dans workshop_service).
     """
 
@@ -1182,7 +1163,7 @@ class UpdateJob(Base):
     cette table : la tâche de fond `update_jobs_mirror` y recopie chaque vue du
     démon, l'UI ne lit que le Hub. Une ligne par job du moteur — l'identifiant
     est le sien (`AAAAMMJJ-HHMMSS-<kind>-<sujet>-<4 hex>`), pas une FK : le
-    sujet est un slug d'app ou « hub », cohérent avec AppDeployment.
+    sujet est un slug d'app ou « hub ».
     `kind`, `subject`, `state` sont les seules colonnes obligatoires (toujours
     connues d'un job) ; les horodatages sont ceux du moteur, jamais l'horloge
     du Hub.

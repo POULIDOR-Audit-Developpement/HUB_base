@@ -18,8 +18,8 @@ disque, à git et à Docker ne lèvent jamais. Disque, git et Docker sont
 interrogés hors de la boucle d'événements (``asyncio.to_thread``) — c'est ce
 qui fait de ``resolve_app_identity`` une coroutine.
 
-Module autonome : la stdlib et les modules du parc listés au plan ; rien de
-``deploy_service`` (retiré par la tâche 9) ni des routes.
+Module autonome : la stdlib et les modules du parc listés au plan ; jamais
+un module applicatif transverse ni des routes.
 """
 import asyncio
 import logging

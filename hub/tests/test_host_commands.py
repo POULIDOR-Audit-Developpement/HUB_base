@@ -3,7 +3,8 @@
 
 """Tests des helpers partagés host_commands (livraison 3, tâche 9).
 
-Corps déplacés sans changement depuis deploy_service.py (retiré par la même
+Corps déplacés sans changement depuis l'ancien moteur de déploiement (retiré
+par la même
 tâche) : le comportement est déjà couvert de bout en bout par les suites
 consommatrices (test_workshop_service, test_network_config, test_repo_access,
 toutes vertes sans modification) — ici, de petits tests directs : surface
@@ -164,3 +165,32 @@ def test_get_apps_dir_reads_settings(tmp_path, monkeypatch):
                         lambda: SimpleNamespace(
                             apps_host_path=str(tmp_path)))
     assert hc.get_apps_dir() == tmp_path
+
+
+# ── Garde T9 : l'ancien chemin n'existe plus ────────────────────────────────
+
+
+def test_no_legacy_deploy_imports():
+    """Les modules de l'ancien chemin sont supprimés (le moteur de mise à
+    jour de l'hôte est le seul chemin) : tout import restant — même paresseux,
+    caché au fond d'une fonction — doit lever ModuleNotFoundError."""
+    import importlib
+
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("app.deploy_service")
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("app.deploy_precheck")
+
+
+def test_no_app_module_references_legacy_deploy_modules():
+    """Aucun source de hub/app ne référence l'ancien chemin (imports des
+    modules retirés, montage de leur route, mentions en commentaire) : un
+    retour discret est impossible sans toucher ce garde."""
+    import re
+
+    app_dir = Path(__file__).resolve().parents[1] / "app"
+    forbidden = re.compile(r"deploy_service|deploy_precheck|app_deploy")
+    offenders = [path.name for path in sorted(app_dir.rglob("*.py"))
+                 if forbidden.search(
+                     path.read_text(encoding="utf-8", errors="replace"))]
+    assert offenders == []
