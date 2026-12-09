@@ -39,12 +39,18 @@ n'appelle que ces routes.
   SANS auto-approbation : plan puis confirmation), même flux que les apps ;
 - GET /status — passthrough du statut du parc (/update/status du moteur :
   version courante → cible, update_available, état git) — le badge
-  navbar et la carte Hub du centre (remplace la route legacy
-  /api/admin/system/update-status) ;
+  navbar et la carte Hub du centre ; seule route de statut du parc
+  depuis le retrait de l'interface legacy (livraison 4) ;
+- GET /stats (sur le second router, préfixe /api/admin/system) —
+  métriques serveur de l'hôte pour le cockpit admin, relogée ici avec
+  son helper tolérant quand l'ancien module system_update.py a été
+  supprimé : URL inchangée (seul consommateur : cockpit.js) et
+  conduite inchangée — panne ⇒ 200 {"service": "unreachable", "hint"},
+  les métriques sont une information, pas une erreur ;
 - POST /adopt — adoption du parc existant (adoption_scan,
   update_identity) + audit des comptes (update_apps_adopted).
 
-Communs (patron routes/system_update.py) : un client NEUF par appel
+Communs : un client NEUF par appel
 (construit ici d'UNE SEULE lecture du jeton atelier,
 _read_atelier_token) — absent ⇒ 503 TOKEN_MISSING_DETAIL (« jeton
 d'atelier absent »), à distinguer du 503 moteur injoignable
@@ -54,6 +60,7 @@ corps) ; tout autre code hors contrat ⇒ 502 verbalisable. log_action ne
 commite pas : chaque route mutante audite PUIS commite, sans jamais
 masquer la réponse du moteur derrière une panne d'audit.
 """
+import httpx
 import json
 import logging
 
@@ -73,7 +80,6 @@ from app.models import ACTIVE_STATES, Application, ApprovalStatus, \
 from app.port_allocator import allocate_ports_for_app
 from app.routes.atelier import _read_atelier_token
 from app.routes.audit import log_action
-from app.routes.system_update import TOKEN_MISSING_DETAIL, UNREACHABLE_HINT
 from app.schemas import RollbackStatusView, UpdateJobView
 from app.update_engine import EngineClient, EngineError, EngineUnreachable, \
     _header_safe
@@ -90,6 +96,17 @@ router = APIRouter(prefix="/api/admin/updates", tags=["updates"])
 # demande invalide, 404 job inconnu ou journal absent). Tout autre code
 # est hors contrat → 502.
 RESTITUTED_ERROR_STATUSES = frozenset({400, 404})
+
+# Messages verbatim (contrat front, cf. spec §8) — toute divergence ici
+# est une régression. Hint des 503 : journalctl -u hubctl-update.
+# (Relocated verbatim : hébergés par l'ancien module system_update.py,
+# supprimé en livraison 4 quand le centre est devenu la seule interface.)
+UNREACHABLE_HINT = ("vérifier hubctl-update.service "
+                    "(systemctl status hubctl-update)")
+TOKEN_MISSING_DETAIL = (
+    "Token atelier absent/illisible côté Hub (secrets/atelier_token) — "
+    "resynchronisez-le depuis ~/.config/hubctl/atelier_token "
+    "(journaux : journalctl -u hubctl-update)")
 
 
 class JobApprovalRequest(BaseModel):
@@ -118,7 +135,7 @@ class RollbackRequest(BaseModel):
     confirm: bool = False
 
 
-# ── Communs (patron system_update.py) ───────────────────────────────────────
+# ── Communs ─────────────────────────────────────────────────────────────────
 
 
 def _engine_for_request() -> EngineClient:
@@ -735,8 +752,8 @@ async def update_park_status(
     """Le statut du parc — passthrough du moteur (``/update/status`` :
     version courante → cible du méta et de chaque composant,
     ``update_available``, état git) : la carte Hub du centre et le badge
-    navbar « mise à jour disponible » (remplace la route legacy
-    /api/admin/system/update-status, retirée en livraison 4).
+    navbar « mise à jour disponible ». Seule route de statut du parc
+    depuis le retrait de l'interface legacy (livraison 4).
 
     ?refresh=1 est forwardé tel quel : le moteur ignore son cache TTL et
     refait le cycle fetch. STRICT — pas de repli ``{"service":
@@ -929,3 +946,88 @@ async def adopt_update_apps(
                 "report": result,
             }) from e
     return result
+
+
+# ── Cockpit : métriques serveur de l'hôte (relocat de system_update.py) ─────
+
+
+system_router = APIRouter(prefix="/api/admin/system", tags=["updates"])
+
+
+async def _proxy_get_status_or_job(path: str) -> dict:
+    """Proxy GET tolérant vers le service hôte (recette vault /status).
+
+    Read-only. Service injoignable (ConnectError/timeout) ⇒ 200
+    {"service": "unreachable", "hint": …}. Autre HTTPError / réponse non
+    JSON / non-objet / code ≠ 200 ⇒ 502 verbalisable. Timeout
+    settings.update_timeout (30 s) : la collecte de statut à froid côté
+    hôte (cache TTL 60 s expiré ⇒ git fetch des dépôts) prend ~10 s sur
+    le parc réel — un timeout plus court faisait répondre le premier
+    appel « unreachable » puis le suivant « ok » (badge instable à
+    chaque cycle TTL).
+
+    Aujourd'hui le seul appelant est GET /stats (cockpit) : l'ancien
+    trio legacy du même module a disparu avec lui (livraison 4) — le
+    helper est conservé tel quel car sa recette (panne ⇒ 200 verbalisé,
+    jamais un 503 que le cockpit rejetterait) reste le contrat de la
+    route qu'il sert.
+    """
+    settings = get_settings()
+    base_url = settings.update_service_url.rstrip("/")
+    token = _read_atelier_token(settings.atelier_service_token_file)
+    if not token:
+        raise HTTPException(status_code=503, detail=TOKEN_MISSING_DETAIL)
+    headers = {"X-Atelier-Token": token}
+    try:
+        async with httpx.AsyncClient(
+                timeout=settings.update_timeout) as http:
+            resp = await http.get(f"{base_url}{path}", headers=headers)
+    except (httpx.ConnectError, httpx.TimeoutException) as e:
+        logger.warning(f"service update hôte injoignable ({path}) : {e}")
+        return {"service": "unreachable", "hint": UNREACHABLE_HINT}
+    except httpx.HTTPError as e:
+        logger.warning(f"erreur HTTP vers le service update hôte : {e}")
+        raise HTTPException(
+            status_code=502,
+            detail="Erreur de communication avec le service update hôte.")
+    try:
+        payload = resp.json()
+    except ValueError:
+        logger.warning(f"réponse non JSON du service update hôte "
+                       f"(HTTP {resp.status_code})")
+        raise HTTPException(
+            status_code=502,
+            detail="Réponse invalide du service update hôte.")
+    if not isinstance(payload, dict):
+        logger.warning(f"réponse non-objet du service update hôte "
+                       f"(HTTP {resp.status_code})")
+        raise HTTPException(
+            status_code=502,
+            detail="Réponse invalide du service update hôte.")
+    # 401/403/409/500 JSON du service : ne JAMAIS présenter un code
+    # d'erreur comme un état exploitable — 502 verbalisable.
+    if resp.status_code != 200:
+        logger.warning(f"code HTTP inattendu du service update hôte "
+                       f"({path} : HTTP {resp.status_code})")
+        raise HTTPException(
+            status_code=502,
+            detail="Réponse invalide du service update hôte.")
+    return dict(payload)
+
+
+@system_router.get("/stats")
+async def system_stats(_: User = Depends(get_current_admin)):
+    """Métriques serveur de l'hôte (cockpit admin) — proxy GET
+    {base}/stats, tolérant à la panne (cf. _proxy_get_status_or_job).
+
+    URL inchangée malgré la relocation (l'ancien module du même préfixe
+    a été supprimé, le cockpit n'a pas bougé). Payload upstream transmis
+    tel quel (contrat hubctl : {service, timestamp, uptime_seconds,
+    cpu:{percent, cores, load1}, memory:{total_mb, used_mb,
+    available_mb, percent, swap_percent}, disk:{path, total_gb, used_gb,
+    free_gb, percent}}). Agent injoignable ⇒ 200 {"service":
+    "unreachable", "hint"} : les métriques sont une information de
+    cockpit, pas une erreur — la tuile correspondante doit dégrader
+    proprement.
+    """
+    return await _proxy_get_status_or_job("/stats")

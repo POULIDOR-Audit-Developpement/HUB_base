@@ -5,7 +5,7 @@
 
 Lectures d'historique (GET /jobs, GET /jobs/{id}) servies du MIROIR
 (base en mémoire) ; suivi temps réel et actions en passthrough moteur
-(respx, patrons test_update_engine / test_system_update_routes) :
+(respx, patron test_update_engine) :
 
 - passthrough strict : le (code, corps) du moteur arrive tel quel
   (202 job soumis, 409 refus nominal, 404 « journal absent » restitué
@@ -24,6 +24,12 @@ can_rollback lu du MIROIR), POST /apps/{slug}/rollback (retour manuel —
 {"confirm": true} obligatoire, audit manual_rollback_requested avec le
 point choisi), POST /hub (mise à jour du Hub, SANS auto-approbation),
 GET /status (passthrough /update/status du moteur).
+
+Relocat (retrait de l'interface legacy, livraison 4) : les tests de
+GET /api/admin/system/stats — métriques serveur de l'hôte pour le
+cockpit (cockpit.js), helper tolérant — ont déménagé ici depuis le
+supprimé test_system_update_routes.py (fin de fichier) ; l'URL est
+inchangée et la route reste branchée sur settings.update_timeout.
 """
 import json
 from datetime import datetime, timedelta
@@ -41,6 +47,9 @@ from tests.conftest import get_auth_header
 
 ENGINE_HOST = "http://test-engine:8778"
 PREFIX = "/api/admin/updates"
+# Métriques cockpit (relocat de l'ancien module system_update.py) : URL
+# inchangée — second router de routes/updates.py, préfixe /api/admin/system.
+STATS_PATH = "/api/admin/system/stats"
 TOKEN = "token-secret-123"
 JOB_ID = "20261209-073000-app-exemple-app-ab12"
 SUBMIT_PATH = f"{PREFIX}/apps/exemple-app"
@@ -1431,8 +1440,116 @@ async def test_routes_require_admin(client, user_token):
         ("post", ROLLBACK_PATH, {"confirm": True}),
         ("post", f"{PREFIX}/hub", None),
         ("get", f"{PREFIX}/status", None),
+        ("get", STATS_PATH, None),
     )
     for verb, path, body in calls:
         kwargs = {"json": body} if body is not None else {}
         r = await getattr(client, verb)(path, headers=headers, **kwargs)
         assert r.status_code == 403, path
+
+
+# ── Cockpit : métriques serveur de l'hôte (relocat legacy) ──────────────────
+#
+# GET /api/admin/system/stats a survécu au retrait de l'ancien module
+# system_update.py (seul consommateur : cockpit.js) et vit désormais dans
+# routes/updates.py (second router, même URL, même helper tolérant). Les
+# tests ont déménagé du supprimé test_system_update_routes.py, verbatim
+# quand c'était possible.
+
+
+async def test_stats_passthrough_200(client, admin_token, tmp_path,
+                                     monkeypatch):
+    """GET /stats → payload métriques hôte transmis tel quel (contrat
+    hubctl) + header token transmis.
+
+    Le Hub ne déduit RIEN de la shape : {service, timestamp,
+    uptime_seconds, cpu, memory, disk} est décidé côté hubctl (cockpit
+    admin), le proxy est un miroir strict.
+    """
+    _use_engine(monkeypatch, tmp_path)
+    payload = {
+        "service": "ok",
+        "timestamp": "2026-11-16T10:00:00",
+        "uptime_seconds": 123456,
+        "cpu": {"percent": 12.5, "cores": 8, "load1": 0.42},
+        "memory": {"total_mb": 16384, "used_mb": 8192,
+                   "available_mb": 8192, "percent": 50.0,
+                   "swap_percent": 1.5},
+        "disk": {"path": "/", "total_gb": 500, "used_gb": 250,
+                 "free_gb": 250, "percent": 50.0},
+    }
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.get(f"{ENGINE_HOST}/stats").respond(200, json=payload)
+        r = await client.get(STATS_PATH,
+                             headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    assert r.json() == payload
+    assert route.called
+    sent = route.calls.last.request
+    assert sent.headers["X-Atelier-Token"] == TOKEN
+
+
+async def test_stats_unreachable_returns_200(client, admin_token, tmp_path,
+                                             monkeypatch):
+    """Agent hôte injoignable → 200 {"service": "unreachable", "hint": …}.
+
+    Les métriques du cockpit sont une information, pas une erreur : la
+    tuile doit dégrader proprement (recette vault /status du helper
+    tolérant — le cockpit n'accepte pas un 503).
+    """
+    _use_engine(monkeypatch, tmp_path)
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(f"{ENGINE_HOST}/stats").mock(
+            side_effect=httpx.ConnectError("Connection refused"))
+        r = await client.get(STATS_PATH,
+                             headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    body = r.json()
+    assert body["service"] == "unreachable"
+    assert body["hint"]
+
+
+async def test_stats_timeout_follows_setting(client, admin_token, tmp_path,
+                                             monkeypatch):
+    """Timeout du proxy /stats branché sur settings.update_timeout
+    (régression).
+
+    Le GET tolérant utilisait un 10.0 s codé en dur : à froid (cache TTL
+    60 s expiré) la collecte de statut côté hôte (git fetch des dépôts)
+    prend ~10.2 s sur le parc réel — le premier appel répondait
+    « unreachable » (timeout proxy) puis le suivant « ok » : tuile
+    cockpit instable à chaque cycle TTL. Sentinelle 12.34 passée à la
+    setting + capture du kwarg timeout du httpx.AsyncClient (respx ne
+    simule pas les timeouts sur transport mocké) : prouve le
+    branchement à la setting, pas seulement la valeur par défaut.
+    """
+    captured = []
+    real_client = httpx.AsyncClient
+
+    class SpyAsyncClient(real_client):
+        def __init__(self, *args, **kwargs):
+            captured.append(kwargs.get("timeout"))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", SpyAsyncClient)
+    monkeypatch.setattr(get_settings(), "update_timeout", 12.34)
+    _use_engine(monkeypatch, tmp_path)
+    with respx.mock(assert_all_called=False) as mock:
+        stats_route = mock.get(f"{ENGINE_HOST}/stats").respond(
+            200, json={"service": "ok"})
+        r = await client.get(STATS_PATH,
+                             headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    assert stats_route.called
+    assert captured, "aucun httpx.AsyncClient construit par le proxy /stats"
+    assert all(t == 12.34 for t in captured), captured
+
+
+async def test_stats_requires_auth(client, user_token, tmp_path,
+                                   monkeypatch):
+    """Sans token Hub → 401 ; user non-admin → 403."""
+    _use_engine(monkeypatch, tmp_path)
+    assert (await client.get(STATS_PATH)).status_code == 401
+    headers = get_auth_header(user_token)
+    assert (await client.get(STATS_PATH,
+                             headers=headers)).status_code == 403

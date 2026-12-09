@@ -181,7 +181,7 @@ function leaveAdminHubView() {
 /**
  * Charge les données de l'outil à l'ouverture — reprend exactement les
  * déclencheurs shown.bs.tab des anciens onglets (init.js, admin-vpn.js,
- * admin-atelier.js, admin-routing.js, system-update.js) plus les
+ * admin-atelier.js, admin-routing.js, updates-center.js) plus les
  * data-action des anciens boutons (loadGithubApps, switchBackupWorkspace).
  */
 function loadAdminHubTool(key) {
@@ -350,7 +350,8 @@ async function refreshHubAppsStatus() {
  * Statut du parc avec cache + mémo de la promesse en vol (le tick
  * cockpit et refreshHubStatuses peuvent converger au même moment sans
  * doubler l'appel). Route STRICTE du centre (GET /api/admin/updates/status,
- * livraison 4 — remplace l'endpoint legacy /admin/system/update-status) :
+ * livraison 4 — seule route de statut du parc depuis le retrait de
+ * l'interface legacy) :
  * moteur injoignable ⇒ 503 verbalisé, request jette → catch ⇒ null, les
  * consommateurs (badge de ligne, alerte cockpit) dégradent en « état
  * inconnu » sans jamais présenter un état inventé.

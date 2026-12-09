@@ -7,7 +7,7 @@ hub-api ne parle JAMAIS au socket Docker pour un déploiement : toute mise
 à jour (Hub, socle, apps) est un job du moteur hôte, soumis et suivi par
 ce client (spec 2026-12-06, livraison 3). Le démon `hubctl update --serve`
 (settings.update_service_url, http://host.docker.internal:8778) est le
-même service que proxifient routes/system_update.py, atelier.py et
+même service que proxifient routes/updates.py, atelier.py et
 vault.py — même patron, même jeton :
 
 - un httpx.AsyncClient NEUF par appel (timeout update_engine_timeout) ;
@@ -67,7 +67,7 @@ PASSTHROUGH_STATUSES = frozenset({200, 202, 400, 409})
 _OK = frozenset({200})
 
 # Corps verbalisé quand celui du moteur est illisible ou d'une forme
-# inattendue (même libellé que routes/system_update.py).
+# inattendue (même libellé que les proxys de routes/updates.py).
 INVALID_BODY_DETAIL = "Réponse invalide du moteur de mise à jour."
 
 
@@ -126,7 +126,8 @@ def _header_safe(value: str) -> bool:
 
 class EngineClient:
     """Client du démon : base_url + jeton, sans état — chaque appel ouvre
-    et ferme son propre httpx.AsyncClient (patron system_update.py)."""
+    et ferme son propre httpx.AsyncClient (patron des proxys de
+    routes/updates.py)."""
 
     def __init__(self, base_url: str, token: str,
                  *, timeout: float = 30.0) -> None:
@@ -367,7 +368,7 @@ def get_engine() -> EngineClient:
     (non ASCII, caractère de contrôle) → EngineUnreachable AVANT tout
     échange : sans jeton utilisable, l'état du moteur est inconnu —
     l'appelant renonce (à resynchroniser, pas un 401 du service). Même
-    conduite que les proxys (routes/system_update.py) : rien n'est
+    conduite que les proxys (routes/updates.py) : rien n'est
     journalisé ici, _read_atelier_token le fait déjà pour un fichier
     illisible.
     """

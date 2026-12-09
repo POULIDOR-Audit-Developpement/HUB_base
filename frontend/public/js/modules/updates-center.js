@@ -9,9 +9,9 @@
  * (version → cible, badges, mise à jour, retour manuel), bandeau de suivi
  * partagé (alimenté par watchJob — modale, journal `<pre>`, poll 2 s,
  * pause onglet caché), historique (jobs terminaux du miroir, journal
- * consultable) et badge navbar « mise à jour disponible » (repointé sur
- * la route STRICTE du centre ; la copie legacy de system-update.js est
- * écrasée par celle-ci — script chargé APRÈS — et sera supprimée en T5).
+ * consultable) et badge navbar « mise à jour disponible » (porté par la
+ * route STRICTE du centre — seule définition depuis le retrait du
+ * module legacy system-update, livraison 4).
  *
  * Contrats (routes du centre, hub/app/routes/updates.py) :
  * - GET  /api/admin/updates/status?refresh=1 — passthrough STRICT du
@@ -798,9 +798,9 @@ function sweepUpdatesCenterChecks(force) {
 //
 // Repointé sur la route STRICTE du centre (GET /api/admin/updates/status) :
 // moteur injoignable ⇒ 503 → badge silencieux (jamais un état inventé).
-// Ces fonctions ÉCRASENT les copies legacy de system-update.js (script
-// chargé après) — T5 supprimera system-update.js et ce bloc devient
-// l'unique définition.
+// Seule définition depuis le retrait du module front legacy (livraison 4) —
+// appelé par showDashboard() (auth-navigation.js) après le chargement de
+// currentUser.
 
 /**
  * Badge navbar « mise à jour disponible » (admins only) : interroge le

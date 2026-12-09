@@ -6,7 +6,8 @@
  *
  * Remplit #cockpitBody (créé par renderAdminHub, admin-hub.js) avec les
  * métriques serveur de l'hôte : GET /api/admin/system/stats (proxy TOLÉRANT
- * vers l'agent hôte hubctl update --serve, cf. backend system_update.py).
+ * vers l'agent hôte hubctl update --serve, cf. backend routes/updates.py
+ * qui héberge aussi le centre de mises à jour).
  *
  * Contrat du proxy :
  * - 200 {service: "ok"|"degraded", timestamp, uptime_seconds,
@@ -273,8 +274,8 @@ function cockpitAlertsHtml() {
     // centre GET /api/admin/updates/status, livraison 4), aucun fetch propre.
     const count = cockpitUpdatesData ? countHubUpdatesAvailable(cockpitUpdatesData) : null;
     if (count === null) {
-        // Fetch partagé encore en vol (premier affichage : /update-status fait
-        // ses checks git sans cache) ≠ panne réelle : distinguer les deux.
+        // Fetch partagé encore en vol (premier affichage : la lecture du
+        // statut fait ses checks git sans cache) ≠ panne réelle : distinguer les deux.
         const inFlight = (typeof _hubUpdatesStatusPromise !== 'undefined' && _hubUpdatesStatusPromise !== null);
         rows.push(cockpitAlertRow('muted', 'refresh-cw',
             inFlight ? 'Mises à jour du socle : vérification…' : 'Mises à jour du socle : état inconnu'));
