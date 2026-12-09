@@ -110,6 +110,7 @@ _msg_dispatch_task = None
 _outbox_worker_task = None
 _github_token_check_task = None
 _m2m_heal_task = None
+_update_jobs_mirror_task = None
 
 
 async def create_default_admin():
@@ -375,7 +376,7 @@ async def periodic_backup_scheduler():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _cleanup_task, _docker_sync_task, _log_purge_task, _backup_scheduler_task, _snapshot_scheduler_task, _msg_dispatch_task, _m2m_heal_task
+    global _cleanup_task, _docker_sync_task, _log_purge_task, _backup_scheduler_task, _snapshot_scheduler_task, _msg_dispatch_task, _m2m_heal_task, _update_jobs_mirror_task
     
     # Startup
     logger.info("🚀 Démarrage du Hub d'Authentification...")
@@ -456,6 +457,12 @@ async def lifespan(app: FastAPI):
     # Démarrer le tick M2M : efface les états d'impasse d'identifiants résolus (spec 2026-12-06)
     from app.m2m_heal import start_m2m_heal_task
     _m2m_heal_task = start_m2m_heal_task()
+
+    # Démarrer le miroir des jobs du moteur de mise à jour : recopie les vues
+    # du démon hôte dans update_jobs (spec 2026-12-06, § 14) — l'UI ne lit
+    # que le Hub, la source de vérité reste le journal de l'hôte.
+    from app.update_jobs_mirror import start_update_jobs_mirror
+    _update_jobs_mirror_task = start_update_jobs_mirror()
 
     # Démarrer le moniteur de vivacité du token GitHub (alerte admins si invalide)
     from app.github_token_monitor import periodic_github_token_check
@@ -592,6 +599,12 @@ async def lifespan(app: FastAPI):
         _m2m_heal_task.cancel()
         try:
             await _m2m_heal_task
+        except asyncio.CancelledError:
+            pass
+    if _update_jobs_mirror_task:
+        _update_jobs_mirror_task.cancel()
+        try:
+            await _update_jobs_mirror_task
         except asyncio.CancelledError:
             pass
 
