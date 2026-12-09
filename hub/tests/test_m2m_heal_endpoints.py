@@ -76,6 +76,20 @@ async def test_m2m_heal_requires_admin(client, user_token):
 
 
 @pytest.mark.asyncio
+async def test_m2m_heal_reset_requires_admin(client, user_token, async_session):
+    """Miroir de `test_m2m_heal_requires_admin` : le réarmement est réservé aux
+    admins. Un jeton d'utilisateur simple est refusé AVANT toute écriture —
+    la ligne d'état reste intacte, l'impasse et son abandon ne s'effacent pas
+    à la demande d'un non-admin."""
+    await _seed_guard_app(async_session)
+    await m2m_heal.record_refusal(async_session, "guard-app", "10.42.0.1")
+    await async_session.commit()
+    response = await client.post("/api/apps/guard-app/m2m-heal-reset", headers=get_auth_header(user_token))
+    assert response.status_code == 403
+    assert await m2m_heal.load_state(async_session, "guard-app") is not None
+
+
+@pytest.mark.asyncio
 async def test_m2m_heal_reset_clears_state(client, admin_token, async_session):
     await _seed_guard_app(async_session)
     await m2m_heal.record_refusal(async_session, "guard-app", "10.42.0.1")

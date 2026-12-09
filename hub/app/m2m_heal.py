@@ -701,18 +701,22 @@ def _heal_times(state: M2MHealState) -> list:
 
 
 def _count_recent(times: list, at: datetime, seconds: float) -> int:
-    """Les horodatages (JSON : chaînes ISO) dans la fenêtre glissante. Un
-    horodatage postérieur à `at` (horloge d'évaluation en retard sur les
+    """Les horodatages (JSON : chaînes ISO) dans la fenêtre glissante.
+
+    La fenêtre porte sur l'instant : un horodatage « aware » (un décalage
+    dans l'ISO — `Z`, `+02:00` : une édition manuelle de la ligne) est
+    ramené en UTC naïf à la lecture, sur l'horloge du Hub (`_as_utc_naive`)
+    — la comparaison naïf − aware lèverait hors de tout garde. Une valeur
+    illisible est ignorée : une ligne corrompue ne bloque pas la réparation.
+    Un horodatage postérieur à `at` (horloge d'évaluation en retard sur les
     écritures) compte : mieux vaut refuser trop tôt que réparer trop souvent."""
     count = 0
     for raw in times:
-        if isinstance(raw, datetime):
-            moment = raw
-        else:
-            try:
-                moment = datetime.fromisoformat(raw)
-            except (TypeError, ValueError):
-                continue
+        try:
+            moment = raw if isinstance(raw, datetime) else datetime.fromisoformat(raw)
+            moment = _as_utc_naive(moment)
+        except (TypeError, ValueError):
+            continue
         if (at - moment).total_seconds() < seconds:
             count += 1
     return count
@@ -887,7 +891,9 @@ async def _run_repair(
       - secret en attente (§ 6.3.2) : conteneur, poussée du secret déchiffré,
         attente — JAMAIS de seconde rotation ;
       - poussée sans verdict (le Hub a redémarré en cours d'attente) :
-        la seule attente, reprise jusqu'au délai."""
+        la seule attente, reprise jusqu'au délai — puis, si
+        `m2m_autoheal_restart`, conteneur re-localisé et redémarré
+        (§ 6.3.5) et 120 s de plus, comme sur le chemin nominal."""
     resume_wait = False
     rotation_start = at
     secret: Optional[str] = None
@@ -906,7 +912,8 @@ async def _run_repair(
         rotation_start = state.pending_since or at
     elif state.last_error is None and state.last_heal_at is not None:
         # Poussée réussie (`pending_secret_enc` vidé) dont l'attente n'a pas
-        # conclue : on reprend l'attente seule, sans toucher au conteneur.
+        # conclue : on reprend l'attente seule, sans toucher au conteneur
+        # avant le délai (il y est re-localisé si un redémarrage est demandé).
         resume_wait = True
         rotation_start = state.pending_since or state.last_heal_at
 
@@ -989,7 +996,23 @@ async def _run_repair(
             logger.info(f"✅ Réparation M2M '{slug}' : identifiants adoptés par l'app")
             return HealOutcome("adopted", None)
         if current >= deadline:
-            if settings.m2m_autoheal_restart and not restarted and container is not None:
+            if settings.m2m_autoheal_restart and not restarted:
+                if container is None:
+                    # Reprise d'attente : la poussée a eu lieu dans un autre
+                    # processus (le Hub a redémarré pendant l'attente), le
+                    # conteneur n'est pas connu d'ici. Il est re-localisé AU
+                    # DÉLAI, et seulement pour le redémarrer (§ 6.3.5) :
+                    # l'attente reprise n'y touche pas avant. Introuvable ou
+                    # ambigu (app retirée, démon Docker indisponible) : le
+                    # redémarrage ne peut pas avoir lieu, la réparation
+                    # conclut sur ce qui a échoué — l'adoption.
+                    try:
+                        container = await _find_container(slug)
+                    except HealError as e:
+                        logger.warning(
+                            f"⚠️ Réparation M2M '{slug}' non adoptée : redémarrage impossible ({e})"
+                        )
+                        return await _conclude_failure(db, slug, state, "not_adopted")
                 restarted = True
                 logger.warning(f"🔁 Réparation M2M '{slug}' non adoptée : redémarrage du conteneur")
                 await _restart(container)

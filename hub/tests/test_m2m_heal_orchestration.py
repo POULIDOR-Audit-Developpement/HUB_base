@@ -13,10 +13,15 @@ Aucun test ne touche ni au démon Docker ni au temps réel : `_find_container`,
 attend l'adoption jusqu'au délai le franchit instantanément) et
 `send_to_admins` est neutralisé. La rotation réelle (`rotate_sa_secret`)
 n'écrit que dans un répertoire de secrets jetable.
+
+Aucune tâche de réparation ne survit au test qui l'a créée : là où le tick
+crée une tâche de fond, le test l'observe (corps remplacé) et attend sa fin.
 """
+import asyncio
 import functools
 import json
-from datetime import timedelta
+import logging
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -137,14 +142,20 @@ async def _impasse_and_fakes(async_session, monkeypatch, settings, tmp_path):
 
     L'interrupteur est OUVERT par défaut du fichier (les déclenchements `auto`
     des tests passent) ; pas d'espacement (les réparations s'enchaînent sans
-    attente) ; pas de redémarrage. La rotation réelle écrit ses copies de
-    secrets dans `tmp_path`, jamais dans `/code/secrets`.
+    attente) ; pas de redémarrage. Cadence et délai sont ÉPINGLÉS aux valeurs
+    de la spec (§ 6.3.5, § 6.4) : les tests n'héritent d'aucun `M2M_AUTOHEAL_*`
+    exporté sur le poste (même parade que le test des réglages) ; la fixture
+    `settings` restaure ces champs après chaque test. La rotation réelle écrit
+    ses copies de secrets dans `tmp_path`, jamais dans `/code/secrets`.
     """
     await _seed_guard_app(async_session)
     await _three_refusals(async_session)
     settings.m2m_autoheal_enabled = True
     settings.m2m_autoheal_restart = False
     settings.m2m_autoheal_spacing_s = 0
+    settings.m2m_autoheal_adopt_timeout_s = 420
+    settings.m2m_autoheal_per_hour = 1
+    settings.m2m_autoheal_per_day = 3
     clock = {"now": utcnow()}
 
     monkeypatch.setattr(m2m_heal, "_utcnow", lambda: clock["now"])
@@ -264,14 +275,33 @@ async def test_tick_does_not_resume_a_concluded_push_failure(async_session, monk
     """Une poussée CONCLUE en échec (`last_error` posé) n'est pas reprise au
     tick : elle retentera par la fenêtre de cadence au prochain `heal_app`
     (sans nouvelle rotation — le secret en attente y est déchiffré), jamais
-    en storm de repoussées à chaque minute."""
+    en storm de repoussées à chaque minute.
+
+    Déterministe (fix F4) : la ligne conclue n'étant pas reprise, le tick la
+    laisse au déclenchement automatique (interrupteur ouvert) et crée une
+    tâche de fond `auto`. Le corps de cette tâche est remplacé par un
+    enregistreur : la tâche créée est OBSERVÉE — une, bien `auto` — et
+    s'achève au tour de boucle suivant. Laiscée telle quelle, elle courait
+    après la fin du test (elle poussait vraiment le secret en attente, puis
+    bouclait jusqu'au délai) : les assertions ne passaient que parce qu'elle
+    perdait la course contre la relecture du test."""
     await _three_refusals(async_session)
     await _set_state(async_session, last_heal_at=utcnow(), pending_since=utcnow(),
                      pending_secret_enc="secret-1", last_error="push_denied")
     pushes: list = []
     monkeypatch.setattr(m2m_heal, "_push", AsyncMock(side_effect=lambda c, **kw: pushes.append(kw) or {"uid": "1000"}))
+    started: list = []
+
+    async def _record_start(slug, trigger):
+        started.append((asyncio.current_task(), slug, trigger))
+
+    monkeypatch.setattr(m2m_heal, "_heal_in_background", _record_start)
 
     assert await m2m_heal.run_tick(async_session, now=utcnow()) == []
+    await asyncio.sleep(0)   # la tâche créée par le tick s'exécute ici — et s'achève
+    assert [(slug, trigger) for _, slug, trigger in started] == [("guard-app", "auto")], \
+        "non reprise, mais toujours une impasse déclarée : confiée à l'automatisme, un seul départ"
+    assert all(task.done() for task, _, _ in started), "aucune tâche de réparation ne survit au test"
     assert pushes == [], "une réparation conclue n'est pas une réparation interrompue"
     state = await m2m_heal.load_state(async_session, "guard-app")
     assert state.last_error == "push_denied" and state.pending_secret_enc == "secret-1"
@@ -411,3 +441,305 @@ async def test_duplicate_link_to_the_same_owner_sa_is_not_ambiguous(async_sessio
     assert outcome.status != "refused" and outcome.reason != "owner_ambiguous", \
         "un lien dupliqué vers le même SA n'est pas une ambiguïté"
     assert await m2m_heal.load_state(async_session, "guard-app") is None
+
+
+# ===== Reprise d'attente et redémarrage du conteneur (§ 6.3.5 — fix F2) =====
+# Le Hub a redémarré pendant l'attente d'adoption : le tick reprend la seule
+# attente, et la réparation reprise ne connaît PAS le conteneur (la poussée a
+# eu lieu dans un autre processus). Le redémarrage de § 6.3.5 reste dû au
+# délai quand `M2M_AUTOHEAL_RESTART=true` : le conteneur est re-localisé à ce
+# moment-là, puis on attend encore 120 s — comme sur le chemin nominal.
+
+RESTART_GRACE_S = 120   # § 6.3.5 : « puis on attend 2 minutes de plus »
+
+
+async def _pushed_not_adopted(db, pushed_at) -> None:
+    """Ligne d'état « poussée, non adoptée » : la poussée a réussi à
+    `pushed_at` (forme chiffrée vidée), l'attente n'a pas de verdict — le Hub
+    a redémarré depuis, le tick la reprend."""
+    await _set_state(db, last_heal_at=pushed_at, pending_since=pushed_at, pending_secret_enc=None)
+
+
+async def _pushed_before_the_deadline(db, later, settings) -> None:
+    """Même ligne, poussée avant le délai déjà franchi à `later` : le Hub est
+    resté éteint au-delà des 420 s."""
+    await _pushed_not_adopted(db, later - timedelta(seconds=settings.m2m_autoheal_adopt_timeout_s + 60))
+
+
+async def _heal_actions(db) -> list:
+    """Les actions d'audit de réparation, dans l'ordre où elles ont été écrites."""
+    rows = (await db.execute(select(AuditLog))).scalars().all()
+    return [a.action for a in rows if a.action.startswith("m2m_heal") or a.action == "sa_secret_regenerated"]
+
+
+def _restart_once() -> tuple:
+    """Un `_restart` qui note ses appels et lève au second, avec cette liste.
+    Les tests « au délai » n'assertent « un seul redémarrage » qu'APRÈS leur
+    boucle d'attente : si la garde « une seule fois » de `_run_repair`
+    régressait, chaque redémarrage reculerait le délai de `RESTART_GRACE_S` et
+    la boucle ne finirait jamais — le test pendrait. Au second appel,
+    l'exception sort de la boucle (`_heal` conclut `interrupted`) : le test
+    échoue nettement, sur le nombre de redémarrages."""
+    restarts: list = []
+
+    async def _restart(container):
+        restarts.append(container)
+        if len(restarts) > 1:
+            raise AssertionError("second redémarrage : la garde « une seule fois » de _run_repair ne tient plus")
+
+    return _restart, restarts
+
+
+async def test_resumed_adoption_wait_restarts_the_container_at_the_deadline(
+    async_session, monkeypatch, settings, _impasse_and_fakes,
+):
+    """§ 6.3.5 sur le chemin de REPRISE : avec `M2M_AUTOHEAL_RESTART=true`, la
+    reprise attend jusqu'au délai, re-localise ALORS le conteneur (inconnu de
+    ce chemin), le redémarre UNE fois, puis attend encore 120 s avant de
+    conclure `not_adopted`. Avant le correctif : `not_adopted` au délai, le
+    redémarrage jamais tenté."""
+    clock = _impasse_and_fakes
+    settings.m2m_autoheal_restart = True
+    pushed_at = clock["now"]
+    await _pushed_not_adopted(async_session, pushed_at)
+    before = (await _owner_sa(async_session)).client_secret_hash
+    deadline = pushed_at + timedelta(seconds=settings.m2m_autoheal_adopt_timeout_s)
+    located_at: list = []
+    locate = m2m_heal._find_container
+
+    async def _locate(slug):
+        located_at.append(clock["now"])
+        return await locate(slug)
+
+    restart, restarts = _restart_once()
+    monkeypatch.setattr(m2m_heal, "_find_container", _locate)
+    monkeypatch.setattr(m2m_heal, "_restart", restart)
+    clock["now"] = pushed_at + timedelta(seconds=10)   # le Hub revient 10 s après la poussée
+
+    assert await m2m_heal.run_tick(async_session, now=clock["now"]) == []
+    assert len(restarts) == 1, "le conteneur est redémarré au délai, une fois"
+    assert located_at == [deadline], "re-localisé au délai, pas avant"
+    assert restarts[0].name == "guard-app-api"
+    assert clock["now"] == deadline + timedelta(seconds=RESTART_GRACE_S), "puis 120 s de plus, ni plus ni moins"
+    assert (await m2m_heal.load_state(async_session, "guard-app")).last_error == "not_adopted"
+    assert m2m_heal._push.await_count == 0, "la reprise d'attente ne repousse pas"
+    async_session.expire_all()   # relit la base : le hash n'a pas bougé
+    assert (await _owner_sa(async_session)).client_secret_hash == before, "… ni ne tourne le secret"
+    assert await _heal_actions(async_session) == ["m2m_heal_failed"]   # pas un nouveau départ
+
+
+async def test_resumed_adoption_wait_adopts_during_the_restart_grace(
+    async_session, monkeypatch, settings, _impasse_and_fakes,
+):
+    """L'attente se poursuit après le redémarrage : une app qui adopte au
+    cycle suivant son redémarrage est déclarée adoptée, sa ligne résolue —
+    au lieu d'un `not_adopted` conclu sans avoir tenté le redémarrage."""
+    clock = _impasse_and_fakes
+    settings.m2m_autoheal_restart = True
+    pushed_at = clock["now"]
+    await _pushed_not_adopted(async_session, pushed_at)
+    mark_adopted = _mark_adopted(async_session, "SA - Guard App")
+
+    async def _sleep_adopt_after_the_restart(delay=0):
+        clock["now"] = clock["now"] + timedelta(seconds=delay)
+        if m2m_heal._restart.await_count:
+            await mark_adopted()   # l'app adopte au premier cycle après son redémarrage
+
+    monkeypatch.setattr(m2m_heal, "_sleep", _sleep_adopt_after_the_restart)
+    clock["now"] = pushed_at + timedelta(seconds=10)
+
+    assert await m2m_heal.run_tick(async_session, now=clock["now"]) == []
+    assert m2m_heal._restart.await_count == 1
+    assert await m2m_heal.load_state(async_session, "guard-app") is None, "l'app a adopté : ligne résolue"
+    assert await _heal_actions(async_session) == ["m2m_heal_adopted"]
+
+
+async def test_resumed_adoption_wait_past_the_deadline_still_restarts(
+    async_session, monkeypatch, settings, _impasse_and_fakes,
+):
+    """Le Hub est resté éteint au-delà du délai : à la reprise le délai est
+    déjà franchi — le redémarrage est tenté dès le premier tour, puis on
+    attend encore 120 s."""
+    clock = _impasse_and_fakes
+    settings.m2m_autoheal_restart = True
+    restart, restarts = _restart_once()
+    monkeypatch.setattr(m2m_heal, "_restart", restart)
+    later = clock["now"]
+    await _pushed_before_the_deadline(async_session, later, settings)
+
+    assert await m2m_heal.run_tick(async_session, now=later) == []
+    assert len(restarts) == 1, "un seul redémarrage, puis 120 s de grâce"
+    assert clock["now"] == later + timedelta(seconds=RESTART_GRACE_S)
+    assert (await m2m_heal.load_state(async_session, "guard-app")).last_error == "not_adopted"
+
+
+async def test_resumed_adoption_wait_never_touches_the_container_without_the_restart_setting(
+    async_session, settings, _impasse_and_fakes,
+):
+    """Pas de redémarrage par défaut (A3), sur la reprise aussi : le
+    redémarrage n'est pas demandé → le conteneur n'est ni localisé ni
+    redémarré, il n'y a pas de grâce de 120 s, `not_adopted` au délai."""
+    clock = _impasse_and_fakes
+    settings.m2m_autoheal_restart = False
+    later = clock["now"]
+    await _pushed_before_the_deadline(async_session, later, settings)
+
+    assert await m2m_heal.run_tick(async_session, now=later) == []
+    assert m2m_heal._find_container.await_count == 0
+    assert m2m_heal._restart.await_count == 0
+    assert clock["now"] == later, "aucune grâce de 120 s sans redémarrage (l'horloge n'a pas bougé)"
+    assert (await m2m_heal.load_state(async_session, "guard-app")).last_error == "not_adopted"
+
+
+async def test_resumed_adoption_wait_concludes_not_adopted_when_the_container_is_gone(
+    async_session, monkeypatch, settings, _impasse_and_fakes, caplog,
+):
+    """Le conteneur a disparu pendant l'extinction du Hub (app retirée,
+    démon Docker indisponible) : le redémarrage ne peut pas avoir lieu. La
+    réparation conclut sur ce qui a réellement échoué — `not_adopted`, pas
+    `interrupted` — sans grâce, et dit pourquoi elle n'a pas redémarré."""
+    clock = _impasse_and_fakes
+    settings.m2m_autoheal_restart = True
+    later = clock["now"]
+    await _pushed_before_the_deadline(async_session, later, settings)
+    monkeypatch.setattr(m2m_heal, "_find_container", AsyncMock(side_effect=HealError("container_not_found")))
+
+    with caplog.at_level(logging.WARNING, logger="app.m2m_heal"):
+        assert await m2m_heal.run_tick(async_session, now=later) == []
+
+    assert m2m_heal._find_container.await_count == 1, "le conteneur est cherché au délai"
+    assert m2m_heal._restart.await_count == 0
+    assert clock["now"] == later, "rien n'a été redémarré : pas de grâce de 120 s"
+    assert (await m2m_heal.load_state(async_session, "guard-app")).last_error == "not_adopted"
+    assert any(
+        "redémarrage impossible" in r.getMessage() and "container_not_found" in r.getMessage()
+        for r in caplog.records if r.levelno == logging.WARNING
+    ), "le motif du redémarrage non tenté est journalisé"
+
+
+# ===== Redémarrage du chemin NOMINAL (§ 6.3.5, premier passage) =====
+# La reprise d'attente a son redémarrage (ci-dessus) ; le premier passage, lui,
+# n'était jamais testé le réglage ouvert. Même contrat : au délai, UN seul
+# redémarrage, puis 120 s de grâce — qui ont deux issues.
+
+ADOPT_TIMEOUT_S = 420   # § 6.3.4 : délai maximal de 7 minutes
+
+
+def _restart_once_at(clock) -> tuple:
+    """`_restart_once`, en notant l'instant de chaque appel sur l'horloge factice."""
+    restart, restarts = _restart_once()
+    restarted_at: list = []
+
+    async def _restart_dated(container):
+        restarted_at.append(clock["now"])
+        await restart(container)
+
+    return _restart_dated, restarts, restarted_at
+
+
+async def test_nominal_path_restarts_once_at_deadline_when_enabled(
+    async_session, monkeypatch, settings, _impasse_and_fakes,
+):
+    """§ 6.3.5, premier passage, réglage ouvert : l'app n'adopte pas pendant
+    le délai — son conteneur est redémarré EXACTEMENT une fois, au délai, puis
+    on attend 120 s de plus. Sans adoption durant la grâce : `not_adopted` à
+    son issue, ni avant ni après."""
+    clock = _impasse_and_fakes
+    settings.m2m_autoheal_restart = True
+    restart, restarts, restarted_at = _restart_once_at(clock)
+    monkeypatch.setattr(m2m_heal, "_restart", restart)
+    started_at = clock["now"]
+
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto", now=started_at)
+
+    assert restarted_at == [started_at + timedelta(seconds=ADOPT_TIMEOUT_S)], "un seul redémarrage, au délai"
+    assert restarts[0].name == "guard-app-api"
+    assert clock["now"] == started_at + timedelta(seconds=ADOPT_TIMEOUT_S + RESTART_GRACE_S), \
+        "puis 120 s de grâce, ni plus ni moins"
+    assert outcome == HealOutcome(status="failed", reason="not_adopted")
+    assert (await m2m_heal.load_state(async_session, "guard-app")).last_error == "not_adopted"
+    assert await _heal_actions(async_session) == [
+        "m2m_heal_started", "sa_secret_regenerated", "m2m_heal_pushed", "m2m_heal_failed",
+    ]
+
+
+async def test_nominal_path_adopts_during_the_restart_grace(
+    async_session, monkeypatch, settings, _impasse_and_fakes,
+):
+    """L'autre issue de la grâce : l'app adopte au cycle suivant son
+    redémarrage — `adopted`, ligne résolue, sans attendre les 120 s."""
+    clock = _impasse_and_fakes
+    settings.m2m_autoheal_restart = True
+    restart, restarts, restarted_at = _restart_once_at(clock)
+    monkeypatch.setattr(m2m_heal, "_restart", restart)
+    mark_adopted = _mark_adopted(async_session, "SA - Guard App")
+
+    async def _sleep_adopt_after_the_restart(delay=0):
+        clock["now"] = clock["now"] + timedelta(seconds=delay)
+        if restarts:   # l'app adopte au premier cycle après son redémarrage
+            await mark_adopted()
+
+    monkeypatch.setattr(m2m_heal, "_sleep", _sleep_adopt_after_the_restart)
+    started_at = clock["now"]
+
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto", now=started_at)
+
+    assert restarted_at == [started_at + timedelta(seconds=ADOPT_TIMEOUT_S)], "un seul redémarrage, au délai"
+    assert outcome == HealOutcome(status="adopted", reason=None)
+    assert await m2m_heal.load_state(async_session, "guard-app") is None, "l'app a adopté : ligne résolue"
+    assert clock["now"] == started_at + timedelta(seconds=ADOPT_TIMEOUT_S) + timedelta(seconds=m2m_heal.ADOPT_POLL_S), \
+        "adoptée dès le cycle qui suit le redémarrage"
+    assert await _heal_actions(async_session) == [
+        "m2m_heal_started", "sa_secret_regenerated", "m2m_heal_pushed", "m2m_heal_adopted",
+    ]
+
+
+# ===== Cadence : horodatages « aware » dans heal_times (§ 6.4 — fix F3) =====
+# `heal_times` est du JSON. Les écritures du Hub y posent des ISO naïfs (UTC) ;
+# une édition manuelle de la base peut y déposer un horodatage « aware » (avec
+# un décalage). La comparaison naïf − aware levait `TypeError` hors de tout
+# garde : la réparation de l'app plantait à chaque tentative, jusqu'au
+# réarmement. La fenêtre de cadence porte sur l'INSTANT : un horodatage aware
+# est converti en UTC naïf à la lecture, jamais dépouillé de son fuseau.
+
+
+def _aware_iso(naive_utc: datetime, hours: int) -> str:
+    """Le même instant que `naive_utc` (UTC naïf), écrit en ISO avec un
+    décalage de `hours` — la forme d'un horodatage aware dans `heal_times`."""
+    return naive_utc.replace(tzinfo=timezone.utc).astimezone(timezone(timedelta(hours=hours))).isoformat()
+
+
+async def test_aware_heal_time_within_the_hour_is_rate_limited(async_session):
+    """Une réparation d'il y a 30 min, écrite avec un décalage : elle compte
+    pour la cadence horaire (1 par heure), sans faire lever `heal_app`."""
+    now = utcnow()
+    await _set_state(async_session, heal_times=json.dumps([_aware_iso(now - timedelta(minutes=30), hours=2)]))
+
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto", now=now)
+    assert outcome == HealOutcome(status="refused", reason="rate_limited")
+
+
+async def test_aware_heal_time_outside_the_hour_is_converted_not_stripped(async_session):
+    """Une réparation d'il y a 90 min (même décalage) est HORS de la fenêtre
+    horaire : la réparation repart. Dépouiller l'horodatage de son fuseau au
+    lieu de le convertir y verrait 30 min dans le FUTUR (90 min − 2 h de
+    décalage) — un instant qui compte : c'est la conversion qui est prouvée."""
+    now = utcnow()
+    await _set_state(async_session, heal_times=json.dumps([_aware_iso(now - timedelta(minutes=90), hours=2)]))
+
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto", now=now)
+    assert outcome.status in {"adopted", "failed"}, "hors de la fenêtre horaire : la réparation est lancée"
+
+
+@pytest.mark.parametrize("raw, want", [
+    ("2026-12-09T09:30:00", 1),             # naïf : dans la fenêtre
+    ("2026-12-09T09:30:00Z", 1),            # aware UTC
+    ("2026-12-09T11:30:00+02:00", 1),       # aware, autre fuseau : même instant
+    ("2026-12-09T10:30:00+02:00", 0),       # il y a 90 min, autre fuseau : hors fenêtre
+    ("2026-12-09T11:00:00+02:00", 0),       # il y a exactement une heure : hors fenêtre
+    ("2026-12-09T12:30:00+02:00", 1),       # dans 30 min (horloge en retard) : compte
+    ("pas une date", 0),                    # illisible : ignoré, jamais une exception
+])
+def test_count_recent_reads_aware_timestamps_as_instants(raw, want):
+    """Fenêtre d'une heure fermée à 10 h 00 UTC : seuls les instants comptent."""
+    assert m2m_heal._count_recent([raw], datetime(2026, 12, 9, 10, 0), 3600) == want
