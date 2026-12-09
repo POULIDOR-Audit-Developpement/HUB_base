@@ -11,6 +11,7 @@ import pytest
 
 import app.workshop_service as ws
 from app.models import WorkshopOperation
+from app.update_engine import EngineUnreachable
 
 
 @pytest.mark.asyncio
@@ -1222,3 +1223,100 @@ async def test_volumes_prefixed_only(monkeypatch):
     assert [c[0][:3] for c in rm_calls] == [["docker", "volume", "rm"]]
     assert [c[0][3] for c in rm_calls] == ["wstest-ws-postgres-data"]
     assert [c[1] for c in rm_calls] == [30]
+
+
+# ── Garde-fou atelier ↔ moteur (livraison 3, tâche 11 — fail-CLOSED) ────────
+
+
+class _FakeEngine:
+    """Client moteur simulé — AUCUN appel réseau : ``list_jobs`` rend des
+    vues scriptées ou lève l'erreur scriptée (patron _FakeProc)."""
+
+    def __init__(self, jobs=None, error=None):
+        self._jobs = jobs if jobs is not None else []
+        self._error = error
+
+    async def list_jobs(self, *, active: bool = False,
+                        compact: bool = True):
+        if self._error is not None:
+            raise self._error
+        return self._jobs
+
+
+def _engine_with(monkeypatch, jobs=None, error=None):
+    """Remplace la résolution du client moteur dans update_jobs_mirror :
+    ``engine_has_active_job`` garde sa VRAIE logique (tri sujet / job Hub /
+    erreur), seule la couche transport est factice."""
+    monkeypatch.setattr("app.update_jobs_mirror.get_engine",
+                        lambda: _FakeEngine(jobs=jobs, error=error))
+
+
+async def test_workshop_refuses_when_engine_job_active_on_app(
+        tmp_path, monkeypatch, async_session):
+    """Un job actif du moteur sur CETTE app → l'opération atelier est
+    refusée avant toute commande (op failed, raison ``engine_job_active``
+    verbalisée dans les logs de l'opération)."""
+    _mk_app(tmp_path, monkeypatch, with_ws=True)
+    op = await _mk_op(async_session)
+    _engine_with(monkeypatch, jobs=[
+        {"id": "20261209-090000-app-wstest-ab12", "kind": "app",
+         "subject": "wstest", "state": "running"}])
+    await ws._run_workshop_operation(op.id, "wstest", "update")
+    failed = await async_session.get(WorkshopOperation, op.id)
+    assert failed.status == "failed"
+    assert "engine_job_active" in failed.logs
+    assert "une mise à jour est en cours" in failed.logs
+
+
+async def test_workshop_refuses_when_hub_job_active(
+        tmp_path, monkeypatch, async_session):
+    """Un job HUB actif touche tout le parc (socle) : l'atelier d'une app
+    quelconque refuse aussi — même raison ``engine_job_active``."""
+    _mk_app(tmp_path, monkeypatch, with_ws=True)
+    op = await _mk_op(async_session)
+    _engine_with(monkeypatch, jobs=[
+        {"id": "20261209-091000-hub-hub-cd34", "kind": "hub",
+         "subject": "hub", "state": "preparing"}])
+    await ws._run_workshop_operation(op.id, "wstest", "update")
+    failed = await async_session.get(WorkshopOperation, op.id)
+    assert failed.status == "failed"
+    assert "engine_job_active" in failed.logs
+
+
+async def test_workshop_refuses_when_engine_unreachable(
+        tmp_path, monkeypatch, async_session):
+    """Fail-CLOSED (décision mainteneur 09/12) : moteur injoignable = état
+    inconnu → refus verbalisé, raison ``engine_unreachable`` et remède
+    ``hubctl-update`` dans le message — jamais un atelier sur un parc dont
+    l'état de mise à jour est inconnu."""
+    _mk_app(tmp_path, monkeypatch, with_ws=True)
+    op = await _mk_op(async_session)
+    _engine_with(monkeypatch,
+                 error=EngineUnreachable("Connection refused"))
+    await ws._run_workshop_operation(op.id, "wstest", "update")
+    failed = await async_session.get(WorkshopOperation, op.id)
+    assert failed.status == "failed"
+    assert "engine_unreachable" in failed.logs
+    assert "hubctl-update" in failed.logs
+
+
+async def test_workshop_allows_when_no_active_job(
+        tmp_path, monkeypatch, async_session):
+    """``engine_has_active_job`` stub (False) → le garde laisse passer :
+    l'opération suit son cours NORMAL au-delà du garde — de vraies (fausses)
+    commandes tournent, et l'échec suivant est celui du subprocess, jamais
+    une raison de garde."""
+    _mk_app(tmp_path, monkeypatch, with_ws=True)
+    op = await _mk_op(async_session)
+
+    async def _no_active_job(slug):
+        return False
+
+    monkeypatch.setattr(ws, "engine_has_active_job", _no_active_job)
+    calls = _install_exec(monkeypatch, [(1, b"boom")])
+    await ws._run_workshop_operation(op.id, "wstest", "update")
+    failed = await async_session.get(WorkshopOperation, op.id)
+    assert failed.status == "failed"
+    assert calls, "le garde doit laisser passer l'opération"
+    assert "engine_job_active" not in failed.logs
+    assert "engine_unreachable" not in failed.logs

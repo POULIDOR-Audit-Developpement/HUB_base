@@ -298,6 +298,23 @@ def _stop_session_cleanup_task():
     force_stop_cleanup_task()
 
 
+@pytest.fixture(autouse=True)
+def _quiet_update_engine(monkeypatch):
+    """Le moteur de mise à jour n'est JAMAIS appelé pour de vrai en test :
+    ``update_jobs_mirror.get_engine`` rend un client fictif sans job actif
+    (garde-fou atelier ↔ moteur, livraison 3 tâche 11 ; boucle miroir).
+    Les tests qui scriptent des jobs surchargent eux-mêmes
+    ``app.update_jobs_mirror.get_engine`` (pattern _FakeEngine de
+    test_workshop_service)."""
+    from app import update_jobs_mirror as _mirror
+
+    class _QuietEngine:
+        async def list_jobs(self, *, active=False, compact=True):
+            return []
+
+    monkeypatch.setattr(_mirror, "get_engine", lambda: _QuietEngine())
+
+
 @pytest.fixture(scope="function")
 async def client(async_engine, async_session) -> AsyncGenerator[AsyncClient, None]:
     """Client HTTP de test avec base de données en mémoire"""

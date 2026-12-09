@@ -33,6 +33,12 @@ dans le miroir, que l'UI relit sans jamais parler au moteur elle-même
   tant qu'une ligne du miroir est non terminal (suivi d'une bascule),
   distendu (`update_engine_poll_idle_s`) sinon (découverte d'un job CLI).
 
+- `engine_has_active_job` : lecture DIRECTE du moteur (`list_jobs(active=True)`)
+  pour les garde-fous — vrai si un job actif porte le sujet OU `kind == "hub"`
+  (un job Hub touche tout le parc) ; moteur hors contrat → `EngineStateUnknown`
+  (fail-CLOSED, décision du mainteneur du 09/12 : le demandeur REFUSE, il ne
+  devine jamais l'état).
+
 Aucune ligne du miroir n'est jamais effacée : l'historique des jobs reste
 consultable après coupure, et la reprise après redémarrage du Hub (lignes
 actives en base, verdict rendu pendant l'indisponibilité) se conclut au
@@ -186,6 +192,40 @@ def poll_delay(has_active: bool, settings) -> float:
     `update_engine_poll_idle_s` (simple découverte d'un job CLI)."""
     return (settings.update_engine_poll_active_s if has_active
             else settings.update_engine_poll_idle_s)
+
+
+class EngineStateUnknown(Exception):
+    """L'état du moteur est inconnu (injoignable, jeton absent, réponse hors
+    contrat) : le demandeur d'un garde-fou fail-CLOSED doit REFUSER — jamais
+    deviner ni continuer sur une supposition."""
+
+
+async def engine_has_active_job(subject: str) -> bool:
+    """Un job actif du moteur touche-t-il ce sujet ? (livraison 3, tâche 11.)
+
+    Lecture DIRECTE du moteur (`list_jobs(active=True)`) — pas le miroir,
+    qui peut être en retard d'un poll : la décision d'un atelier vaut l'état
+    FRAIS du démon. Vrai si un job actif porte ``subject == subject`` OU
+    ``kind == "hub"`` (un job Hub — mise à jour du socle — touche tout le
+    parc, ateliers comprises).
+
+    Moteur hors contrat (``EngineUnreachable`` OU ``EngineError`` : démon
+    arrêté, jeton absent, timeout, réponse illisible) → ``EngineStateUnknown``
+    : fail-CLOSED, décision du mainteneur du 09/12 — l'opération d'atelier
+    est REFUSÉE plutôt que démarrée sur un parc dont l'état de mise à jour
+    est inconnu. L'inverse (un job refusé parce qu'un atelier est actif)
+    reste garanti par le moteur lui-même.
+    """
+    try:
+        jobs = await get_engine().list_jobs(active=True)
+    except (EngineUnreachable, EngineError) as e:
+        raise EngineStateUnknown(str(e)) from e
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        if job.get("kind") == "hub" or job.get("subject") == subject:
+            return True
+    return False
 
 
 async def _has_active_job(db: AsyncSession) -> bool:

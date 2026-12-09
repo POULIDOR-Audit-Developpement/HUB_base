@@ -36,6 +36,7 @@ from app.host_commands import (
 )
 from app.github_client import normalize_github_url
 from app.models import WorkshopOperation
+from app.update_jobs_mirror import EngineStateUnknown, engine_has_active_job
 
 logger = logging.getLogger("hub.workshop")
 
@@ -610,6 +611,36 @@ def cancel_all_workshop_operations() -> None:
     _workshop_tasks.clear()
 
 
+async def _ensure_engine_quiet(slug: str) -> None:
+    """Garde-fou atelier ↔ moteur (livraison 3, tâche 11) — fail-CLOSED,
+    décision du mainteneur du 09/12 : une opération atelier ne démarre JAMAIS
+    sur un parc dont l'état de mise à jour est inconnu.
+
+    - un job actif du moteur sur CE sujet, ou un job Hub actif (il touche
+      tout le parc) → ``engine_job_active`` ;
+    - moteur injoignable ou réponse hors contrat (démon arrêté, jeton
+      absent, timeout) → ``engine_unreachable`` : l'état est INCONNU, le
+      refus est la seule conduite sûre.
+
+    Lève ``ValueError`` verbalisée (raison en tête, conduite à tenir) — le
+    même sort que tout refus métier d'opération : ``_run_workshop_operation``
+    la journalise dans l'opération (statut failed, ❌ message). L'inverse
+    (un job refusé parce que l'atelier est actif) reste garanti par le
+    moteur lui-même.
+    """
+    try:
+        blocked = await engine_has_active_job(slug)
+    except EngineStateUnknown as e:
+        raise ValueError(
+            f"engine_unreachable : service de mise à jour injoignable "
+            f"({e}) — démarrez `hubctl-update` (systemctl start "
+            "hubctl-update) puis réessayez") from e
+    if blocked:
+        raise ValueError(
+            "engine_job_active : une mise à jour est en cours sur cette app "
+            "(moteur) — attends le verdict ou annule")
+
+
 async def start_workshop_operation(slug: str, operation: str,
                                    triggered_by: str | None,
                                    ref: str | None = None) -> int:
@@ -657,6 +688,11 @@ async def _run_workshop_operation(op_id: int, slug: str, operation: str,
         try:
             if handler is None:
                 raise RuntimeError(f"Opération inconnue : {operation}")
+            # Garde-fou atelier ↔ moteur, UN seul point d'appel pour TOUTES
+            # les opérations mutantes du dispatch (create, update, ship,
+            # remove, recreate : toutes démarrent/arrêtent/reconstruisent
+            # des conteneurs du périmètre de l'app cible).
+            await _ensure_engine_quiet(slug)
             if operation in ("create", "update"):
                 await handler(op_id, slug, ref)
             else:
