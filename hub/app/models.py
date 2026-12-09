@@ -1190,7 +1190,7 @@ class UpdateJob(Base):
 
     __tablename__ = "update_jobs"
 
-    id = Column(String(64), primary_key=True)
+    id = Column(String(80), primary_key=True)  # identifiant du moteur, 75 caractères au plus (22 + kind + slug de 50)
     kind = Column(String(10), nullable=False)  # app|hub
     subject = Column(String(100), index=True, nullable=False)  # slug de l'app, « hub » pour le Hub
     state = Column(String(24), index=True, nullable=False)  # cf. TERMINAL_STATES / ACTIVE_STATES

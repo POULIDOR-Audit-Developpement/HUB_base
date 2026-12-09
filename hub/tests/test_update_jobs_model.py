@@ -56,7 +56,7 @@ POSTGRESQL = postgresql.dialect()
 # Jeux de colonnes figés par le plan (les tâches 5 à 9 les écrivent et les
 # lisent) : (nom, type, taille, nullable), dans l'ordre du modèle.
 UPDATE_JOB_COLUMNS = [
-    ("id", "VARCHAR", 64, False),             # identifiant du moteur
+    ("id", "VARCHAR", 80, False),             # identifiant du moteur, 75 caractères au plus
     ("kind", "VARCHAR", 10, False),           # app | hub
     ("subject", "VARCHAR", 100, False),       # slug de l'app, « hub » pour le Hub
     ("state", "VARCHAR", 24, False),          # cf. TERMINAL_STATES / ACTIVE_STATES
@@ -235,6 +235,37 @@ async def test_update_job_minimal_row_defaults(async_session):
     assert row.switch_started is False
     optional = [name for name in JOB_VALUES if name not in ("id", "kind", "subject", "state", "switch_started")]
     assert [name for name in optional if getattr(row, name) is not None] == []
+
+
+# L'identifiant du moteur (`engine_journal.new_job_id` :
+# `AAAAMMJJ-HHMMSS-<kind>-<sujet>-<4 hex>`) fait 22 + longueur du kind +
+# longueur du sujet : jusqu'à 75 caractères (kind « app », slug de 50, la
+# taille de `Application.slug`). Une colonne de 64 refusait tout slug de plus
+# de 39 caractères.
+FULL_LENGTH_SLUGS = [42, 50]  # 42 : identifiant de 67 (débordait 64) ; 50 : 75, le maximum
+
+
+@pytest.mark.parametrize("slug_length", FULL_LENGTH_SLUGS)
+@pytest.mark.asyncio
+async def test_update_job_id_round_trips_at_full_engine_length(async_session, slug_length):
+    """Un identifiant de job au format réel du moteur, de 67 puis 75 caractères,
+    fait l'aller-retour sans troncature — et la colonne le couvre."""
+    slug = ("exemple-app-avec-un-slug-de-" + "x" * slug_length)[:slug_length]
+    job_id = f"20261209-073000-app-{slug}-1a2b"
+    assert len(job_id) == 22 + len("app") + slug_length
+
+    async_session.add(UpdateJob(id=job_id, kind="app", subject=slug, state="queued"))
+    await async_session.commit()
+    async_session.expunge_all()
+
+    row = await async_session.get(UpdateJob, job_id)
+    assert row.id == job_id
+
+    # SQLite (la suite) ne contrôle pas la taille d'un VARCHAR ; PostgreSQL,
+    # lui, refuse sans tronquer. La largeur déclarée doit donc couvrir
+    # l'identifiant le plus long. Celle de la migration 074 est comparée à
+    # celle du modèle par test_migration_074_declares_the_model_table.
+    assert UpdateJob.__table__.c.id.type.length >= 22 + len("app") + 50
 
 
 # ===== Identité d'une app =====

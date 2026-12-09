@@ -6,8 +6,10 @@
 -- hub-api devient client du moteur (hubctl-update.service) : la source de
 -- vérité d'un job reste le journal de l'hôte, cette table n'en est que le
 -- miroir, alimenté par la tâche de fond de synchronisation et lue par l'UI.
--- Identifiant = celui du moteur. Pas de FK : le sujet d'un job est un slug
--- d'app ou « hub », cohérent avec app_deployments.
+-- Identifiant = celui du moteur (AAAAMMJJ-HHMMSS-<kind>-<sujet>-<4 hex>),
+-- 75 caractères au plus (22 + kind + slug de 50) : colonne de 80.
+-- Pas de FK : le sujet d'un job est un slug d'app ou « hub », cohérent avec
+-- app_deployments.
 -- La table app_deployments n'est PAS touchée ici — des routes la lisent
 -- encore. Son historique est migré puis la table retirée par la migration 076.
 -- Idempotent : une installation neuve matérialise déjà cette table via create_all
@@ -15,7 +17,7 @@
 -- Aucun point-virgule dans les commentaires (le runner découpe le SQL dessus)
 
 CREATE TABLE IF NOT EXISTS update_jobs (
-    id             VARCHAR(64) PRIMARY KEY,
+    id             VARCHAR(80) PRIMARY KEY,
     kind           VARCHAR(10) NOT NULL,
     subject        VARCHAR(100) NOT NULL,
     state          VARCHAR(24) NOT NULL,
