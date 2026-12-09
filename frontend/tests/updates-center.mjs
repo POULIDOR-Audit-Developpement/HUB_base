@@ -202,6 +202,23 @@ const golfRows = t.appUpdateRows(
     [fiche({ slug: 'golf', name: 'Golf', version: '0.5.0' })], jobs, {}, {});
 assert.equal(golfRows[0].currentVersion, '1.0.0', 'verdict to_version du miroir prime sur la fiche');
 
+// Deux jobs réussis pour le même sujet : la liste miroir est triée du plus
+// récent au plus ancien — la version courante est celle du job réussi LE
+// PLUS RÉCENT (le plus ancien est périmé après plusieurs mises à jour).
+const twoSucceeded = t.appUpdateRows(
+    [fiche({ slug: 'golf', name: 'Golf', version: '0.5.0' })],
+    [
+        { id: 'j-recent', kind: 'app', subject: 'golf', state: 'succeeded',
+          terminal: true, mode: 'update',
+          verdict: { reason: 'updated', from_version: '1.0.0', to_version: '2.0.0' } },
+        { id: 'j-ancien', kind: 'app', subject: 'golf', state: 'succeeded',
+          terminal: true, mode: 'update',
+          verdict: { reason: 'updated', from_version: '0.5.0', to_version: '1.0.0' } },
+    ], {}, {});
+assert.equal(twoSucceeded[0].currentVersion, '2.0.0',
+    'deux jobs réussis : le plus RÉCENT de la fenêtre miroir fait foi (jamais le plus ancien)');
+assert.equal(twoSucceeded[0].canRollback, false);
+
 // Entrées dégénérées : rien ne casse.
 assert.deepEqual(t.appUpdateRows([], [], {}, {}), []);
 assert.deepEqual(t.appUpdateRows(null, null, null, null), []);

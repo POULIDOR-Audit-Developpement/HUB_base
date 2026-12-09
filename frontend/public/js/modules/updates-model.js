@@ -265,10 +265,15 @@ function appUpdateRows(apps, jobs, checks, rollback) {
         if (app.approval_status === 'pending' || app.approval_status === 'rejected') return;
         const mine = jobList.filter(function (j) { return j && j.subject === app.slug; });
         const activeJob = mine.find(function (j) { return !j.terminal; }) || null;
+        // La liste miroir est triée du PLUS RÉCENT au plus ancien
+        // (ORDER BY created_at DESC, id DESC — routes/updates.py) : le
+        // job réussi qui fait foi pour la version courante est donc le
+        // PREMIER de la fenêtre, jamais le dernier (le plus ancien —
+        // périmé dès la 2ᵉ mise à jour réussie du sujet).
         const succeeded = mine.filter(function (j) {
             return j && j.terminal && j.state === 'succeeded';
         });
-        const lastSucceeded = succeeded.length ? succeeded[succeeded.length - 1] : null;
+        const lastSucceeded = succeeded.length ? succeeded[0] : null;
         const verdict = (lastSucceeded && lastSucceeded.verdict
             && typeof lastSucceeded.verdict === 'object') ? lastSucceeded.verdict : null;
         const currentVersion = (verdict && verdict.to_version)
