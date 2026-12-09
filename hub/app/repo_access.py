@@ -15,7 +15,7 @@ from dataclasses import dataclass
 import httpx
 
 from app.config import get_settings
-from app.deploy_service import _git_auth_args
+from app.host_commands import git_auth_args as _git_auth_args
 from app.github_client import normalize_github_url, parse_github_url
 
 logger = logging.getLogger(__name__)

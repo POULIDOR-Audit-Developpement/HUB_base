@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_instance_id, get_server_ip, get_settings
 from app.database import get_db
-from app.deploy_service import _run_cmd
+from app.host_commands import run_cmd as _run_cmd
 from app.host_validation import validate_host
 from app.models import AppSetting, User
 from app.auth import get_current_admin

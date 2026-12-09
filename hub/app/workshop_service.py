@@ -25,14 +25,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session_maker
-from app.deploy_service import (
+from app.host_commands import (
     DeployTimeout,
-    _git_auth_args,
-    _get_github_token,
-    _run_cmd,
-    _wait_healthy,
     apply_env_values,
     get_apps_dir,
+    get_github_token as _get_github_token,
+    git_auth_args as _git_auth_args,
+    run_cmd as _run_cmd,
+    wait_healthy as _wait_healthy,
 )
 from app.github_client import normalize_github_url
 from app.models import WorkshopOperation
