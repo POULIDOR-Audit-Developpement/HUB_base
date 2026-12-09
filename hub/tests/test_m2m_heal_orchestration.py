@@ -617,6 +617,83 @@ async def test_resumed_adoption_wait_concludes_not_adopted_when_the_container_is
     ), "le motif du redémarrage non tenté est journalisé"
 
 
+# ===== Redémarrage du chemin NOMINAL (§ 6.3.5, premier passage) =====
+# La reprise d'attente a son redémarrage (ci-dessus) ; le premier passage, lui,
+# n'était jamais testé le réglage ouvert. Même contrat : au délai, UN seul
+# redémarrage, puis 120 s de grâce — qui ont deux issues.
+
+ADOPT_TIMEOUT_S = 420   # § 6.3.4 : délai maximal de 7 minutes
+
+
+def _restart_once_at(clock) -> tuple:
+    """`_restart_once`, en notant l'instant de chaque appel sur l'horloge factice."""
+    restart, restarts = _restart_once()
+    restarted_at: list = []
+
+    async def _restart_dated(container):
+        restarted_at.append(clock["now"])
+        await restart(container)
+
+    return _restart_dated, restarts, restarted_at
+
+
+async def test_nominal_path_restarts_once_at_deadline_when_enabled(
+    async_session, monkeypatch, settings, _impasse_and_fakes,
+):
+    """§ 6.3.5, premier passage, réglage ouvert : l'app n'adopte pas pendant
+    le délai — son conteneur est redémarré EXACTEMENT une fois, au délai, puis
+    on attend 120 s de plus. Sans adoption durant la grâce : `not_adopted` à
+    son issue, ni avant ni après."""
+    clock = _impasse_and_fakes
+    settings.m2m_autoheal_restart = True
+    restart, restarts, restarted_at = _restart_once_at(clock)
+    monkeypatch.setattr(m2m_heal, "_restart", restart)
+    started_at = clock["now"]
+
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto", now=started_at)
+
+    assert restarted_at == [started_at + timedelta(seconds=ADOPT_TIMEOUT_S)], "un seul redémarrage, au délai"
+    assert restarts[0].name == "guard-app-api"
+    assert clock["now"] == started_at + timedelta(seconds=ADOPT_TIMEOUT_S + RESTART_GRACE_S), \
+        "puis 120 s de grâce, ni plus ni moins"
+    assert outcome == HealOutcome(status="failed", reason="not_adopted")
+    assert (await m2m_heal.load_state(async_session, "guard-app")).last_error == "not_adopted"
+    assert await _heal_actions(async_session) == [
+        "m2m_heal_started", "sa_secret_regenerated", "m2m_heal_pushed", "m2m_heal_failed",
+    ]
+
+
+async def test_nominal_path_adopts_during_the_restart_grace(
+    async_session, monkeypatch, settings, _impasse_and_fakes,
+):
+    """L'autre issue de la grâce : l'app adopte au cycle suivant son
+    redémarrage — `adopted`, ligne résolue, sans attendre les 120 s."""
+    clock = _impasse_and_fakes
+    settings.m2m_autoheal_restart = True
+    restart, restarts, restarted_at = _restart_once_at(clock)
+    monkeypatch.setattr(m2m_heal, "_restart", restart)
+    mark_adopted = _mark_adopted(async_session, "SA - Guard App")
+
+    async def _sleep_adopt_after_the_restart(delay=0):
+        clock["now"] = clock["now"] + timedelta(seconds=delay)
+        if restarts:   # l'app adopte au premier cycle après son redémarrage
+            await mark_adopted()
+
+    monkeypatch.setattr(m2m_heal, "_sleep", _sleep_adopt_after_the_restart)
+    started_at = clock["now"]
+
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto", now=started_at)
+
+    assert restarted_at == [started_at + timedelta(seconds=ADOPT_TIMEOUT_S)], "un seul redémarrage, au délai"
+    assert outcome == HealOutcome(status="adopted", reason=None)
+    assert await m2m_heal.load_state(async_session, "guard-app") is None, "l'app a adopté : ligne résolue"
+    assert clock["now"] == started_at + timedelta(seconds=ADOPT_TIMEOUT_S) + timedelta(seconds=m2m_heal.ADOPT_POLL_S), \
+        "adoptée dès le cycle qui suit le redémarrage"
+    assert await _heal_actions(async_session) == [
+        "m2m_heal_started", "sa_secret_regenerated", "m2m_heal_pushed", "m2m_heal_adopted",
+    ]
+
+
 # ===== Cadence : horodatages « aware » dans heal_times (§ 6.4 — fix F3) =====
 # `heal_times` est du JSON. Les écritures du Hub y posent des ISO naïfs (UTC) ;
 # une édition manuelle de la base peut y déposer un horodatage « aware » (avec
