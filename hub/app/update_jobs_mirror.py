@@ -19,7 +19,12 @@ dans le miroir, que l'UI relit sans jamais parler au moteur elle-même
   première vue dans un état autre que `queued` (le travail a commencé),
   `finished_at` vaut `updated_at` à la vue qui fait passer l'état en
   terminal — ces deux colonnes ne sont JAMAIS écrasées une fois posées
-  (cf. `_apply_view`), pour survivre à un ordre de vues incohérent.
+  (cf. `_apply_view`), pour survivre à un ordre de vues incohérent. Les
+  retours manuels (`kind="rollback"`, livraison 4) sont miroirés comme les
+  autres : `subject` reste le composant, leur `plan` — le manifeste du
+  point de restauration — est stocké tel quel, et un rollback n'altère
+  jamais `last_deployment` (le filtre `kind == "app"` de
+  routes/apps.py le tient hors du champ).
 - `sync_once` : un passage — upsert de chaque vue ; première vue d'un job
   inconnu → ligne `origin="cli"` (soumis hors UI : hubctl direct), la ligne
   d'un job soumis via le proxy (`origin="ui"`, tâche 7) garde son origine ;
@@ -94,8 +99,16 @@ def job_from_view(view: dict) -> dict:
     pur — n'écrit rien, ne décide pas des colonnes préservées (cf.
     `_apply_view`).
 
+    `kind` et `subject` sont repris tels quels : un retour manuel
+    (`kind="rollback"`, livraison 4) est miroiré comme les autres —
+    `subject` reste le composant, et son `plan`, le manifeste du point de
+    restauration rendu par le moteur, est stocké tel quel.
+
     `mode` est le `request.mode` du job (update|install) ; `plan`, `verdict`,
-    `versions`, `timings` sont repris tels quels (JSON du moteur). Vue
+    `versions`, `timings` sont repris tels quels (JSON du moteur). La
+    demande stockée d'un rollback d'app porte EN PLUS l'identité de
+    l'origine (ajoutée par le démon) : `request` est lu sans JAMAIS
+    asserter sa forme — `mode` absent de la vue → colonne vide. Vue
     malformée (`id` ou `state` absent) : les colonnes obligatoires ressortent
     vides — `sync_once` ignore la vue AVANT insertion (warning + tour intact),
     jamais une ligne à état vide dans le miroir.

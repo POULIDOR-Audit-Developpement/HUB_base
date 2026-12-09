@@ -22,10 +22,15 @@ jamais parler au moteur :
   attrapées — la notification ne casse jamais le miroir ;
 - restore_point / rollback_tags rendus par le moteur : miroirés (le retour
   manuel, tâche 3, les lit) ;
+- jobs `kind=rollback` (retour manuel, tâche 1) : miroirés COMME LES
+  AUTRES — subject = le composant, plan = le manifeste du point de
+  restauration stocké tel quel, origin/triggered_by jamais écrasés, request
+  lu sans en asserter la forme ; un rollback n'altère jamais
+  `last_deployment` (routes/apps.py filtre kind="app") ;
 - moteur injoignable ou hors contrat (EngineUnreachable / EngineError) →
   état inconnu : aucune ligne modifiée, {"unreachable": True}.
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import httpx
 import respx
@@ -46,6 +51,19 @@ ENGINE_HOST = "http://test-engine:8778"
 TOKEN = "token-secret-123"
 
 JOB_ID = "20261209-073000-app-exemple-app-ab12"
+
+# Un retour manuel (livraison 4, tâche 3) : le job kind="rollback" soumis
+# pour le sujet, avec le job d'origine en `restore_of`.
+ROLLBACK_ID = "20261209-100000-rollback-exemple-app-rb01"
+
+# Le manifeste du point de restauration : le `plan` rendu par le moteur
+# pour un retour manuel (le contenu du manifest.json du point conservé).
+MANIFEST = {
+    "job": JOB_ID,
+    "subject": "exemple-app",
+    "version": "1.1.0",
+    "images": ["exemple-app:1.0.0", "exemple-app:rollback-ab12"],
+}
 
 # Horodatages : à gauche l'ISO *aware* que le moteur écrit, à droite
 # l'équivalent naïf UTC attendu dans le miroir (l'horloge du Hub).
@@ -85,6 +103,23 @@ def _view(**overrides) -> dict:
 
 def _mock_jobs(mock, views: list[dict]):
     return mock.get(f"{ENGINE_HOST}/jobs").respond(200, json={"jobs": views})
+
+
+def _rollback_view(**overrides) -> dict:
+    """La vue compacte d'un retour manuel de « exemple-app » (tâche 1) :
+    `subject` reste le composant ; la demande stockée porte EN PLUS
+    l'identité de l'origine (ajoutée par le démon) — sa forme exacte n'est
+    JAMAIS assumée par le miroir, ici sans `mode`."""
+    view = _view(
+        id=ROLLBACK_ID, kind="rollback", subject="exemple-app",
+        state="running", step="rollback",
+        request={"restore_of": JOB_ID,
+                 "origin": {"compose_project": "exemple-app"}},
+        plan=MANIFEST,
+        versions={"from": "1.1.0", "to": "1.0.0"},
+    )
+    view.update(overrides)
+    return view
 
 
 async def _audits(async_session) -> list:
@@ -411,6 +446,119 @@ async def test_mirror_resumes_after_restart_and_audits_verdict(async_session):
     audits = await _audits(async_session)
     assert len(audits) == 1
     assert audits[0].details == "app succeeded bascule réussie"
+
+
+async def test_rollback_job_mirrored(async_session):
+    """Un job kind="rollback" (retour manuel, tâche 1) est miroiré COMME
+    LES AUTRES — aucune distinction : `subject` reste le composant, le
+    `plan` (le manifeste du point de restauration rendu par le moteur) est
+    stocké tel quel, `origin`/`triggered_by` posés à la soumission (202 du
+    proxy, tâche 3) ne sont jamais écrasés, et l'audit et la notification
+    de verdict suivent le chemin commun. La demande d'un rollback d'app
+    porte en plus l'identité de l'origine (ajoutée par le démon) : la vue
+    est lue sans JAMAIS asserter la forme de `request` — `mode` absent →
+    colonne vide, rien n'est inventé."""
+    await _admin(async_session, "admin")
+    # Le 202 de POST /apps/{slug}/rollback a déjà posé la ligne miroir.
+    async_session.add(UpdateJob(
+        id=ROLLBACK_ID, kind="rollback", subject="exemple-app",
+        state="queued", origin="ui", triggered_by="admin"))
+    await async_session.commit()
+
+    with respx.mock(assert_all_called=False) as mock:
+        route = _mock_jobs(mock, [_rollback_view()])
+        result = await sync_once(_client(), async_session)
+    assert route.calls.last.request.url.params["compact"] == "1"
+    assert result == {"upserted": 1, "finished": []}
+    row = await async_session.get(UpdateJob, ROLLBACK_ID)
+    assert row.kind == "rollback"
+    assert row.subject == "exemple-app"  # le composant, conservé tel quel
+    assert row.plan == MANIFEST          # le manifeste, stocké tel quel
+    assert row.origin == "ui"            # jamais écrasé par le miroir
+    assert row.triggered_by == "admin"
+    assert row.mode is None              # request lu sans en asserter la forme
+    assert row.versions == {"from": "1.1.0", "to": "1.0.0"}
+    assert row.started_at == T1          # déductions communes (vue ≠ queued)
+
+    # Verdict du chemin manuel (tâche 1) : les états terminaux existants.
+    final = _rollback_view(
+        state="rolled_back", step=None,
+        verdict={"reason": "rolled_back",
+                 "detail": "retour manuel depuis la mise à jour " + JOB_ID,
+                 "from_version": "1.1.0", "to_version": "1.0.0"},
+        restore_point=f"/var/lib/hubctl/restore/{JOB_ID}/manifest.json",
+        rollback_tags=["exemple-app:1.0.0", "exemple-app:rollback-ab12"],
+        updated_at=ISO_T2,
+    )
+    with respx.mock(assert_all_called=False) as mock:
+        _mock_jobs(mock, [final])
+        result = await sync_once(_client(), async_session)
+    assert result == {"upserted": 1, "finished": [ROLLBACK_ID]}
+    row = await async_session.get(UpdateJob, ROLLBACK_ID)
+    assert row.state == "rolled_back"
+    assert row.restore_point.endswith("manifest.json")
+    assert row.rollback_tags == ["exemple-app:1.0.0", "exemple-app:rollback-ab12"]
+    assert row.finished_at == T2
+
+    # Le chemin commun : l'audit une fois, la notification « comme les
+    # autres » (rolled_back → warning, la vue des applications en lien).
+    audits = await _audits(async_session)
+    assert len(audits) == 1
+    assert audits[0].target == "exemple-app"
+    # Format commun <kind> <state> <reason> : kind="rollback" et
+    # state=reason="rolled_back" — redondant à lire, jamais spécialisé.
+    assert audits[0].details == "rollback rolled_back rolled_back"
+    msgs = await _messages(async_session)
+    assert len(msgs) == 1
+    assert msgs[0].priority == "warning"
+    assert "Retour arrière" in msgs[0].title
+    assert msgs[0].action_url == "/admin-apps"
+
+
+async def test_rollback_does_not_alter_last_deployment(async_session):
+    """Un retour manuel (kind="rollback") est HORS `last_deployment` :
+    `_load_last_deployments` (routes/apps.py) ne retient que le dernier job
+    kind="app" TERMINAL du sujet — le champ reflète la dernière MISE À
+    JOUR, jamais un rollback (contrat front inchangé). Le filtre `kind`
+    est le garant : les mêmes lignes soumises kind="app" DEVIENDRAIENT le
+    dernier déploiement affiché « failed » — le test épingle le filtre
+    lui-même."""
+    from app.routes.apps import _load_last_deployments
+
+    base = datetime(2026, 12, 9, 8, 0, 0)
+
+    async def _job(subject, kind, state, offset, jid):
+        async_session.add(UpdateJob(
+            id=jid, kind=kind, subject=subject, state=state,
+            created_at=base + offset, updated_at=base + offset,
+            finished_at=base + offset))
+
+    # appf : mise à jour réussie (08h) puis retour manuel réussi (09h,
+    # PLUS RÉCENT — état rolled_back du chemin manuel, tâche 1) : le
+    # dernier déploiement reste la mise à jour réussie.
+    await _job("appf", "app", "succeeded", timedelta(0),
+               "20261209-080000-app-appf-af01")
+    await _job("appf", "rollback", "rolled_back", timedelta(hours=1),
+               "20261209-090000-rollback-appf-af02")
+    # apph : retour manuel EN ÉCHEC (rollback_failed) — hors filtre aussi.
+    await _job("apph", "app", "succeeded", timedelta(0),
+               "20261209-080000-app-apph-ah01")
+    await _job("apph", "rollback", "rollback_failed", timedelta(hours=1),
+               "20261209-090000-rollback-apph-ah02")
+    # appg : les MÊMES lignes qu'appf, le retour soumis kind="app" — il
+    # DEVIENDRAIT le dernier déploiement affiché « failed » : seul le
+    # filtre `kind` tient le rollback hors du champ.
+    await _job("appg", "app", "succeeded", timedelta(0),
+               "20261209-080000-app-appg-ag01")
+    await _job("appg", "app", "rolled_back", timedelta(hours=1),
+               "20261209-090000-app-appg-ag02")
+    await async_session.commit()
+
+    last = await _load_last_deployments(async_session)
+    assert last["appf"] == {"status": "success", "finished_at": base}
+    assert last["apph"] == {"status": "success", "finished_at": base}
+    assert last["appg"] == {"status": "failed",
+                            "finished_at": base + timedelta(hours=1)}
 
 
 # ── Notifications de verdict (livraison 4, tâche 2) ─────────────────────────
