@@ -222,9 +222,40 @@ async def test_resume_pushes_without_second_rotation(async_session, monkeypatch)
     assert len(rotations) == 1
 
 
+async def test_failed_restart_reason_reaches_audit_and_sse(async_session, monkeypatch,
+                                                           settings):
+    """Motif « redémarrage impossible » (fix mineurs 09/12) : quand la relance
+    échoue (exception du point d'injection `_restart`), la CAUSE figure dans
+    les `details` de l'audit `m2m_heal_failed` et dans le payload SSE — la
+    raison `not_adopted` reste le code stable de `last_error`."""
+    from app.routes import events as events_module
+
+    settings.m2m_autoheal_restart = True
+    monkeypatch.setattr(
+        m2m_heal, "_restart",
+        AsyncMock(side_effect=RuntimeError("démon Docker muet")))
+
+    outcome = await m2m_heal.heal_app("guard-app", trigger="auto")
+    assert outcome == HealOutcome(status="failed", reason="not_adopted")
+
+    failed = (await async_session.execute(select(AuditLog).where(
+        AuditLog.action == "m2m_heal_failed"))).scalars().all()
+    assert len(failed) == 1
+    assert "relance impossible" in (failed[0].details or ""), \
+        "la cause de relance échouée figure dans les détails de l'audit"
+    assert "RuntimeError" in failed[0].details
+
+    payloads = [call.args[1] for call in events_module.send_to_admins.call_args_list]
+    failure = [p for p in payloads if p.get("status") == "failed"]
+    assert failure and failure[0]["reason"] == "not_adopted"
+    assert "RuntimeError" in failure[0]["detail"], \
+        "la cause de relance échouée figure dans le payload SSE"
+
+    state = await m2m_heal.load_state(async_session, "guard-app")
+    assert state.last_error == "not_adopted"     # le code stable, colonne 64
+
+
 async def test_not_adopted_counts_and_alerts(async_session, monkeypatch, settings):
-    # `settings` ajouté à la signature : le corps du brief y fait référence
-    # (correctif mécanique — cf. rapport T4, même classe).
     settings.m2m_autoheal_restart = False
     outcome = await m2m_heal.heal_app("guard-app", trigger="auto")
     assert outcome == HealOutcome(status="failed", reason="not_adopted")
