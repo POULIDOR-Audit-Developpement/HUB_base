@@ -5,6 +5,27 @@
 
 ---
 
+## [3.125.1] - 9 décembre 2026
+
+### 🔧 Consolidation de la réparation M2M (livraison 3)
+
+- Sur la **reprise** d'une attente d'adoption (redémarrage du Hub pendant
+  l'attente), le conteneur est maintenant re-localisé et redémarré au délai
+  quand `M2M_AUTOHEAL_RESTART=true`, comme sur le chemin nominal ; conclusion
+  `not_adopted` si le conteneur est introuvable.
+- La cadence de réparation lit un horodatage *aware* dans `heal_times` sans
+  lever (normalisation UTC).
+- Tests : cadence et délai épinglés par la fixture (indépendants des variables
+  d'environnement du poste), redémarrage nominal et sur reprise prouvés
+  « une seule fois » (un second redémarrage échoue nettement), chemins
+  `exit 3 ⇒ push_error` et refus d'un jeton non-admin sur le réarmement couverts.
+
+| Fonctionnalité | Description |
+|----------------|-------------|
+| **À compléter** | Décrivez les changements de cette version |
+
+---
+
 ## [3.125.0] - 9 décembre 2026
 
 ### ⚡ Réparation automatique des identifiants M2M orphelins (livraison 3)
