@@ -130,4 +130,4 @@ async def update_setting(
     except ImportError:
         pass
 
-    return {"key": setting.key, "value": setting.value}
+    return {"key": setting.key, "value": None if is_secret else setting.value}

@@ -12,8 +12,9 @@ Couvre :
 - PUT non-admin → 403
 - PUT chaîne quelconque acceptée (booléens normalisés, strings tels quels)
 - PUT avec valeur numérique → 400
-- PUT d'une clé sensible (token, secret, password…) : valeur jamais journalisée
-  ni diffusée par SSE ; les clés ordinaires gardent le comportement d'origine
+- PUT d'une clé sensible (token, secret, password…) : valeur jamais journalisée,
+  diffusée par SSE ni échoïdée dans la réponse ; les clés ordinaires gardent le
+  comportement d'origine
 """
 
 import logging
@@ -274,8 +275,8 @@ class TestUpdateSetting:
             headers=get_auth_header(admin_token),
         )
         assert resp.status_code == 200
-        assert resp.json()["key"] == "github_token"
-        assert resp.json()["value"] == "ghp_testTokenXYZ"
+        assert resp.json() == {"key": "github_token", "value": None}
+        assert "ghp_testTokenXYZ" not in resp.text
 
     async def test_update_with_numeric_value_rejected(
         self,
@@ -376,6 +377,36 @@ class TestUpdateSettingSecretValue:
         event_type, data = broadcasts[0]
         assert event_type == "settings_updated"
         assert data == {"key": "github_token"}
+
+    async def test_update_secret_setting_response_redacted(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+        async_session: AsyncSession,
+    ):
+        """Un réglage secret (fragments L31-33 : token/secret/password/private_key/
+        api_key/credential/passphrase) n'est jamais échoïdé dans la réponse du PUT ;
+        une clé ordinaire (account_requests_enabled) garde son écho en clair."""
+        # Clé secrète : la valeur n'apparaît nulle part dans la réponse
+        resp = await client.put(
+            "/api/settings/github_token",
+            json={"value": SENTINELLE},
+            headers=get_auth_header(admin_token),
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"key": "github_token", "value": None}
+        assert SENTINELLE not in resp.text
+
+        # Clé ordinaire : la valeur reste échoïdée en clair (comportement inchangé)
+        await ensure_setting(async_session, value="true")
+        resp = await client.put(
+            "/api/settings/account_requests_enabled",
+            json={"value": "false"},
+            headers=get_auth_header(admin_token),
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"key": "account_requests_enabled", "value": "false"}
 
     async def test_ordinary_value_still_broadcast(
         self,
