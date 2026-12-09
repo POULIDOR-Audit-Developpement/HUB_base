@@ -471,6 +471,22 @@ async def test_identity_never_takes_the_workshop_project(parc, monkeypatch):
     assert ident.compose_project == "dossier_factures"
 
 
+async def test_identity_literal_ws_folder_is_a_prod_and_not_skipped(
+        parc, monkeypatch):
+    """Une prod littéralement nommée ``<slug>-ws`` (dossier sans marqueur —
+    un atelier serait refusé plus tôt) : son projet ``<slug>-ws``, vivant et
+    lancé de son dossier, N'EST PAS écarté par l'exclusion d'atelier
+    (fix mineurs 09/12 — l'égalité exacte l'écartait à tort)."""
+    ws_folder = f"{SLUG}-ws"
+    app_dir = _make_app(parc, ws_folder, SLUG)
+    _git(monkeypatch, origin=SSH_ORIGIN)
+    _docker(monkeypatch, [_container(ws_folder, str(app_dir))])
+    ident = await resolve_app_identity(SLUG)
+    assert ident.folder == ws_folder
+    assert ident.compose_project == ws_folder, \
+        "le projet vivant du dossier <slug>-ws sans marqueur est une prod"
+
+
 async def test_identity_orphan_workshop_project_is_skipped(parc, monkeypatch):
     """Atelier fantôme (conteneurs -ws sans marqueur) pendant que la prod est
     arrêtée : repli sur le dossier — jamais le projet de l'atelier."""

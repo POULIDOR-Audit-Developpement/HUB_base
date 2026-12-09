@@ -327,6 +327,10 @@ def _live_projects(app_dir: Path, slug: str) -> list[str]:
     L'atelier d'une app est lancé depuis le MÊME dossier que la prod (même
     label ``working_dir``), sous ``<slug>-ws`` : le prendre pour elle, c'est
     mettre à jour les conteneurs de l'atelier en croyant toucher la prod.
+    Exception (fix mineurs 09/12) : le dossier résolu S'APPELLE lui-même
+    ``<slug>-ws`` — une prod littéralement nommée ainsi (sans marqueur, sinon
+    la résolution aurait refusé) — et son projet n'est PAS écarté : c'est lui
+    le projet de prod vivant.
     """
     workshop_project = f"{slug}-ws"
     projects: list[str] = []
@@ -338,7 +342,7 @@ def _live_projects(app_dir: Path, slug: str) -> list[str]:
             continue
         if len(project) > COMPOSE_PROJECT_MAX:
             continue
-        if project == workshop_project:
+        if project == workshop_project and app_dir.name != workshop_project:
             continue
         if _same_dir(Path(working_dir), app_dir) and project not in projects:
             projects.append(project)
