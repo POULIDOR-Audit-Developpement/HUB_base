@@ -1,3 +1,19 @@
+## [3.126.1] - 9 décembre 2026
+
+### 🔧 Consolidation des mineurs de la livraison 3
+
+- Miroir : vue moteur sans état ignorée explicitement (plus de tour perdu).
+- Réparation M2M : le motif d'une relance impossible rejoint l'audit et la
+  notification (au lieu du seul journal) ; espacement concurrent épinglé par
+  un test de vrai parallélisme.
+- Garde-fou atelier : message distinct quand un job Hub (tout le parc) est
+  actif ; une prod littéralement `<slug>-ws` n'est plus écartée par erreur.
+- Identité : replis bornés aux largeurs des colonnes (jamais de `DataError`).
+- UI : le journal `<pre>` ne duplique plus les événements ; la modale de plan
+  se ferme au verdict (plus de modale orpheline).
+- Tests : `build_env_values` re-couvert, identité enregistrée malgré un 409
+  épinglé, réglages protégés des variables exportées.
+
 ## [3.126.0] - 9 décembre 2026
 
 ### ⚡ Les mises à jour d'apps depuis le Hub passent par le moteur de la station (livraison 3)
@@ -30,6 +46,19 @@
 
 > Ce fichier documente toutes les modifications apportées à la documentation et à l'API.
 > Les agents IA peuvent utiliser `/api/docs/changelog` pour consulter cet historique.
+
+---
+
+## [3.126.1] - 9 décembre 2026
+
+### 🆕 Nouvelle version
+
+> ⚠️ Cette entrée a été créée automatiquement par `sync_version.py`.
+> Veuillez compléter les détails des modifications.
+
+| Fonctionnalité | Description |
+|----------------|-------------|
+| **À compléter** | Décrivez les changements de cette version |
 
 ---
 
