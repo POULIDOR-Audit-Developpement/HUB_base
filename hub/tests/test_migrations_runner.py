@@ -407,7 +407,6 @@ def test_migration_026_insert_covers_all_required_columns():
         if not col.nullable
         and col.server_default is None
         and not col.primary_key
-        and not col.autoincrement  # au cas où
     }
 
     sql = (_REPO_MIGRATIONS_DIR / "026_add_backup_clusters_and_system_app.sql").read_text()
