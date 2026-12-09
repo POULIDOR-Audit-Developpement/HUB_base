@@ -120,13 +120,16 @@ function _ensurePlanModal() {
         modalEl.className = 'modal fade';
         modalEl.id = 'updatePlanModal';
         modalEl.tabIndex = -1;
-        modalEl.setAttribute('data-bs-backdrop', 'static');
+        // Décision BLOQUANTE (« plan puis confirmation ») : pas de croix, pas
+        // d'Échap, pas de clic extérieur — la modale ne se ferme qu'après
+        // Approuver ou Annuler le job (les deux boutons du footer). La config
+        // est posée EN DUR à l'instanciation (au-dessous) ET en attributs :
+        // elle ne dépend ni du DOM ni d'une instanciation antérieure.
         modalEl.innerHTML = `
             <div class="modal-dialog modal-lg modal-dialog-scrollable">
                 <div class="modal-content">
                     <div class="modal-header">
                         <h5 class="modal-title"><i class="bi bi-clipboard-check me-2"></i>Plan proposé par le moteur</h5>
-                        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                     </div>
                     <div class="modal-body">
                         <p class="mb-2">Aucune action n'est menée avant votre confirmation. Vérifiez le plan ci-dessous.</p>
@@ -156,15 +159,17 @@ function _showPlanModal(job) {
 
     // Un champ de saisie pour chaque clé .env à compléter (missing_required) :
     // les valeurs voyagent dans approve {values} — non secrètes (le moteur
-    // refuse tout secret dans la demande).
+    // refuse tout secret dans la demande). Les clés passent en contexte
+    // d'ATTRIBUT (for=, id=, data-plan-key=) : escapeAttr (convention
+    // utils.js — escapeHtml ne neutralise pas les guillemets).
     const missing = rows.filter(r => r.label === '.env à compléter').map(r => r.value);
     const inputsBox = modalEl.querySelector('#updatePlanInputs');
     inputsBox.innerHTML = missing.length
         ? '<div class="border rounded p-2 mb-2"><div class="fw-bold small mb-2">Clés .env à compléter :</div>'
-            + missing.map(k => '<label class="form-label small mb-0" for="planInput_' + escapeHtml(k) + '">'
+            + missing.map(k => '<label class="form-label small mb-0" for="planInput_' + escapeAttr(k) + '">'
                 + escapeHtml(k) + '</label>'
                 + '<input class="form-control form-control-sm mb-2" type="text" id="planInput_'
-                + escapeHtml(k) + '" data-plan-key="' + escapeHtml(k) + '">').join('')
+                + escapeAttr(k) + '" data-plan-key="' + escapeAttr(k) + '">').join('')
             + '</div>'
         : '';
 
@@ -197,7 +202,10 @@ function _showPlanModal(job) {
             showToast('Mise à jour', e.message, 'danger');
         }
     };
-    bootstrap.Modal.getOrCreateInstance(modalEl).show();
+    // Instanciation explicite : décision bloquante — pas d'Échap, pas de
+    // clic extérieur (cf. commentaire de _ensurePlanModal).
+    bootstrap.Modal.getOrCreateInstance(
+        modalEl, { backdrop: 'static', keyboard: false }).show();
 }
 
 // ── Suivi (poll miroir) ─────────────────────────────────────────────────────
@@ -243,8 +251,10 @@ async function _jobTick() {
     const w = _jobWatch;
     if (!w) return;
     if (!pollShouldRun(document.visibilityState, Date.now() - w.startedAt)) {
-        // Onglet caché : suspendu (le plafond ne consomme pas). Visible et
-        // plafond dépassé : abandon du SUIVI — le job, lui, continue.
+        // Onglet caché : polling suspendu — mais le plafond de 2 h compte le
+        // temps RÉEL (startedAt fixe) : le temps passé caché le consomme.
+        // Visible et plafond dépassé : abandon du SUIVI — le job, lui,
+        // continue.
         if (document.visibilityState === 'visible') {
             const slug = w.slug;
             _endWatch(w, null);
@@ -260,6 +270,26 @@ async function _jobTick() {
         job = mapJobView(mine || await api.getUpdateJob(w.jobId));
     } catch (e) { return; } // erreur transitoire : retentée au tick suivant
     if (!job || !job.id || _jobWatch !== w) return;
+
+    // Journal en direct : les nouveaux événements du moteur (seq croissants)
+    // alimentent le <pre> à chaque tick — updateJobEvents (contrat T7).
+    try {
+        const ev = await api.updateJobEvents(w.jobId, w.eventsAfter);
+        const list = (ev && Array.isArray(ev.events)) ? ev.events : [];
+        if (list.length) {
+            const pre = document.getElementById('jobWatchLog');
+            const text = list.map(e => (typeof e === 'string')
+                ? e : (((e && (e.message || e.msg || e.text)) != null)
+                    ? String(e.message || e.msg || e.text) : JSON.stringify(e))).join('\n');
+            const lastSeq = Number(list[list.length - 1].seq);
+            w.eventsAfter = Number.isFinite(lastSeq)
+                ? lastSeq : w.eventsAfter + list.length;
+            if (text && pre && _jobWatch === w) {
+                pre.textContent += (pre.textContent ? '\n' : '') + text;
+                pre.scrollTop = pre.scrollHeight;
+            }
+        }
+    } catch (e) { /* événements pas encore écrits : au tick suivant */ }
 
     _renderJobModal(job);
     if (job.step && job.step !== w.logStep) {
@@ -305,9 +335,12 @@ function watchJob(view, opts) {
     _jobWatch = {
         jobId: view.id, slug: view.subject || '', startedAt: Date.now(),
         timer: null, lastState: view.state, lastStep: view.step,
-        logStep: undefined, planOpened: false,
+        logStep: undefined, planOpened: false, eventsAfter: 0,
         onChange: opts.onChange, onFinish: opts.onFinish, resolve: null,
     };
+    // Le journal du job précédent ne doit jamais se mélanger au courant.
+    const previousLog = document.getElementById('jobWatchLog');
+    if (previousLog) previousLog.textContent = '';
     _renderJobModal(view);
     bootstrap.Modal.getOrCreateInstance(_ensureJobModal()).show();
     const p = new Promise(resolve => { if (_jobWatch) _jobWatch.resolve = resolve; });
