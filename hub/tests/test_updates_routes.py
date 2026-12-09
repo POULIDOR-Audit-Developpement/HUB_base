@@ -18,6 +18,12 @@ Lectures d'historique (GET /jobs, GET /jobs/{id}) servies du MIROIR
 - 503 distingués : jeton atelier absent (TOKEN_MISSING_DETAIL) vs
   moteur injoignable (hint systemctl status hubctl-update) ;
 - admin only (403 non-admin).
+
+Livraison 4 (centre de mises à jour) : GET /apps/{slug} (indice
+can_rollback lu du MIROIR), POST /apps/{slug}/rollback (retour manuel —
+{"confirm": true} obligatoire, audit manual_rollback_requested avec le
+point choisi), POST /hub (mise à jour du Hub, SANS auto-approbation),
+GET /status (passthrough /update/status du moteur).
 """
 import json
 from datetime import datetime, timedelta
@@ -40,6 +46,14 @@ JOB_ID = "20261209-073000-app-exemple-app-ab12"
 SUBMIT_PATH = f"{PREFIX}/apps/exemple-app"
 SUBMITTED_ID = "20261209-080000-app-exemple-app-be21"
 INSTALL_PATH = f"{SUBMIT_PATH}/install"
+# Retour manuel (livraison 4) : le job d'origine réussi dont le point de
+# restauration est conservé, et le chemin du manifeste tel que le moteur
+# le rend (colonne restore_point du miroir).
+ORIGIN_ID = "20261209-070000-app-exemple-app-aa00"
+RESTORE_POINT = f"/journal/{ORIGIN_ID}/restore/manifest.json"
+ROLLBACK_PATH = f"{SUBMIT_PATH}/rollback"
+ROLLBACK_ID = "20261209-091500-rollback-exemple-app-ff31"
+HUB_JOB_ID = "20261209-093000-hub-hub-ab99"
 # Marqueur lisible : la moindre fuite du PAT dans la réponse ou l'audit
 # saute aux yeux.
 PAT = "ghp_PAT-MARQUEUR-jamais-echo-0123456789abcdef"
@@ -48,12 +62,14 @@ SOURCE_URL = "https://github.com/acme/parc.git"
 # Hint verbatim des 503 moteur injoignable (contrat front).
 UNREACHABLE_HINT = "systemctl status hubctl-update"
 
-# Les DIX routes qui parlent au moteur (pas /adopt — scan local) : les
-# deux 503 (jeton absent, moteur injoignable) sont éprouvés sur TOUTES,
-# avec des corps valides pour les POST/PUT qui en exigent un (sinon la
-# validation 422 précède le handler) et le chemin moteur réel de chacune
-# (les soumissions — mise à jour POST /apps/{slug}, installation
-# POST /apps/{slug}/install — parlent à POST /jobs).
+# Les TREIZE routes qui parlent au moteur (pas /adopt — scan local, ni
+# GET /apps/{slug} — lu du miroir) : les deux 503 (jeton absent, moteur
+# injoignable) sont éprouvés sur TOUTES, avec des corps valides pour les
+# POST/PUT qui en exigent un (sinon la validation 422 précède le handler)
+# et le chemin moteur réel de chacune (les soumissions — mise à jour
+# POST /apps/{slug}, installation POST /apps/{slug}/install, retour
+# manuel POST /apps/{slug}/rollback, Hub POST /hub — parlent à
+# POST /jobs ; le statut parle à GET /update/status).
 ENGINE_CALLS = (
     ("get", f"{PREFIX}/jobs/{JOB_ID}/events?after=0", None,
      f"/jobs/{JOB_ID}/events"),
@@ -68,6 +84,9 @@ ENGINE_CALLS = (
     ("put", f"{PREFIX}/source", {"url": SOURCE_URL, "pat": PAT}, "/source"),
     ("post", SUBMIT_PATH, None, "/jobs"),
     ("post", INSTALL_PATH, None, "/jobs"),
+    ("post", ROLLBACK_PATH, {"confirm": True}, "/jobs"),
+    ("post", f"{PREFIX}/hub", None, "/jobs"),
+    ("get", f"{PREFIX}/status?refresh=1", None, "/update/status"),
 )
 
 
@@ -103,6 +122,25 @@ async def _seed_job(async_session, job_id=JOB_ID, **overrides) -> UpdateJob:
     async_session.add(row)
     await async_session.commit()
     return row
+
+
+async def _seed_success_with_point(async_session, **overrides) -> UpdateJob:
+    """Le job d'origine du retour manuel : mise à jour réussie avec le
+    point de restauration conservé (le miroir porte le chemin du
+    manifeste tel que le moteur l'a rendu)."""
+    values = dict(
+        job_id=ORIGIN_ID, state="succeeded", step=None,
+        verdict={"reason": "updated", "from_version": "1.0.0",
+                 "to_version": "1.1.0", "detail": "bascule ok",
+                 "remedy": None},
+        versions={"from": "1.0.0", "to": "1.1.0"},
+        restore_point=RESTORE_POINT,
+        created_at=datetime(2026, 12, 9, 7, 0, 0),
+        updated_at=datetime(2026, 12, 9, 7, 5, 0),
+        finished_at=datetime(2026, 12, 9, 7, 5, 0),
+    )
+    values.update(overrides)
+    return await _seed_job(async_session, **values)
 
 
 async def _audits(async_session, action: str) -> list:
@@ -403,12 +441,14 @@ async def test_engine_unreachable_503(client, admin_token, admin_user,
     _use_engine(monkeypatch, tmp_path)
     # Les soumissions passent les refus de fiche (dépôt déclaré) et, pour
     # la mise à jour, résolvent l'identité (disque/Docker absents en test :
-    # identité simulée) avant de parler au moteur — c'est le moteur qui est
-    # en panne ici.
+    # identité simulée) avant de parler au moteur ; le retour manuel a
+    # besoin d'un point de restauration conservé (lu du miroir) — c'est le
+    # moteur qui est en panne ici.
     await _seed_fiche(async_session)
+    await _seed_success_with_point(async_session)
     _ok_identity(monkeypatch)
     admin = get_auth_header(admin_token)
-    assert len(ENGINE_CALLS) == 10  # garde : aucune route moteur oubliée
+    assert len(ENGINE_CALLS) == 13  # garde : aucune route moteur oubliée
     for verb, path, body, engine_path in ENGINE_CALLS:
         with respx.mock(assert_all_called=False) as mock:
             getattr(mock, verb)(f"{ENGINE_HOST}{engine_path}").mock(
@@ -427,9 +467,10 @@ async def test_token_missing_503(client, admin_token, admin_user,
     parlent."""
     _no_token(monkeypatch, tmp_path)
     await _seed_fiche(async_session)
+    await _seed_success_with_point(async_session)
     _ok_identity(monkeypatch)
     admin = get_auth_header(admin_token)
-    assert len(ENGINE_CALLS) == 10  # garde : aucune route moteur oubliée
+    assert len(ENGINE_CALLS) == 13  # garde : aucune route moteur oubliée
     for verb, path, body, _engine_path in ENGINE_CALLS:
         kwargs = {"json": body} if body is not None else {}
         r = await getattr(client, verb)(path, headers=admin, **kwargs)
@@ -934,6 +975,377 @@ async def test_install_line_mirror_origin_ui(client, admin_token, admin_user,
     assert await _audits(async_session, "update_job_triggered") != []
 
 
+# ── Centre de mises à jour (livraison 4) : statut, Hub, retour manuel ───────
+
+
+async def test_can_rollback_from_mirror(client, admin_token, async_session):
+    """GET /apps/{slug} : l'indice du retour manuel lu du MIROIR (jamais
+    le moteur) — le DERNIER job terminal du sujet, tous kinds confondus,
+    décide : succeeded ∧ kind ∈ {app, hub} ∧ restore_point conservé ;
+    rollback_target = la version d'origine (le « from » du job réussi,
+    sinon le from_version de son verdict) ; un rollback réussi en dernier
+    ne rouvre pas (ruling mainteneur : point conservé mais un rollback
+    n'est pas re-annulable) ; un job actif n'occulte pas le dernier
+    terminal (le moteur fera foi à la soumission) ; sujet « hub » servi
+    comme les apps (la carte Hub du centre lit la même route)."""
+    headers = get_auth_header(admin_token)
+
+    async def case(slug, jobs, expect):
+        # Sujet connu du Hub (le GET refuse une app inconnue, comme les
+        # autres routes /apps/{slug}) — « hub » excepté : sujet du miroir
+        # sans fiche, servi pareil pour la carte Hub du centre.
+        if slug != "hub":
+            await _seed_fiche(async_session, name=slug, slug=slug,
+                              api_url=f"http://{slug}:8000")
+        for overrides in jobs:
+            await _seed_job(async_session, subject=slug, **overrides)
+        r = await client.get(f"{PREFIX}/apps/{slug}", headers=headers)
+        assert r.status_code == 200, slug
+        assert r.json() == expect, slug
+
+    # Réussie avec point conservé : ouvrable, cible = la version d'origine.
+    await case("rb-ok", [dict(
+        job_id="20261209-070000-app-rb-ok-aa01", state="succeeded",
+        verdict={"reason": "updated", "from_version": "1.0.0",
+                "to_version": "1.1.0"},
+        versions={"from": "1.0.0", "to": "1.1.0"},
+        restore_point="/journal/20261209-070000-app-rb-ok-aa01/restore/"
+                      "manifest.json",
+        created_at=datetime(2026, 12, 9, 7, 0, 0),
+        updated_at=datetime(2026, 12, 9, 7, 5, 0),
+    )], {"can_rollback": True, "rollback_target": "1.0.0"})
+    # ROLLBACK réussi en dernier : le point d'origine est conservé (tâche 1)
+    # mais le sujet ne se re-annule pas — false (ruling mainteneur).
+    await case("rb-roule", [
+        dict(job_id="20261209-070000-app-rb-roule-aa01", state="succeeded",
+             versions={"from": "1.0.0", "to": "1.1.0"},
+             restore_point="/journal/20261209-070000-app-rb-roule-aa01/"
+                           "restore/manifest.json",
+             created_at=datetime(2026, 12, 9, 7, 0, 0)),
+        dict(job_id="20261209-080000-rollback-rb-roule-bb02",
+             kind="rollback", state="rolled_back", step="rollback",
+             verdict={"reason": "rolled_back", "from_version": "1.1.0",
+                      "to_version": "1.0.0"},
+             restore_point="/journal/20261209-080000-rollback-rb-roule-bb02/"
+                           "restore/manifest.json",
+             created_at=datetime(2026, 12, 9, 8, 0, 0)),
+    ], {"can_rollback": False, "rollback_target": None})
+    # Dernier terminal en échec (sans point) : rien à restaurer.
+    await case("rb-ko", [dict(
+        job_id="20261209-070000-app-rb-ko-aa01", state="failed",
+        verdict={"reason": "health", "remedy": "voir les logs"},
+        created_at=datetime(2026, 12, 9, 7, 0, 0),
+    )], {"can_rollback": False, "rollback_target": None})
+    # Aucun job : jamais déployée par le moteur.
+    await case("rb-vierge", [], {"can_rollback": False, "rollback_target": None})
+    # Un job ACTIF n'occulte pas le dernier TERMINAL (succeeded + point) :
+    # l'indice reste vrai, la soumission refusera le 409 de file (le
+    # moteur fait foi).
+    await case("rb-actif", [
+        dict(job_id="20261209-070000-app-rb-actif-aa01", state="succeeded",
+             versions={"from": "1.0.0", "to": "1.1.0"},
+             restore_point="/journal/20261209-070000-app-rb-actif-aa01/"
+                           "restore/manifest.json",
+             created_at=datetime(2026, 12, 9, 7, 0, 0)),
+        dict(job_id="20261209-080000-app-rb-actif-cc03", state="running",
+             step="switch", created_at=datetime(2026, 12, 9, 8, 0, 0)),
+    ], {"can_rollback": True, "rollback_target": "1.0.0"})
+    # Versions absentes de la ligne : secours sur le verdict.
+    await case("rb-verdict", [dict(
+        job_id="20261209-070000-app-rb-verdict-aa01", state="succeeded",
+        versions=None,
+        verdict={"reason": "updated", "from_version": "0.9.4",
+                "to_version": "1.0.0"},
+        restore_point="/journal/20261209-070000-app-rb-verdict-aa01/"
+                      "restore/manifest.json",
+        created_at=datetime(2026, 12, 9, 7, 0, 0),
+    )], {"can_rollback": True, "rollback_target": "0.9.4"})
+    # Installation réussie : le point existe mais la version d'origine est
+    # inconnue (l'app n'existait pas) — target null, l'UI n'invente pas.
+    await case("rb-install", [dict(
+        job_id="20261209-070000-app-rb-install-aa01", state="succeeded",
+        mode="install", versions={"from": None, "to": "2.0.0"},
+        restore_point="/journal/20261209-070000-app-rb-install-aa01/"
+                      "restore/manifest.json",
+        created_at=datetime(2026, 12, 9, 7, 0, 0),
+    )], {"can_rollback": True, "rollback_target": None})
+    # Sujet « hub » : même lecture (la carte Hub du centre), sans fiche.
+    await case("hub", [dict(
+        job_id="20261209-060000-hub-hub-aa00", kind="hub", state="succeeded",
+        versions={"from": "3.125.0", "to": "3.126.0"},
+        restore_point="/journal/20261209-060000-hub-hub-aa00/restore/"
+                      "manifest.json",
+        created_at=datetime(2026, 12, 9, 6, 0, 0),
+    )], {"can_rollback": True, "rollback_target": "3.125.0"})
+    # Sujet inconnu du Hub : 404, sans parler au moteur (lecture miroir).
+    with respx.mock(assert_all_called=False) as mock:
+        r404 = await client.get(f"{PREFIX}/apps/inconnue", headers=headers)
+    assert r404.status_code == 404
+    assert not mock.routes
+
+
+async def test_rollback_requires_confirmation(client, admin_token,
+                                              async_session, tmp_path,
+                                              monkeypatch):
+    """POST /apps/{slug}/rollback sans {"confirm": true} → 409 AVANT tout
+    échange (corps absent, vide ou confirm à false) : le retour manuel
+    est explicite — jamais un bouton imprudent (décision 7)."""
+    _use_engine(monkeypatch, tmp_path)
+    await _seed_fiche(async_session)
+    await _seed_success_with_point(async_session)
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs").respond(
+            202, json={"job": _submitted_view()})
+        for body in (None, {}, {"confirm": False}):
+            kwargs = {"json": body} if body is not None else {}
+            r = await client.post(ROLLBACK_PATH,
+                                  headers=get_auth_header(admin_token),
+                                  **kwargs)
+            assert r.status_code == 409, body
+            assert r.json()["detail"], body
+        assert not route.called  # aucun create_job sans confirmation
+    assert await async_session.get(UpdateJob, ROLLBACK_ID) is None
+    assert await _audits(async_session, "manual_rollback_requested") == []
+
+
+async def test_rollback_without_restore_point_refuses(client, admin_token,
+                                                      async_session,
+                                                      tmp_path, monkeypatch):
+    """Sans point de restauration conservé → 409 détecté VIA LE MIROIR,
+    sans parler au moteur : réussie purgée de son point, dernier terminal
+    = rollback réussi (non re-annulable, ruling mainteneur), dernier
+    terminal en échec, aucun job terminal."""
+    _use_engine(monkeypatch, tmp_path)
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs").respond(
+            202, json={"job": _submitted_view()})
+
+        async def refused(slug, jobs):
+            await _seed_fiche(async_session, name=slug, slug=slug,
+                              api_url=f"http://{slug}:8000")
+            for overrides in jobs:
+                await _seed_job(async_session, subject=slug, **overrides)
+            r = await client.post(f"{PREFIX}/apps/{slug}/rollback",
+                                  json={"confirm": True},
+                                  headers=get_auth_header(admin_token))
+            assert r.status_code == 409, slug
+            assert r.json()["detail"], slug
+
+        # Réussie mais point disparu (purgé côté moteur, colonne vide).
+        await refused("rb-sans-point", [dict(
+            job_id="20261209-070000-app-rb-sans-point-aa01",
+            state="succeeded", versions={"from": "1.0.0", "to": "1.1.0"},
+            restore_point=None, created_at=datetime(2026, 12, 9, 7, 0, 0))])
+        # Dernier terminal = rollback réussi : non re-annulable (ruling).
+        await refused("rb-deja-roule", [dict(
+            job_id="20261209-080000-rollback-rb-deja-roule-bb02",
+            kind="rollback", state="rolled_back", step="rollback",
+            restore_point="/journal/20261209-080000-rollback-rb-deja-roule"
+                          "-bb02/restore/manifest.json",
+            created_at=datetime(2026, 12, 9, 8, 0, 0))])
+        # Dernier terminal en échec : pas de mise à jour réussie à défaire.
+        await refused("rb-echec", [dict(
+            job_id="20261209-070000-app-rb-echec-aa01", state="failed",
+            verdict={"reason": "health"}, restore_point=None,
+            created_at=datetime(2026, 12, 9, 7, 0, 0))])
+        # Aucun job terminal : rien à défaire.
+        await refused("rb-vierge", [])
+        assert not route.called  # refus local : jamais le moteur
+    assert await _audits(async_session, "manual_rollback_requested") == []
+
+
+async def test_rollback_submits_and_audits(client, admin_token, admin_user,
+                                           async_session, tmp_path,
+                                           monkeypatch):
+    """{"confirm": true} + point conservé → job kind=rollback soumis au
+    moteur avec restore_of=le job d'origine, 202 rendu en vue de miroir
+    (origin=ui, triggered_by), ligne miroir immédiate et audit
+    manual_rollback_requested citant le point choisi."""
+    await _seed_fiche(async_session)
+    await _seed_success_with_point(async_session)
+    _use_engine(monkeypatch, tmp_path)
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs").respond(
+            202, json={"job": _submitted_view(
+                id=ROLLBACK_ID, kind="rollback", subject="exemple-app",
+                request={"restore_of": ORIGIN_ID})})
+        r = await client.post(ROLLBACK_PATH, json={"confirm": True},
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 202
+    body = r.json()
+    assert body["id"] == ROLLBACK_ID
+    assert body["kind"] == "rollback" and body["subject"] == "exemple-app"
+    assert body["state"] == "queued"
+    assert body["origin"] == "ui" and body["triggered_by"] == "admin"
+    assert body["terminal"] is False and body["remedy"] is None
+    # La requête : kind=rollback, restore_of = le job d'origine, sans
+    # auto-approbation (le plan du rollback attend l'approbation aussi).
+    sent = route.calls.last.request
+    assert json.loads(sent.content) == {
+        "kind": "rollback", "subject": "exemple-app",
+        "dry_run": False, "auto_approve": False,
+        "restore_of": ORIGIN_ID}
+    assert sent.headers["X-Atelier-Token"] == TOKEN
+    # Ligne miroir immédiate : origine UI et admin déclencheur posés.
+    row = await async_session.get(UpdateJob, ROLLBACK_ID)
+    assert row is not None
+    assert row.origin == "ui" and row.triggered_by == "admin"
+    assert row.state == "queued" and row.kind == "rollback"
+    # Audit : le point choisi et le job d'origine cités, cible = slug.
+    audits = await _audits(async_session, "manual_rollback_requested")
+    assert len(audits) == 1
+    audit = audits[0]
+    assert audit.target == "exemple-app"
+    assert audit.source_app_slug == "exemple-app"
+    assert audit.response_status == 202
+    assert audit.user_id == admin_user.id
+    assert ORIGIN_ID in audit.details
+    assert RESTORE_POINT in audit.details
+    assert ROLLBACK_ID in audit.details
+
+
+async def test_rollback_409_passthrough(client, admin_token, admin_user,
+                                        async_session, tmp_path, monkeypatch):
+    """Les refus NOMINAUX du moteur sur la soumission du rollback — 409
+    (point disparu du disque, garde du moteur ; job en cours) et 400
+    (restore_of inconnu) — rendus TELS QUELS : jamais un 502, pas de
+    ligne miroir, pas d'audit (l'audit porte les 202)."""
+    await _seed_fiche(async_session)
+    await _seed_success_with_point(async_session)
+    _use_engine(monkeypatch, tmp_path)
+    headers = get_auth_header(admin_token)
+    conflict = {"detail": "point de restauration introuvable"}
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs").respond(409, json=conflict)
+        r = await client.post(ROLLBACK_PATH, json={"confirm": True},
+                              headers=headers)
+    assert r.status_code == 409
+    assert r.json() == conflict
+    assert route.called
+    assert await async_session.get(UpdateJob, ROLLBACK_ID) is None
+    assert await _audits(async_session, "manual_rollback_requested") == []
+    refused = {"erreur": "restore_of inconnu"}
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs").respond(400, json=refused)
+        r = await client.post(ROLLBACK_PATH, json={"confirm": True},
+                              headers=headers)
+    assert r.status_code == 400
+    assert r.json() == refused
+    assert await async_session.get(UpdateJob, ROLLBACK_ID) is None
+    assert await _audits(async_session, "manual_rollback_requested") == []
+
+
+async def test_rollback_503s(client, admin_token, admin_user, async_session,
+                             tmp_path, monkeypatch):
+    """Les TROIS 503 du retour manuel — jeton absent, jeton inutilisable
+    comme en-tête, moteur injoignable — verbatim et distincts, la lecture
+    du jeton AVANT tout échange (même mécanique que les autres routes)."""
+    await _seed_fiche(async_session)
+    await _seed_success_with_point(async_session)
+    headers = get_auth_header(admin_token)
+    # 1) Jeton atelier absent.
+    _no_token(monkeypatch, tmp_path)
+    r = await client.post(ROLLBACK_PATH, json={"confirm": True},
+                          headers=headers)
+    assert r.status_code == 503
+    detail = r.json()["detail"]
+    assert "atelier_token" in detail
+    assert UNREACHABLE_HINT not in detail
+    # 2) Jeton présent mais inutilisable comme en-tête (non ASCII).
+    _use_engine(monkeypatch, tmp_path, token="jeton-\u00e9-non-ascii")
+    r = await client.post(ROLLBACK_PATH, json={"confirm": True},
+                          headers=headers)
+    assert r.status_code == 503
+    detail = r.json()["detail"]
+    assert "en-tête" in detail
+    assert UNREACHABLE_HINT not in detail
+    # 3) Moteur injoignable : le hint verbatim.
+    _use_engine(monkeypatch, tmp_path)
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(f"{ENGINE_HOST}/jobs").mock(
+            side_effect=httpx.ConnectError("Connection refused"))
+        r = await client.post(ROLLBACK_PATH, json={"confirm": True},
+                              headers=headers)
+    assert r.status_code == 503
+    assert UNREACHABLE_HINT in r.json()["detail"]
+    assert await _audits(async_session, "manual_rollback_requested") == []
+
+
+async def test_submit_hub_update_waits_for_approval(client, admin_token,
+                                                    admin_user,
+                                                    async_session, tmp_path,
+                                                    monkeypatch):
+    """POST /hub : job kind=hub subject=hub soumis SANS auto-approbation
+    (décision 7 : plan puis confirmation — l'ancien bouton auto-approuvait),
+    202 rendu en vue de miroir (origin=ui), audit update_job_triggered
+    cible « hub » SANS source_app_slug (le sujet n'est pas une app)."""
+    _use_engine(monkeypatch, tmp_path)
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs").respond(
+            202, json={"job": _submitted_view(
+                id=HUB_JOB_ID, kind="hub", subject="hub", request={})})
+        r = await client.post(f"{PREFIX}/hub",
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 202
+    body = r.json()
+    assert body["id"] == HUB_JOB_ID
+    assert body["kind"] == "hub" and body["subject"] == "hub"
+    assert body["state"] == "queued"
+    assert body["origin"] == "ui" and body["triggered_by"] == "admin"
+    # La requête : PAS d'auto-approbation (le job s'arrête en
+    # awaiting_approval), pas d'identité (le Hub se met à jour par le méta).
+    sent = route.calls.last.request
+    assert json.loads(sent.content) == {
+        "kind": "hub", "subject": "hub",
+        "dry_run": False, "auto_approve": False}
+    assert sent.headers["X-Atelier-Token"] == TOKEN
+    row = await async_session.get(UpdateJob, HUB_JOB_ID)
+    assert row is not None
+    assert row.origin == "ui" and row.triggered_by == "admin"
+    audits = await _audits(async_session, "update_job_triggered")
+    assert len(audits) == 1
+    audit = audits[0]
+    assert audit.target == "hub"
+    assert audit.source_app_slug is None
+    assert audit.response_status == 202
+    assert audit.user_id == admin_user.id
+    assert HUB_JOB_ID in audit.details
+
+
+async def test_hub_update_status_passthrough(client, admin_token, tmp_path,
+                                             monkeypatch):
+    """GET /status : passthrough du moteur (/update/status — le dict du
+    parc : version courante → cible, update_available, état git), le
+    jeton partagé transmis ; ?refresh=1 forwardé tel quel (le moteur
+    ignore son cache TTL), absent sinon."""
+    _use_engine(monkeypatch, tmp_path)
+    payload = {
+        "service": "ok",
+        "checked_at": "2026-12-09T09:00:00+00:00",
+        "meta": {"name": "POULIDOR", "current": "3.126.0",
+                 "target": "3.127.0", "update_available": True},
+        "components": {"HUB_base": {"current": "3.126.0", "target": "3.127.0",
+                                    "commits_behind": 2,
+                                    "update_available": True}},
+    }
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.get(f"{ENGINE_HOST}/update/status").respond(
+            200, json=payload)
+        r = await client.get(f"{PREFIX}/status?refresh=1",
+                             headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    assert r.json() == payload  # la shape est celle du moteur, telle quelle
+    assert dict(route.calls.last.request.url.params) == {"refresh": "1"}
+    assert route.calls.last.request.headers["X-Atelier-Token"] == TOKEN
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.get(f"{ENGINE_HOST}/update/status").respond(
+            200, json=payload)
+        r = await client.get(f"{PREFIX}/status",
+                             headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    assert not dict(route.calls.last.request.url.params)  # sans query
+
+
 # ── Adoption du parc ────────────────────────────────────────────────────────
 
 
@@ -1015,6 +1427,10 @@ async def test_routes_require_admin(client, user_token):
         ("post", f"{PREFIX}/adopt", None),
         ("post", SUBMIT_PATH, None),
         ("post", INSTALL_PATH, None),
+        ("get", f"{PREFIX}/apps/exemple-app", None),
+        ("post", ROLLBACK_PATH, {"confirm": True}),
+        ("post", f"{PREFIX}/hub", None),
+        ("get", f"{PREFIX}/status", None),
     )
     for verb, path, body in calls:
         kwargs = {"json": body} if body is not None else {}
