@@ -602,9 +602,16 @@ def _aware_iso(naive_utc: datetime, hours: int) -> str:
     return naive_utc.replace(tzinfo=timezone.utc).astimezone(timezone(timedelta(hours=hours))).isoformat()
 
 
-async def test_aware_heal_time_within_the_hour_is_rate_limited(async_session):
+def _pin_cadence(settings) -> None:
+    """Les défauts de cadence (§ 6.4 : 1 par heure, 3 par 24 h), quel que soit
+    l'environnement du poste — même parade que le test des réglages."""
+    settings.m2m_autoheal_per_hour, settings.m2m_autoheal_per_day = 1, 3
+
+
+async def test_aware_heal_time_within_the_hour_is_rate_limited(async_session, settings):
     """Une réparation d'il y a 30 min, écrite avec un décalage : elle compte
     pour la cadence horaire (1 par heure), sans faire lever `heal_app`."""
+    _pin_cadence(settings)
     now = utcnow()
     await _set_state(async_session, heal_times=json.dumps([_aware_iso(now - timedelta(minutes=30), hours=2)]))
 
@@ -612,11 +619,12 @@ async def test_aware_heal_time_within_the_hour_is_rate_limited(async_session):
     assert outcome == HealOutcome(status="refused", reason="rate_limited")
 
 
-async def test_aware_heal_time_outside_the_hour_is_converted_not_stripped(async_session):
+async def test_aware_heal_time_outside_the_hour_is_converted_not_stripped(async_session, settings):
     """Une réparation d'il y a 90 min (même décalage) est HORS de la fenêtre
     horaire : la réparation repart. Dépouiller l'horodatage de son fuseau au
     lieu de le convertir y verrait 30 min dans le FUTUR (90 min − 2 h de
     décalage) — un instant qui compte : c'est la conversion qui est prouvée."""
+    _pin_cadence(settings)
     now = utcnow()
     await _set_state(async_session, heal_times=json.dumps([_aware_iso(now - timedelta(minutes=90), hours=2)]))
 
