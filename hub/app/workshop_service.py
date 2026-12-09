@@ -636,6 +636,13 @@ async def _ensure_engine_quiet(slug: str) -> None:
             f"({e}) — démarrez `hubctl-update` (systemctl start "
             "hubctl-update) puis réessayez") from e
     if blocked:
+        # Le message NOMME la cause : un job Hub touche tout le parc (la
+        # mention « cette app » serait trompeuse), un job d'app ne la concerne
+        # que lui (fix mineurs 09/12).
+        if blocked.get("kind") == "hub":
+            raise ValueError(
+                "engine_job_active : une mise à jour du Hub est en cours : "
+                "tout le parc est concerné — attends le verdict ou annule")
         raise ValueError(
             "engine_job_active : une mise à jour est en cours sur cette app "
             "(moteur) — attends le verdict ou annule")

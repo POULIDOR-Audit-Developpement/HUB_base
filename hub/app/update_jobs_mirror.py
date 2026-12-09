@@ -207,14 +207,15 @@ class EngineStateUnknown(Exception):
     deviner ni continuer sur une supposition."""
 
 
-async def engine_has_active_job(subject: str) -> bool:
+async def engine_has_active_job(subject: str) -> dict | None:
     """Un job actif du moteur touche-t-il ce sujet ? (livraison 3, tâche 11.)
 
     Lecture DIRECTE du moteur (`list_jobs(active=True)`) — pas le miroir,
     qui peut être en retard d'un poll : la décision d'un atelier vaut l'état
-    FRAIS du démon. Vrai si un job actif porte ``subject == subject`` OU
-    ``kind == "hub"`` (un job Hub — mise à jour du socle — touche tout le
-    parc, ateliers comprises).
+    FRAIS du démon. Rend le PREMIER job actif bloquant (``kind == "hub"`` ou
+    ``subject == subject``), ``None`` sinon — vérité inchangée au sens
+    booléen pour les appelants existants, mais le job rendu permet de NOMMER
+    la cause (un job Hub touche tout le parc, pas seulement le sujet).
 
     Moteur hors contrat (``EngineUnreachable`` OU ``EngineError`` : démon
     arrêté, jeton absent, timeout, réponse illisible) → ``EngineStateUnknown``
@@ -231,8 +232,8 @@ async def engine_has_active_job(subject: str) -> bool:
         if not isinstance(job, dict):
             continue
         if job.get("kind") == "hub" or job.get("subject") == subject:
-            return True
-    return False
+            return job
+    return None
 
 
 async def _has_active_job(db: AsyncSession) -> bool:
