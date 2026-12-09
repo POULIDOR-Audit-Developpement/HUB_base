@@ -39,6 +39,22 @@ for (const [name, fn] of Object.entries(t)) {
     assert.equal(typeof fn, 'function', name + ' doit être une fonction après chargement du module');
 }
 
+// --- Chargement du module front du centre (script à globales) ---
+// updates-center.js porte loadUpdatesCenter (le rechargement du centre) ;
+// chargé après updates-model.js dont il consomme les fonctions pures.
+const centerModulePath = join(
+    dirname(fileURLToPath(import.meta.url)),
+    '..', 'public', 'js', 'modules', 'updates-center.js'
+);
+
+(0, eval)(
+    readFileSync(centerModulePath, 'utf8')
+    + `
+;globalThis.__updatesCenterLoad = { loadUpdatesCenter,
+    setLoadInFlight: (v) => { ucLoadInFlight = v; } };`
+);
+const uc = globalThis.__updatesCenterLoad;
+
 // ===== rollbackConfirmText : le texte EXACT de la spec §13 =====
 //
 // « la base et la configuration reviennent à l'état d'avant la mise à jour X ;
@@ -359,5 +375,30 @@ assert.deepEqual(
 assert.equal(t.mapJobView({ id: 'x', state: 'running' }).timings, null);
 assert.deepEqual(t.mapJobView({ id: 'x', state: 'running', timings: [] }).timings, null);
 
+// ===== loadUpdatesCenter : Promesse sur TOUS les chemins (early return inclus) =====
+//
+// Le rechargement post-verdict (ucFinishWatch) chaîne .then/.catch sur le
+// retour de loadUpdatesCenter. Contrat épinglé (livraison 5, T4) : chaque
+// appel rend une Promise — un retour undefined casserait la chaîne en
+// TypeError et sauterait silencieusement le rechargement.
+assert.equal(typeof uc.loadUpdatesCenter, 'function',
+    'loadUpdatesCenter doit être une fonction après chargement du module');
+
+// Chemin early-return (chargement déjà en cours, ucLoadInFlight) :
+// Promise résolue — jamais un undefined sans .catch.
+uc.setLoadInFlight(true);
+const early = uc.loadUpdatesCenter(false);
+assert.ok(early instanceof Promise,
+    'early return → une Promise (avec .catch), jamais undefined');
+assert.equal(typeof early.catch, 'function',
+    'le retour du early return porte .catch (chaînable par ucFinishWatch)');
+
+// Chemin nominal : la promesse reste chaînable (le harnais n'a ni api ni
+// DOM — rejet attendu, avalé explicitement pour l'assertion de contrat).
+const nominal = uc.loadUpdatesCenter(false)
+    .catch(function () { /* harnais sans api : rejet attendu */ });
+assert.ok(nominal instanceof Promise, 'appel nominal → une Promise');
+
 console.log('updates-center.mjs : tout est vert (rollbackConfirmText exact §13, mapRollbackStatus, '
-    + 'jobKindLabel, appUpdateRows, historyRows, jobVerdictMessage, stepTimings §15)');
+    + 'jobKindLabel, appUpdateRows, historyRows, jobVerdictMessage, stepTimings §15, '
+    + 'loadUpdatesCenter → Promise sur tous les chemins)');
