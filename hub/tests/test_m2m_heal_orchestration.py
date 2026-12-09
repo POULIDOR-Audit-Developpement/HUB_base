@@ -407,6 +407,65 @@ async def test_concurrent_starts_respect_the_global_spacing(async_session, monke
     assert second == HealOutcome(status="refused", reason="rate_limited")
 
 
+async def test_two_concurrent_start_heal_tasks_never_start_within_spacing(
+        async_session, monkeypatch, settings, _impasse_and_fakes):
+    """Deux `start_heal` quasi simultanés (deux clics admin rapprochés) :
+    JAMAIS deux démarrages à moins de `m2m_autoheal_spacing_s` — et ce en VRAI
+    parallèle (deux tâches de fond entrelacées par la boucle), pas seulement
+    en appels séquentiels de `heal_app` : la section réservation (lecture du
+    dernier démarrage, décision, écriture, ajout à `_running`) ne contient
+    AUCUN await, la boucle ne peut pas la préempter — la seconde réparation
+    est refusée `rate_limited` (le tick la relancera au tour suivant), une
+    seule rotation, un seul `m2m_heal_started` à l'audit. (Ruling mineurs
+    09/12 : le « sleep entre réservation et démarrage » visé par la revue
+    n'existe plus depuis 87be2eb — ce test épingle le scénario exact.)"""
+    clock = _impasse_and_fakes
+    settings.m2m_autoheal_spacing_s = 10
+    rotations: list = []
+    monkeypatch.setattr(
+        m2m_heal, "rotate_sa_secret",
+        AsyncMock(side_effect=lambda *a, **k:
+                  rotations.append(clock["now"]) or "secret-1"))
+    marked = {"done": False}
+
+    async def _sleep_mark_and_advance(delay=None):
+        # Le temps s'écoule (5 s par attente d'adoption) ET la première
+        # attente fait adopter l'app — la gagnante conclut vite.
+        if delay:
+            clock["now"] = clock["now"] + timedelta(seconds=delay)
+        if not marked["done"]:
+            marked["done"] = True
+            result = await async_session.execute(
+                select(ServiceAccount).where(ServiceAccount.name == "SA - Guard App")
+            )
+            result.scalar_one().last_used_at = utcnow()
+            await async_session.commit()
+
+    monkeypatch.setattr(m2m_heal, "_sleep", _sleep_mark_and_advance)
+    audited: list = []
+    _orig_audit = m2m_heal._audit
+
+    async def _spy_audit(db, action, slug, details=""):
+        audited.append(action)
+        return await _orig_audit(db, action, slug, details=details)
+
+    monkeypatch.setattr(m2m_heal, "_audit", _spy_audit)
+
+    m2m_heal.start_heal("guard-app", trigger="manual")
+    m2m_heal.start_heal("guard-app", trigger="manual")
+    pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    await asyncio.gather(*pending)
+
+    assert len(rotations) == 1, "une seule réparation démarre : jamais deux rotations à < 10 s"
+    assert audited.count("m2m_heal_started") == 1, \
+        "un seul `m2m_heal_started` : la réparation refusée n'entre jamais en cadence"
+    # (Comptage via l'espion : les sessions concurrentes partagent la connexion
+    # SQLite StaticPool de test — la lecture des lignes d'audit d'une session
+    # de fond depuis la session du test n'est pas fiable, cf. rapport mineurs.)
+    assert await m2m_heal.load_state(async_session, "guard-app") is None, \
+        "la réparation démarée a adopté : ligne résolue"
+
+
 async def test_duplicate_link_to_the_same_owner_sa_is_not_ambiguous(async_session, monkeypatch):
     """Fix recette : un doublon de lien vers le MÊME SA n'est pas une
     ambiguïté (un seul secret à tourner) — la garde ne compte que des SA
