@@ -346,6 +346,53 @@ docker compose exec db pg_dump -U hubadmin hub_auth > backup_$(date +%Y%m%d).sql
 
 ---
 
+## Mettre à jour une application depuis le Hub
+
+Depuis la fiche d'une application (ou la liste des apps), le bouton **« Mettre à
+jour »** déclenche une mise à jour pilotée par le **moteur de mise à jour** de la
+station (`hubctl-update.service`) :
+
+1. **Plan** : le Hub affiche ce que le moteur va faire — version actuelle →
+   version cible, clés du `.env` ajoutées / retirées / à saisir
+   (`missing_required`), socle requis, avertissements (ex. base non postgres),
+   éventuelles étapes hôte requises.
+2. **Confirmation** : boutons **Approuver** (muni des valeurs demandées le cas
+   échéant) ou **Annuler**. La modale de plan ne se ferme pas sans décision.
+3. **Exécution** : les étapes défilent en direct (identité, contrôles,
+   récupération, socle, configuration, construction, images, étapes hôte, point
+   de restauration, bascule), journal consultable à la volée.
+4. **Porte de santé** : le verdict (`updated` / `failed` / `rolled_back` — la
+   base de l'app est restaurée automatiquement en cas d'échec post-bascule)
+   s'affiche avec le remède éventuel.
+
+**Étape hôte requise** (`blocked_host_step`) : le moteur exige une action à la
+main sur la station (ex. `sudo ./install.sh` pour reposer une unité système).
+Rien n'est touché tant que ce n'est pas fait — bouton **Recontrôler** après
+l'action, ou **Annuler**.
+
+**Ajout depuis le catalogue** : la création en une transaction — la fiche est
+créée, approuvée, et le **job d'installation** soumis au moteur (clone,
+`.env` aux secrets générés, certificat de la CA du Hub, construction,
+démarrage, porte de santé, certificat en service). Suivi identique.
+
+**Règles** :
+- L'atelier refuse de démarrer sur une app pendant qu'un job est actif (et le
+  moteur refuse un job quand un atelier est actif sur la même app).
+- Le service de mise à jour doit être joignable (`hubctl-update.service`) :
+  sinon l'opération d'atelier est refusée avec la consigne de le démarrer.
+- Un job n'est jamais approuvé automatiquement depuis l'interface : le plan est
+  toujours confirmé par un admin.
+- `depends.yaml` : les dépendances sont résolues à l'installation ; l'ordre de
+  mise à jour reste manuel.
+
+**API admin (scripting)** : `POST /api/admin/updates/apps/{slug}` (mise à jour),
+`POST /api/admin/updates/apps/{slug}/install`, `GET /api/admin/updates/jobs`,
+`POST /api/admin/updates/jobs/{id}/approve|recheck|resume|cancel`,
+`GET|PUT /api/admin/updates/source`. Miroir et historique :
+`GET /api/admin/updates/jobs`.
+
+---
+
 ## Sécurité — checklist
 
 - [ ] Mot de passe admin changé au premier login
