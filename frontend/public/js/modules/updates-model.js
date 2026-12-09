@@ -3,12 +3,13 @@
 
 /**
  * Hub Application — modèle front du système de mise à jour (livraison 3,
- * tâche 12).
+ * tâche 12 ; centre de mises à jour livraison 4, tâche 6).
  *
- * Fonctions PURES, testées par frontend/tests/updates.mjs : la vue
- * `UpdateJobView` du Hub est traduite ici (états, étapes, plan, politique
- * de polling) — les modules (admin-app-deploy, apps-health,
- * admin-app-detail) ne déduisent plus rien eux-mêmes.
+ * Fonctions PURES, testées par frontend/tests/updates.mjs (socle) et
+ * frontend/tests/updates-center.mjs (centre) : la vue `UpdateJobView` du
+ * Hub est traduite ici (états, étapes, plan, politique de polling) — les
+ * modules (admin-app-deploy, apps-health, admin-app-detail,
+ * updates-center) ne déduisent plus rien eux-mêmes.
  *
  * Vocabulaire du moteur : 12 états (5 terminaux : succeeded, failed,
  * rolled_back, rollback_failed, cancelled — 7 actifs : queued, preparing,
@@ -165,4 +166,249 @@ function mapJobView(view) {
         stateLabel: badge.label,
         stateClass: badge.cls,
     };
+}
+
+// ===== Centre de mises à jour (livraison 4, tâche 6) =====
+
+/**
+ * Indice « retour manuel » d'un sujet (GET /api/admin/updates/apps/{slug},
+ * lu du MIROIR par le backend) → modèle front. Vue absente/malformée →
+ * {canRollback:false, rollbackTarget:null} : l'UI n'invente jamais un
+ * retour possible.
+ */
+function mapRollbackStatus(view) {
+    if (!view || typeof view !== 'object') {
+        return { canRollback: false, rollbackTarget: null };
+    }
+    return {
+        canRollback: view.can_rollback === true,
+        rollbackTarget: (typeof view.rollback_target === 'string' && view.rollback_target)
+            ? view.rollback_target : null,
+    };
+}
+
+/**
+ * Le texte de confirmation du retour manuel — VERBATIM de la spec §13
+ * (décisions du mainteneur 06/12) : « la base et la configuration
+ * reviennent à l'état d'avant la mise à jour X ; ce qui a été écrit depuis
+ * est perdu ; indisponibilité ~1-2 min ». X = la version courante du
+ * composant (la cible de la mise à jour annulée, affichée par le centre) ;
+ * absente → « inconnue » (le squelette du texte reste exact, jamais
+ * « undefined »). Épinglé caractère par caractère par
+ * frontend/tests/updates-center.mjs.
+ */
+function rollbackConfirmText(version) {
+    const x = (version === null || version === undefined || String(version).trim() === '')
+        ? 'inconnue' : String(version);
+    return "la base et la configuration reviennent à l'état d'avant la mise à jour "
+        + x + ' ; ce qui a été écrit depuis est perdu ; indisponibilité ~1-2 min';
+}
+
+/** Libellé français d'un job selon son kind et son mode. */
+function jobKindLabel(kind, mode) {
+    if (kind === 'hub') return 'Mise à jour du Hub';
+    if (kind === 'rollback') return 'Retour arrière';
+    if (kind === 'app' && mode === 'install') return 'Installation';
+    return 'Mise à jour';
+}
+
+/**
+ * Badge/état d'une ligne de la liste des apps du centre — priorité :
+ * job actif du sujet (ce qui tourne est la vérité du moment), puis
+ * drapeaux de fiche (atelier, non gérée, distante — la soumission serait
+ * refusée), puis check GitHub (à mettre à jour / à jour), puis état
+ * inconnu (sobre, jamais un badge inventé).
+ */
+function appRowState(app, activeJob, check) {
+    if (activeJob && !activeJob.terminal) {
+        if (activeJob.state === 'blocked_host_step') {
+            return { key: 'host', label: 'Étape hôte requise', cls: 'bg-warning text-dark' };
+        }
+        return { key: 'running', label: 'En cours', cls: 'bg-primary' };
+    }
+    if (app && app.is_workshop) return { key: 'workshop', label: 'En atelier', cls: 'bg-info' };
+    if (app && app.is_unmanaged) return { key: 'unmanaged', label: 'Non gérée', cls: 'bg-secondary' };
+    if (app && app.is_remote) return { key: 'remote', label: 'Distante', cls: 'bg-secondary' };
+    if (check && typeof check === 'object') {
+        if (check.update_available === true) {
+            return { key: 'update', label: 'À mettre à jour', cls: 'bg-warning text-dark' };
+        }
+        if (check.update_available === false) {
+            return { key: 'ok', label: 'À jour', cls: 'bg-success' };
+        }
+    }
+    return { key: 'unknown', label: 'État inconnu', cls: 'bg-secondary' };
+}
+
+/**
+ * Les lignes de la liste des apps du centre — PURE, testée par
+ * frontend/tests/updates-center.mjs. Fusion de trois sources, sans rien
+ * déduire : la fiche (getAllApps — version, drapeaux, éligibilité), le
+ * miroir (jobs — job actif du sujet, verdict du dernier réussi pour la
+ * version courante), le check GitHub (update-check — cible). Les apps non
+ * actives ou non approuvées sont exclues (mêmes critères que le cockpit).
+ *
+ * rollback : {slug → {can_rollback, rollback_target}} brut de
+ * GET /api/admin/updates/apps/{slug}. Rend [{slug, name, currentVersion,
+ * targetVersion, state:{key,label,cls}, updatable, canRollback,
+ * rollbackTarget}], trié par nom.
+ */
+function appUpdateRows(apps, jobs, checks, rollback) {
+    const list = Array.isArray(apps) ? apps : [];
+    const jobList = Array.isArray(jobs) ? jobs : [];
+    const checkMap = (checks && typeof checks === 'object') ? checks : {};
+    const rollbackMap = (rollback && typeof rollback === 'object') ? rollback : {};
+    const rows = [];
+    list.forEach(function (app) {
+        if (!app || !app.slug) return;
+        if (app.is_active === false) return;
+        if (app.approval_status === 'pending' || app.approval_status === 'rejected') return;
+        const mine = jobList.filter(function (j) { return j && j.subject === app.slug; });
+        const activeJob = mine.find(function (j) { return !j.terminal; }) || null;
+        const succeeded = mine.filter(function (j) {
+            return j && j.terminal && j.state === 'succeeded';
+        });
+        const lastSucceeded = succeeded.length ? succeeded[succeeded.length - 1] : null;
+        const verdict = (lastSucceeded && lastSucceeded.verdict
+            && typeof lastSucceeded.verdict === 'object') ? lastSucceeded.verdict : null;
+        const currentVersion = (verdict && verdict.to_version)
+            || (typeof app.version === 'string' && app.version) || null;
+        const plan = (activeJob && activeJob.plan && typeof activeJob.plan === 'object')
+            ? activeJob.plan : null;
+        const check = checkMap[app.slug];
+        const targetVersion = (plan && plan.to_version)
+            || (check && check.update_available === true && check.latest_version)
+            || null;
+        const rb = mapRollbackStatus(rollbackMap[app.slug]);
+        const manageable = !app.is_workshop && !app.is_unmanaged && !app.is_remote;
+        rows.push({
+            slug: app.slug,
+            name: app.name || app.slug,
+            currentVersion: currentVersion,
+            targetVersion: targetVersion,
+            state: appRowState(app, activeJob, check),
+            // Bouton « Mettre à jour » : toute fiche gérable sans job actif
+            // (le moteur fait foi — already_up_to_date est un verdict,
+            // pas un refus) ; un job en file interdit la double soumission.
+            updatable: manageable && !activeJob,
+            canRollback: rb.canRollback,
+            rollbackTarget: rb.rollbackTarget,
+        });
+    });
+    rows.sort(function (a, b) {
+        return String(a.name).localeCompare(String(b.name), 'fr');
+    });
+    return rows;
+}
+
+/**
+ * L'historique du centre : les jobs TERMINAUX du miroir (l'ordre reçu est
+ * conservé — le plus récent d'abord côté backend). Chaque ligne porte le
+ * badge pré-calqué, le libellé kind/mode, les versions from→to (verdict
+ * puis champ versions) et la durée (finished − created, en secondes ;
+ * null si les horodatages manquent ou ne se parsent pas).
+ */
+function historyRows(jobs) {
+    const jobList = Array.isArray(jobs) ? jobs : [];
+    const rows = [];
+    jobList.forEach(function (job) {
+        if (!job || !job.id || job.terminal !== true) return;
+        const badge = jobBadge(job.state);
+        const verdict = (job.verdict && typeof job.verdict === 'object') ? job.verdict : {};
+        const versions = (job.versions && typeof job.versions === 'object') ? job.versions : {};
+        const from = verdict.from_version || versions.from || null;
+        const to = verdict.to_version || versions.to || null;
+        let durationSec = null;
+        const created = job.created_at ? new Date(job.created_at).getTime() : NaN;
+        const finished = job.finished_at ? new Date(job.finished_at).getTime() : NaN;
+        if (Number.isFinite(created) && Number.isFinite(finished) && finished >= created) {
+            durationSec = Math.round((finished - created) / 1000);
+        }
+        rows.push({
+            id: job.id,
+            kind: job.kind,
+            mode: job.mode || null,
+            kindLabel: jobKindLabel(job.kind, job.mode),
+            subject: job.subject || '',
+            stateLabel: badge.label,
+            stateClass: badge.cls,
+            state: job.state || '',
+            fromVersion: (typeof from === 'string' && from) ? from : null,
+            toVersion: (typeof to === 'string' && to) ? to : null,
+            durationSec: durationSec,
+            finishedAt: job.finished_at || null,
+        });
+    });
+    return rows;
+}
+
+/**
+ * Le verdict d'un job TERMINAL → message du panneau de suivi ({title,
+ * body, tone}) — l'affichage LOCAL du centre. Les notifications admins
+ * (UserMessage + SSE) sont celles du backend (tâche 2) : ce mapping ne
+ * les duplique pas, il verbalise le verdict déjà affiché à l'écran.
+ * État actif (ni terminal ni blocked_host_step) ou vue absente → null
+ * (rien à dire).
+ */
+function jobVerdictMessage(job) {
+    if (!job || typeof job !== 'object') return null;
+    const state = String(job.state || '');
+    // Terminal par drapeau (vue miroir) OU par état (tolérant aux vues
+    // compactes) — un état actif n'a pas de verdict à afficher.
+    if (job.terminal !== true && TERMINAL_STATES.indexOf(state) < 0
+            && state !== 'blocked_host_step') return null;
+    const subject = (typeof job.subject === 'string' && job.subject) ? job.subject : '';
+    const isHub = job.kind === 'hub';
+    const who = isHub ? 'Le Hub' : subject;
+    const verdict = (job.verdict && typeof job.verdict === 'object') ? job.verdict : {};
+    const remedy = (typeof job.remedy === 'string' && job.remedy) ? job.remedy : null;
+    switch (state) {
+        case 'succeeded': {
+            const to = (typeof verdict.to_version === 'string' && verdict.to_version)
+                ? verdict.to_version : null;
+            const body = isHub
+                ? ('Mise à jour du Hub terminée' + (to ? ' — version ' + to + '.' : '.'))
+                : (who + ' est à jour' + (to ? ' (version ' + to + ').' : '.'));
+            return { title: 'Mise à jour', body: body, tone: 'success' };
+        }
+        case 'failed':
+            return {
+                title: 'Mise à jour',
+                body: who + ' : mise à jour en échec' + (remedy ? ' — ' + remedy : '') + '.',
+                tone: 'danger',
+            };
+        case 'rolled_back': {
+            const from = (typeof verdict.from_version === 'string' && verdict.from_version)
+                ? verdict.from_version : null;
+            return {
+                title: 'Mise à jour',
+                body: who + ' : échec, retour arrière effectué — '
+                    + (from ? 'restauré en version ' + from + '.' : 'état antérieur restauré.'),
+                tone: 'danger',
+            };
+        }
+        case 'rollback_failed':
+            return {
+                title: 'Mise à jour',
+                body: who + ' : échec du retour arrière — le point de restauration est '
+                    + 'conservé, suivez la procédure manuelle'
+                    + (remedy ? ' : ' + remedy : '') + '.',
+                tone: 'danger',
+            };
+        case 'cancelled':
+            return {
+                title: 'Mise à jour',
+                body: who + ' : job annulé — rien n\'a été modifié.',
+                tone: 'info',
+            };
+        case 'blocked_host_step':
+            return {
+                title: 'Mise à jour',
+                body: who + ' : étape hôte à faire sur la machine'
+                    + (remedy ? ' — ' + remedy : '') + ', puis recontrôlez.',
+                tone: 'warning',
+            };
+        default:
+            return null;
+    }
 }

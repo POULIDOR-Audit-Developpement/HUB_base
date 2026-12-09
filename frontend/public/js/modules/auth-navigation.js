@@ -212,8 +212,10 @@ function showDashboard() {
 
     // Badge navbar « mise à jour disponible » (admins only) : appelé ici
     // plutôt qu'au DOMContentLoaded pour que currentUser (/auth/me) soit
-    // chargé — le gate is_admin de initSystemUpdateBadge n'y sonde l'API
-    // que pour les admins (sinon 401/403 récurrents dans le journal).
+    // chargé — le gate is_admin n'y sonde la route du centre (GET
+    // /api/admin/updates/status, livraison 4 — l'endpoint legacy répondait
+    // 200 « unreachable », la nouvelle verbalise en 503) que pour les
+    // admins (sinon 401/403 récurrents dans le journal).
     if (typeof initSystemUpdateBadge === 'function') initSystemUpdateBadge();
 
     loadApps();
