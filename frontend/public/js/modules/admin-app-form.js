@@ -726,7 +726,10 @@ async function handleSaveApp(event) {
             const sharedMsg = isSharedService ? ' (API partagée M2M)' : '';
             showToast('Succès', `Application créée${sharedMsg}`, 'success');
             if (data.git_repo_url) {
-                triggerDeploy(data.slug).catch(() => {}); // erreur déjà toastée
+                // Installation par le moteur en une transaction serveur :
+                // fiche approuvée, ports du Hub, job suivi jusqu'au verdict
+                // (modale de plan, journal, toasts — admin-app-deploy.js).
+                triggerInstall(data.slug).catch(() => {}); // erreur déjà toastée
             }
             // Rafraîchissements en arrière-plan, non bloquants
             refreshTokenAfterAppChange('création', true).catch(() => {});

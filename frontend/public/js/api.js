@@ -330,6 +330,12 @@ class HubAPI {
                 const error = await response.json().catch(() => ({ detail: 'Erreur serveur' }));
                 // Gérer les erreurs de validation Pydantic (detail peut être un tableau)
                 let errorMessage = 'Erreur serveur';
+                // Format 422 du proxy de mise à jour (livraison 3) : corps
+                // plat {message, reason_key} — la raison est exposée aux
+                // appelants comme celle des portes certificat.
+                if (!error.detail && typeof error.message === 'string' && error.message) {
+                    errorMessage = error.message;
+                }
                 if (error.detail) {
                     if (Array.isArray(error.detail)) {
                         // Erreur de validation Pydantic (format simplifié : field + message)
@@ -350,9 +356,12 @@ class HubAPI {
                 }
                 const err = new Error(errorMessage);
                 // reason_key exposé aux appelants pour les portes métier
-                // (certification des apps) — sans effet sur les chemins string/array
+                // (certification des apps, refus du moteur) — sans effet sur
+                // les chemins string/array
                 if (error.detail && !Array.isArray(error.detail) && typeof error.detail === 'object') {
                     err.reason_key = error.detail.reason_key;
+                } else if (error.reason_key) {
+                    err.reason_key = error.reason_key;
                 }
                 throw err;
             }
@@ -2004,17 +2013,76 @@ class HubAPI {
         });
     }
 
-    // ===== Déploiement automatique =====
-    async deployApp(slug) {
-        return this.request(`/apps/${encodeURIComponent(slug)}/deploy`, { method: 'POST' });
+    // ===== Mise à jour / installation par le moteur (livraison 3, tâche 12) =====
+    // Le Hub est le seul interlocuteur : ces méthodes parlent aux routes du
+    // proxy de mise à jour (/api/admin/updates/...), jamais au démon hôte.
+
+    /** Soumet la mise à jour d'une app (202 UpdateJobView ; 422 {message,
+     * reason_key}, 409, 503 → throw, reason_key exposé). */
+    async submitAppUpdate(slug) {
+        return this.request(`/admin/updates/apps/${encodeURIComponent(slug)}`, { method: 'POST' });
     }
 
-    async getAppDeployStatus(slug) {
-        return this.request(`/apps/${encodeURIComponent(slug)}/deploy/status`);
+    /** Installe une app du catalogue en une transaction serveur (202
+     * UpdateJobView ; mêmes refus que la mise à jour). */
+    async submitAppInstall(slug) {
+        return this.request(`/admin/updates/apps/${encodeURIComponent(slug)}/install`, { method: 'POST' });
     }
 
-    async getAppDeployPrecheck(slug) {
-        return this.request(`/apps/${encodeURIComponent(slug)}/deploy/precheck`);
+    /** Les jobs du miroir, le plus récent d'abord — {jobs: [UpdateJobView]}.
+     * params : {active, subject, limit}. */
+    async listUpdateJobs(params = {}) {
+        const qs = new URLSearchParams();
+        if (params.active) qs.set('active', '1');
+        if (params.subject) qs.set('subject', params.subject);
+        if (params.limit) qs.set('limit', String(params.limit));
+        const query = qs.toString();
+        return this.request('/admin/updates/jobs' + (query ? '?' + query : ''));
+    }
+
+    /** La vue complète d'un job (verdict, remedy) — même shape que la liste. */
+    async getUpdateJob(id) {
+        return this.request(`/admin/updates/jobs/${encodeURIComponent(id)}`);
+    }
+
+    /** Les événements d'un job (suivi incrémental seq > after). */
+    async updateJobEvents(id, after) {
+        return this.request(`/admin/updates/jobs/${encodeURIComponent(id)}/events?after=${encodeURIComponent(after || 0)}`);
+    }
+
+    /** Le journal d'une étape ({step, offset, next_offset, lines}). */
+    async updateJobLog(id, step, offset) {
+        const qs = new URLSearchParams();
+        if (step) qs.set('step', step);
+        if (offset) qs.set('offset', String(offset));
+        const query = qs.toString();
+        return this.request('/admin/updates/jobs/' + encodeURIComponent(id) + '/log'
+            + (query ? '?' + query : ''));
+    }
+
+    /** Approuve le plan d'un job awaiting_approval avec les valeurs des
+     * clés missing_required (NON secrètes). */
+    async approveUpdateJob(id, values) {
+        return this.request(`/admin/updates/jobs/${encodeURIComponent(id)}/approve`, {
+            method: 'POST',
+            body: JSON.stringify({ values: values || {} }),
+            headers: { 'Content-Type': 'application/json' },
+        });
+    }
+
+    /** Recontrôle après l'étape hôte (409 si le job n'est pas blocked_host_step). */
+    async recheckUpdateJob(id) {
+        return this.request(`/admin/updates/jobs/${encodeURIComponent(id)}/recheck`, { method: 'POST' });
+    }
+
+    /** Reprend un job interrompu (409 sinon). */
+    async resumeUpdateJob(id) {
+        return this.request(`/admin/updates/jobs/${encodeURIComponent(id)}/resume`, { method: 'POST' });
+    }
+
+    /** Annule un job (409 s'il est en cours d'exécution). */
+    async cancelUpdateJob(id) {
+        return this.request(`/admin/updates/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
     }
 
     // ===== Atelier (vue santé) =====
