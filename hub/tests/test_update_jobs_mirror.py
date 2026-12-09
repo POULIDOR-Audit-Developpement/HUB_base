@@ -228,6 +228,22 @@ def test_verdict_notification_wording_per_verdict():
         _Row(state="rolled_back", verdict={"reason": "santé ko"}), {})
     assert rolled_back["priority"] == "warning"
 
+    # Un retour MANUEL du Hub (kind="rollback", subject="hub") se nomme
+    # « du Hub » comme un job kind=hub — le libellé suit le SUJET, jamais
+    # le kind (livraison 5) : le titre disait « pour « hub » » avec le
+    # sujet brut, le body parlait de « l'application ».
+    hub_rolled_back = verdict_notification(
+        _Row(kind="rollback", subject="hub", state="rolled_back"), {})
+    assert hub_rolled_back["priority"] == "warning"
+    assert hub_rolled_back["title"] == "Retour arrière du Hub effectué"
+    assert ("le Hub a été restauré dans son état précédent"
+            in hub_rolled_back["body"])
+
+    hub_rollback_failed = verdict_notification(
+        _Row(kind="rollback", subject="hub", state="rollback_failed"), {})
+    assert hub_rollback_failed["priority"] == "urgent"
+    assert hub_rollback_failed["title"] == "Retour arrière du Hub en échec"
+
     cancelled = verdict_notification(_Row(state="cancelled", verdict={}), {})
     assert cancelled["priority"] == "info"
 
