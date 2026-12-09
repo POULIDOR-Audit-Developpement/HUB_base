@@ -23,11 +23,10 @@ n'appelle que ces routes.
   update_identity) + audit des comptes (update_apps_adopted).
 
 Communs (patron routes/system_update.py) : un client NEUF par appel
-(get_engine), la route lit le jeton atelier ELLE-MÊME
-(_read_atelier_token) avant tout échange — absent ⇒ 503
-TOKEN_MISSING_DETAIL (« jeton d'atelier absent »), à distinguer du 503
-moteur injoignable (EngineUnreachable, hint systemctl status
-hubctl-update). EngineError 400/404 — refus nominal du moteur, « journal
+(construit ici d'UNE SEULE lecture du jeton atelier,
+_read_atelier_token) — absent ⇒ 503 TOKEN_MISSING_DETAIL (« jeton
+d'atelier absent »), à distinguer du 503 moteur injoignable
+(EngineUnreachable, hint systemctl status hubctl-update). EngineError 400/404 — refus nominal du moteur, « journal
 absent » : ruling de revue du client — est restitué tel quel (code +
 corps) ; tout autre code hors contrat ⇒ 502 verbalisable. log_action ne
 commite pas : chaque route mutante audite PUIS commite, sans jamais
@@ -50,7 +49,7 @@ from app.routes.audit import log_action
 from app.routes.system_update import TOKEN_MISSING_DETAIL, UNREACHABLE_HINT
 from app.schemas import UpdateJobView
 from app.update_engine import EngineClient, EngineError, EngineUnreachable, \
-    get_engine
+    _header_safe
 from app.update_identity import adoption_scan
 
 logger = logging.getLogger("hub.updates")
@@ -84,15 +83,29 @@ class SourceUpdateRequest(BaseModel):
 
 
 def _engine_for_request() -> EngineClient:
-    """Le client du moteur après lecture du jeton PAR LA ROUTE : fichier
-    absent/illisible ⇒ 503 TOKEN_MISSING_DETAIL (« jeton d'atelier
-    absent »), message distinct de celui du moteur injoignable — le front
-    verbalise les deux différemment."""
+    """Le client du moteur après lecture du jeton PAR LA ROUTE — une
+    SEULE lecture, réutilisée pour construire le client (get_engine
+    relirait le fichier pour rien).
+
+    Fichier absent/illisible ou vide ⇒ 503 TOKEN_MISSING_DETAIL (« jeton
+    d'atelier absent »), à distinguer du 503 moteur injoignable — le
+    front verbalise les deux différemment. Présent mais inutilisable
+    comme en-tête (non ASCII, contrôle) ⇒ même conduite que get_engine
+    (ruling du client) : l'état du moteur est inconnu, 503 verbalisé sur
+    le jeton, avant tout échange.
+    """
     settings = get_settings()
     token = _read_atelier_token(settings.atelier_service_token_file)
     if not token:
         raise HTTPException(status_code=503, detail=TOKEN_MISSING_DETAIL)
-    return get_engine()
+    if not _header_safe(token):
+        raise HTTPException(
+            status_code=503,
+            detail=f"Jeton atelier inutilisable comme en-tête HTTP côté "
+                   f"Hub ({settings.atelier_service_token_file}) — "
+                   f"resynchronisez-le")
+    return EngineClient(settings.update_service_url, token,
+                        timeout=settings.update_engine_timeout)
 
 
 def _unreachable_503(e: EngineUnreachable) -> HTTPException:
@@ -231,7 +244,10 @@ async def _run_job_action(request: Request, admin: User, db: AsyncSession,
     L'audit porte le résultat du POST (response_status), y compris un
     refus restitué (400/404/409) : cible = sujet connu du miroir (slug
     d'app, « hub » pour le Hub — l'identifiant du job reste dans les
-    détails), l'identifiant brut sinon.
+    détails), l'identifiant brut sinon ; quand le sujet est une app, le
+    slug est AUSSI posé sur `source_app_slug` (pattern du parc :
+    log_action retourne l'entrée, apps.py m2m_heal pose le slug avant le
+    commit — colonne 50, même troncature que pour l'en-tête X-Slug).
     """
     engine = _engine_for_request()
     try:
@@ -246,9 +262,11 @@ async def _run_job_action(request: Request, admin: User, db: AsyncSession,
         row = await db.get(UpdateJob, job_id)
         target = row.subject if row is not None else job_id
         details = f"{row.kind} {job_id}" if row is not None else job_id
-        await log_action(db, admin.id, audit_action,
-                         target=str(target)[:100], details=details,
-                         request=request, response_status=status)
+        entry = await log_action(db, admin.id, audit_action,
+                                 target=str(target)[:100], details=details,
+                                 request=request, response_status=status)
+        if row is not None and row.kind == "app":
+            entry.source_app_slug = str(row.subject)[:50]
         await db.commit()
     except Exception as e:  # noqa: BLE001 — l'audit ne masque pas la réponse
         logger.warning(f"audit « {audit_action} » impossible : {e}")
@@ -354,15 +372,18 @@ async def set_update_source(
         if e.status not in RESTITUTED_ERROR_STATUSES:
             raise _off_contract_502(e)
         status, payload = e.status, e.body  # 400 : URL invalide, PAT mal formé
-    try:
-        details = f"url={body.url}" if body.url is not None \
-            else "url inchangée"
-        await log_action(db, current_admin.id, "update_source_changed",
-                         target="update-source", details=details,
-                         request=request, response_status=status)
-        await db.commit()
-    except Exception as e:  # noqa: BLE001 — l'audit ne masque pas la réponse
-        logger.warning(f"audit update_source_changed impossible : {e}")
+    if body.url is not None or body.pat is not None:
+        # Corps vide = lecture déguisée du réglage : rien n'a changé, rien
+        # à auditer.
+        try:
+            details = f"url={body.url}" if body.url is not None \
+                else "url inchangée"
+            await log_action(db, current_admin.id, "update_source_changed",
+                             target="update-source", details=details,
+                             request=request, response_status=status)
+            await db.commit()
+        except Exception as e:  # noqa: BLE001 — l'audit ne masque pas la réponse
+            logger.warning(f"audit update_source_changed impossible : {e}")
     return _passthrough(status, payload)
 
 
@@ -381,7 +402,9 @@ async def adopt_update_apps(
     update_apps_adopted avec les comptes.
 
     adoption_scan n'écrit pas seul : log_action puis commit font de
-    l'adoption une unité de travail complète (fiches d'identité + audit).
+    l'adoption une unité de travail complète (fiches d'identité + audit) ;
+    si cette écriture échoue, la route répond 500 (rien n'est persisté) —
+    jamais un 200 qui prétendrait le succès.
     """
     result = await adoption_scan(db)
     try:
@@ -391,6 +414,18 @@ async def adopt_update_apps(
                     f"unresolved={len(result.get('unresolved', []))}",
             request=request, response_status=200)
         await db.commit()
-    except Exception as e:  # noqa: BLE001 — l'audit ne masque pas le résultat
-        logger.warning(f"audit update_apps_adopted impossible : {e}")
+    except Exception as e:  # noqa: BLE001 — erreur de persistance explicite
+        # Le commit a échoué : les identités résolues NE sont PAS
+        # persistées. Rendre 200 ferait croire à une adoption enregistrée —
+        # rollback puis 500 verbalisé, le rapport d'adoption reste dans la
+        # réponse (informative, pas un accusé de succès).
+        logger.warning(f"persistance de l'adoption impossible : {e}")
+        await db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "message": "adoption appliquée mais non persistée — "
+                           "relancez (erreur d'écriture côté Hub)",
+                "report": result,
+            }) from e
     return result

@@ -42,6 +42,21 @@ SOURCE_URL = "https://github.com/acme/parc.git"
 # Hint verbatim des 503 moteur injoignable (contrat front).
 UNREACHABLE_HINT = "systemctl status hubctl-update"
 
+# Les HUIT routes qui parlent au moteur (pas /adopt — scan local) : les
+# deux 503 (jeton absent, moteur injoignable) sont éprouvés sur TOUTES,
+# avec des corps valides pour les POST/PUT qui en exigent un (sinon la
+# validation 422 précède le handler).
+ENGINE_CALLS = (
+    ("get", f"{PREFIX}/jobs/{JOB_ID}/events?after=0", None),
+    ("get", f"{PREFIX}/jobs/{JOB_ID}/log?offset=0", None),
+    ("post", f"{PREFIX}/jobs/{JOB_ID}/approve", {"values": {}}),
+    ("post", f"{PREFIX}/jobs/{JOB_ID}/recheck", None),
+    ("post", f"{PREFIX}/jobs/{JOB_ID}/resume", None),
+    ("post", f"{PREFIX}/jobs/{JOB_ID}/cancel", None),
+    ("get", f"{PREFIX}/source", None),
+    ("put", f"{PREFIX}/source", {"url": SOURCE_URL, "pat": PAT}),
+)
+
 
 def _use_engine(monkeypatch, tmp_path, token=TOKEN):
     """Pointe settings vers un moteur fictif + un fichier token (patron
@@ -243,6 +258,28 @@ async def test_approve_audits_and_passes_through(client, admin_token,
     assert audit.user_id == admin_user.id
     assert audit.target == "exemple-app"  # le sujet (app), pas l'id brut
     assert JOB_ID in audit.details
+    # Le sujet est une app : le slug est AUSSI posé sur source_app_slug
+    # (pattern du parc, apps.py m2m_heal).
+    assert audit.source_app_slug == "exemple-app"
+
+
+async def test_job_action_audit_source_app_slug_only_for_apps(
+        client, admin_token, async_session, tmp_path, monkeypatch):
+    """Job « hub » : l'audit porte target=hub mais PAS de source_app_slug
+    (le slug n'est posé que quand le sujet est une app)."""
+    _use_engine(monkeypatch, tmp_path)
+    hub_id = "20261209-073200-hub-hub-cd34"
+    await _seed_job(async_session, job_id=hub_id, kind="hub", subject="hub")
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(f"{ENGINE_HOST}/jobs/{hub_id}/cancel").respond(
+            200, json={"job": {"id": hub_id, "state": "cancelled"}})
+        r = await client.post(f"{PREFIX}/jobs/{hub_id}/cancel",
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    audits = await _audits(async_session, "update_job_cancelled")
+    assert len(audits) == 1
+    assert audits[0].target == "hub"
+    assert audits[0].source_app_slug is None
 
 
 async def test_cancel_409_passthrough(client, admin_token, async_session,
@@ -287,21 +324,12 @@ async def test_engine_off_contract_502_not_audited(client, admin_token,
 async def test_engine_unreachable_503(client, admin_token, async_session,
                                       tmp_path, monkeypatch):
     """Moteur injoignable (ConnectError) → 503 avec le hint verbatim sur
-    TOUTES les routes qui lui parlent (lecture temps réel, actions,
+    TOUTES les routes qui lui parlent (suivi temps réel, actions,
     réglage Source)."""
     _use_engine(monkeypatch, tmp_path)
     admin = get_auth_header(admin_token)
-    calls = (
-        ("get", f"{PREFIX}/jobs/{JOB_ID}/events?after=0", None),
-        ("get", f"{PREFIX}/jobs/{JOB_ID}/log?offset=0", None),
-        ("post", f"{PREFIX}/jobs/{JOB_ID}/approve", {"values": {}}),
-        ("post", f"{PREFIX}/jobs/{JOB_ID}/recheck", None),
-        ("post", f"{PREFIX}/jobs/{JOB_ID}/resume", None),
-        ("post", f"{PREFIX}/jobs/{JOB_ID}/cancel", None),
-        ("get", f"{PREFIX}/source", None),
-        ("put", f"{PREFIX}/source", {"url": SOURCE_URL, "pat": PAT}),
-    )
-    for verb, path, body in calls:
+    assert len(ENGINE_CALLS) == 8  # garde : aucune route moteur oubliée
+    for verb, path, body in ENGINE_CALLS:
         with respx.mock(assert_all_called=False) as mock:
             getattr(mock, verb)(
                 f"{ENGINE_HOST}{path[len(PREFIX):].split('?')[0]}").mock(
@@ -315,17 +343,12 @@ async def test_engine_unreachable_503(client, admin_token, async_session,
 async def test_token_missing_503(client, admin_token, tmp_path, monkeypatch):
     """Jeton atelier absent → 503 TOKEN_MISSING_DETAIL (« jeton d'atelier
     absent »), DISTINCT du 503 moteur injoignable : la route lit le jeton
-    elle-même avant tout échange."""
+    elle-même avant tout échange — sur TOUTES les routes qui lui
+    parlent."""
     _no_token(monkeypatch, tmp_path)
     admin = get_auth_header(admin_token)
-    calls = (
-        ("get", f"{PREFIX}/jobs/{JOB_ID}/events", None),
-        ("get", f"{PREFIX}/jobs/{JOB_ID}/log", None),
-        ("post", f"{PREFIX}/jobs/{JOB_ID}/approve", {"values": {}}),
-        ("get", f"{PREFIX}/source", None),
-        ("put", f"{PREFIX}/source", {}),
-    )
-    for verb, path, body in calls:
+    assert len(ENGINE_CALLS) == 8  # garde : aucune route moteur oubliée
+    for verb, path, body in ENGINE_CALLS:
         kwargs = {"json": body} if body is not None else {}
         r = await getattr(client, verb)(path, headers=admin, **kwargs)
         assert r.status_code == 503, path
@@ -370,6 +393,33 @@ async def test_put_source_never_echoes_pat(client, admin_token, admin_user,
     assert PAT not in (audit.request_path or "")
 
 
+async def test_put_source_noop_not_audited(client, admin_token,
+                                           async_session, tmp_path,
+                                           monkeypatch):
+    """PUT /source sans url ni pat : rien n'a changé — le réglage est
+    rendu (passthrough du moteur) mais AUCUN audit update_source_changed ;
+    un changement suivant est bien audité."""
+    _use_engine(monkeypatch, tmp_path)
+    headers = get_auth_header(admin_token)
+    current = {"url": SOURCE_URL, "pat_set": False}
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.put(f"{ENGINE_HOST}/source").mock(side_effect=[
+            httpx.Response(200, json=current),
+            httpx.Response(200, json={"url": SOURCE_URL, "pat_set": True}),
+        ])
+        r_noop = await client.put(f"{PREFIX}/source", json={}, headers=headers)
+        r_change = await client.put(f"{PREFIX}/source",
+                                    json={"url": SOURCE_URL}, headers=headers)
+    assert r_noop.status_code == 200
+    assert r_noop.json() == current
+    assert r_change.status_code == 200
+    assert route.call_count == 2  # le no-op parle quand même au moteur
+    audits = await _audits(async_session, "update_source_changed")
+    assert len(audits) == 1  # seul le changement
+    assert audits[0].response_status == 200
+    assert SOURCE_URL in audits[0].details
+
+
 # ── Adoption du parc ────────────────────────────────────────────────────────
 
 
@@ -396,6 +446,39 @@ async def test_adopt_audits_counts(client, admin_token, admin_user,
     assert audits[0].response_status == 200
     assert "adopted=2" in audits[0].details
     assert "unresolved=1" in audits[0].details
+
+
+async def test_adopt_persistence_failure_is_500(client, admin_token,
+                                                async_session,
+                                                monkeypatch):
+    """Échec d'écriture de l'adoption (log_action lève) → 500 verbalisé —
+    JAMAIS un 200 qui prétendrait une adoption persistée ; le rapport
+    d'adoption reste dans la réponse, à titre informatif."""
+    async def adoption_scan(db):
+        return {"adopted": ["app-a"],
+                "unresolved": [{"slug": "app-b", "reason": "no_remote",
+                                "remedy": "déclarer un dépôt"}]}
+
+    async def raising_log_action(*args, **kwargs):
+        raise RuntimeError("écriture impossible")
+
+    monkeypatch.setattr("app.routes.updates.adoption_scan", adoption_scan)
+    monkeypatch.setattr("app.routes.updates.log_action", raising_log_action)
+    r = await client.post(f"{PREFIX}/adopt",
+                          headers=get_auth_header(admin_token))
+    assert r.status_code == 500
+    body = r.json()
+    assert "non persistée" in body["detail"]["message"]
+    assert "relancez" in body["detail"]["message"]
+    # Le rapport d'adoption est informatif, pas un accusé de succès : le
+    # code 500 porte le mensonge impossible.
+    assert body["detail"]["report"] == {"adopted": ["app-a"],
+                                        "unresolved": [{"slug": "app-b",
+                                                        "reason": "no_remote",
+                                                        "remedy":
+                                                            "déclarer un "
+                                                            "dépôt"}]}
+    assert await _audits(async_session, "update_apps_adopted") == []
 
 
 # ── Sécurité : admin only ───────────────────────────────────────────────────
