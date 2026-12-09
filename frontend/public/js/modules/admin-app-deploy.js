@@ -2,37 +2,52 @@
 // Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 /**
- * Hub Application — Suivi multi-déploiements (spéc 2026-09-17-ajout-app-fiable)
+ * Hub Application — suivi des jobs du moteur de mise à jour (livraison 3,
+ * tâche 12).
  *
- * Un seul polling global pour tous les déploiements suivis (_deployWatch).
- * La modal est purement visuelle : la fermer n'interrompt rien, un toast
- * annonce chaque fin (succès/échec). Remplace l'ancienne modal captrice
- * mono-slug (polling 2s jusqu'à 20 min).
+ * Le Hub est le seul interlocuteur : soumission (POST /api/admin/updates/
+ * apps/{slug}[/install]) puis suivi par le MIROIR (listUpdateJobs), jamais
+ * le démon hôte. Règle front : plan puis confirmation — un job en
+ * `awaiting_approval` ouvre la modale de plan (planRows + champs pour les
+ * clés `missing_required`, boutons Approuver / Annuler) ; `blocked_host_step`
+ * affiche le remède + « Recontrôler » ; `interrupted` propose « Reprendre » ;
+ * verdict → toast. Journal `<pre>` alimenté par updateJobLog.
  *
- * Pipeline inchangé côté serveur : git clone → .env → make build && make up → health.
+ * Un seul suivi à la fois (_jobWatch) : poll 2 s, SUSPENDU quand l'onglet
+ * est caché (pollShouldRun), plafond 2 h. Fermer la modale n'interrompt
+ * rien — un toast annonce le verdict.
  */
 
-const DEPLOY_POLL_MS = 2000;
-const DEPLOY_MAX_WAIT_MS = 30 * 60 * 1000; // 30 min (file d'attente + builds longs)
+const JOB_POLL_MS = 2000;
 
-let _deployPollTimer = null;
-const _deployWatch = new Map(); // slug -> { startedAt, lastStatus }
+let _jobWatch = null; // { jobId, slug, startedAt, timer, lastState, lastStep, logStep, planOpened, onChange, onFinish, resolve }
 
-function _deployModalEl() {
-    let modalEl = document.getElementById('deployModal');
+function _badgeHtml(badge) {
+    return '<span class="badge ' + badge.cls + '">' + escapeHtml(badge.label) + '</span>';
+}
+
+// ── Modale de suivi ─────────────────────────────────────────────────────────
+
+function _ensureJobModal() {
+    let modalEl = document.getElementById('updateJobModal');
     if (!modalEl) {
         modalEl = document.createElement('div');
         modalEl.className = 'modal fade';
-        modalEl.id = 'deployModal';
+        modalEl.id = 'updateJobModal';
         modalEl.tabIndex = -1;
         modalEl.innerHTML = `
             <div class="modal-dialog modal-lg modal-dialog-scrollable">
                 <div class="modal-content">
                     <div class="modal-header">
-                        <h5 class="modal-title"><i class="bi bi-rocket-takeoff me-2"></i>Déploiements</h5>
+                        <h5 class="modal-title" id="jobWatchTitle"></h5>
                         <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                     </div>
-                    <div class="modal-body" id="deployModalBody"></div>
+                    <div class="modal-body">
+                        <div class="d-flex align-items-center mb-2" id="jobWatchStatus"></div>
+                        <div id="jobWatchActions"></div>
+                        <pre id="jobWatchLog" class="bg-light border rounded p-2 font-monospace mb-0"
+                             style="max-height:220px;overflow:auto;font-size:.75rem"></pre>
+                    </div>
                     <div class="modal-footer">
                         <span class="small text-muted me-auto">Le suivi continue si vous fermez — un toast vous préviendra.</span>
                         <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fermer</button>
@@ -45,163 +60,315 @@ function _deployModalEl() {
     return modalEl;
 }
 
-/** Enregistre un slug au suivi (idempotent) et démarre la boucle si besoin. */
-async function watchDeploy(slug) {
-    if (!_deployWatch.has(slug)) {
-        _deployWatch.set(slug, { startedAt: Date.now(), lastStatus: null });
+function _renderJobModal(job) {
+    const modalEl = _ensureJobModal();
+    modalEl.querySelector('#jobWatchTitle').textContent =
+        (job.mode === 'install' ? 'Installation de ' : 'Mise à jour de ') + (job.subject || '');
+    const step = stepLabel(job.step);
+    modalEl.querySelector('#jobWatchStatus').innerHTML =
+        _badgeHtml({ label: job.stateLabel, cls: job.stateClass })
+        + (step ? '<span class="text-muted small">' + escapeHtml(step) + '</span>' : '');
+
+    // Actions contextuelles : remède d'étape hôte, reprise d'interruption.
+    let actions = '';
+    if (job.state === 'blocked_host_step') {
+        actions = '<div class="alert alert-warning mb-2">'
+            + '<strong>Étape hôte à faire sur la machine :</strong> '
+            + escapeHtml(job.remedy || 'sudo ./install.sh')
+            + ' — puis recontrôlez.</div>'
+            + '<button type="button" class="btn btn-warning mb-2" id="jobRecheckBtn">Recontrôler</button>';
+    } else if (job.state === 'interrupted') {
+        actions = '<div class="alert alert-warning mb-2">Job interrompu (redémarrage du Hub ?) — reprenez-le.</div>'
+            + '<button type="button" class="btn btn-warning mb-2" id="jobResumeBtn">Reprendre</button>';
     }
-    _startPollLoop();
-}
-
-function _stopPollLoopIfEmpty() {
-    if (_deployWatch.size === 0 && _deployPollTimer) {
-        clearInterval(_deployPollTimer);
-        _deployPollTimer = null;
-    }
-}
-
-function _startPollLoop() {
-    if (_deployPollTimer) return;
-    _deployPollTimer = setInterval(_pollAll, DEPLOY_POLL_MS);
-    _pollAll();
-}
-
-/** Un tick = un poll de chaque slug suivi. Toast à l'état terminal. */
-async function _pollAll() {
-    for (const [slug, state] of Array.from(_deployWatch.entries())) {
-        try {
-            const payload = await api.getAppDeployStatus(slug);
-            const current = payload && payload.current;
-            const status = current ? current.status : null;
-            const changed = status !== state.lastStatus;
-            state.lastStatus = status;
-
-            // Rafraîchir la modal si elle est ouverte (elle est optionnelle)
-            const modalEl = document.getElementById('deployModal');
-            if (modalEl && modalEl.classList.contains('show')) _renderDeployList();
-
-            if ((status === 'success' || status === 'failed') && changed) {
-                if (status === 'success') {
-                    showToast('Déploiement terminé', slug + ' est en ligne.', 'success');
-                    if (typeof loadAdminData === 'function') loadAdminData().catch(() => {});
-                    if (typeof loadApps === 'function') loadApps();
-                } else {
-                    const step = current && current.current_step ? ' (étape : ' + current.current_step + ')' : '';
-                    showToast('Déploiement en échec', slug + ' : échec' + step + ". Relancez depuis l'admin.", 'danger');
-                }
-                _deployWatch.delete(slug);
-                _stopPollLoopIfEmpty();
-                continue;
+    const box = modalEl.querySelector('#jobWatchActions');
+    box.innerHTML = actions;
+    const recheckBtn = box.querySelector('#jobRecheckBtn');
+    if (recheckBtn) {
+        recheckBtn.addEventListener('click', async () => {
+            recheckBtn.disabled = true;
+            try {
+                await api.recheckUpdateJob(job.id);
+                showToast('Mise à jour', 'Recontrôle lancé — le moteur poursuit.', 'info');
+            } catch (e) {
+                recheckBtn.disabled = false;
+                showToast('Mise à jour', e.message, 'danger');
             }
-            if (Date.now() - state.startedAt > DEPLOY_MAX_WAIT_MS) {
-                showToast('Suivi arrêté', slug + ' : délai de suivi dépassé. Le déploiement continue en arrière-plan.', 'warning');
-                _deployWatch.delete(slug);
-                _stopPollLoopIfEmpty();
+        });
+    }
+    const resumeBtn = box.querySelector('#jobResumeBtn');
+    if (resumeBtn) {
+        resumeBtn.addEventListener('click', async () => {
+            resumeBtn.disabled = true;
+            try {
+                await api.resumeUpdateJob(job.id);
+                showToast('Mise à jour', 'Reprise lancée — le moteur poursuit.', 'info');
+            } catch (e) {
+                resumeBtn.disabled = false;
+                showToast('Mise à jour', e.message, 'danger');
             }
-        } catch (e) { /* erreur transitoire : retentée au tick suivant */ }
+        });
     }
 }
 
-/** Liste simple des déploiements suivis (en cours ou en file d'attente). */
-function _renderDeployList() {
-    const body = document.getElementById('deployModalBody');
-    if (!body) return;
-    if (_deployWatch.size === 0) {
-        body.innerHTML = '<p class="text-muted small mb-0">Aucun déploiement en cours.</p>';
-        return;
-    }
-    body.innerHTML = Array.from(_deployWatch.keys()).map(slug =>
-        '<div class="border rounded p-2 mb-2" data-deploy-slug="' + escapeHtml(slug) + '">' +
-            '<div class="d-flex justify-content-between align-items-center">' +
-                '<strong class="small">' + escapeHtml(slug) + '</strong>' +
-                '<span class="badge bg-primary"><span class="spinner-border spinner-border-sm me-1"></span>Déploiement</span>' +
-            '</div>' +
-            '<div class="progress mt-2" style="height:4px;">' +
-                '<div class="progress-bar progress-bar-striped progress-bar-animated w-100"></div>' +
-            '</div>' +
-            '<div class="text-muted" style="font-size:12px;">En cours ou en file d\'attente (pool de déploiements)…</div>' +
-        '</div>').join('');
-}
+// ── Modale de plan (awaiting_approval — plan puis confirmation) ─────────────
 
-/** Ouvre la modal et suit le slug. Fermer la modal n'arrête pas le suivi. */
-async function openDeployModal(slug) {
-    await watchDeploy(slug);
-    _renderDeployList();
-    bootstrap.Modal.getOrCreateInstance(_deployModalEl()).show();
-}
-
-/**
- * Precheck avant toute mise en place (feat 2026-10-11).
- *
- * Si un prérequis manque (repo inaccessible, Makefile/.env absent, outils ou
- * droits d'écriture du conteneur, ports/subnet…), la modale de déploiement
- * n'est PAS ouverte : une modale d'information liste les éléments en échec.
- * Le POST serveur rejoue lui-même le precheck (défense en profondeur).
- */
-function _precheckStatusIcon(status) {
-    if (status === 'ok') return '<i class="bi bi-check-circle-fill text-success me-2"></i>';
-    if (status === 'warn') return '<i class="bi bi-exclamation-triangle-fill text-warning me-2"></i>';
-    if (status === 'skipped') return '<i class="bi bi-dash-circle text-muted me-2"></i>';
-    return '<i class="bi bi-x-circle-fill text-danger me-2"></i>';
-}
-
-function _showDeployBlockersModal(slug, checks) {
-    let modalEl = document.getElementById('deployBlockersModal');
+function _ensurePlanModal() {
+    let modalEl = document.getElementById('updatePlanModal');
     if (!modalEl) {
         modalEl = document.createElement('div');
         modalEl.className = 'modal fade';
-        modalEl.id = 'deployBlockersModal';
+        modalEl.id = 'updatePlanModal';
         modalEl.tabIndex = -1;
+        // Décision BLOQUANTE (« plan puis confirmation ») : pas de croix, pas
+        // d'Échap, pas de clic extérieur — la modale ne se ferme qu'après
+        // Approuver ou Annuler le job (les deux boutons du footer). La config
+        // est posée EN DUR à l'instanciation (au-dessous) ET en attributs :
+        // elle ne dépend ni du DOM ni d'une instanciation antérieure.
         modalEl.innerHTML = `
             <div class="modal-dialog modal-lg modal-dialog-scrollable">
                 <div class="modal-content">
                     <div class="modal-header">
-                        <h5 class="modal-title"><i class="bi bi-shield-exclamation me-2"></i>Déploiement impossible</h5>
-                        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                        <h5 class="modal-title"><i class="bi bi-clipboard-check me-2"></i>Plan proposé par le moteur</h5>
                     </div>
-                    <div class="modal-body" id="deployBlockersBody"></div>
+                    <div class="modal-body">
+                        <p class="mb-2">Aucune action n'est menée avant votre confirmation. Vérifiez le plan ci-dessous.</p>
+                        <div id="updatePlanRows"></div>
+                        <div id="updatePlanInputs"></div>
+                    </div>
                     <div class="modal-footer">
-                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fermer</button>
+                        <button type="button" class="btn btn-outline-danger" id="updatePlanCancel">Annuler le job</button>
+                        <button type="button" class="btn btn-primary" id="updatePlanApprove">Approuver</button>
                     </div>
                 </div>
             </div>`;
         document.body.appendChild(modalEl);
     }
-    const body = modalEl.querySelector('#deployBlockersBody');
-    const rows = checks.map(c =>
-        '<div class="border rounded p-2 mb-2">' +
-            '<div class="d-flex align-items-start">' + _precheckStatusIcon(c.status) +
-                '<div><strong class="small">' + escapeHtml(c.label) + '</strong>' +
-                (c.detail ? '<div class="text-muted" style="font-size:12px;white-space:pre-wrap;">' + escapeHtml(c.detail) + '</div>' : '') +
-                '</div></div></div>').join('');
-    const failed = checks.filter(c => c.status === 'fail').length;
-    body.innerHTML =
-        '<p class="mb-2">Les prérequis de déploiement de <strong>' + escapeHtml(slug) +
-        '</strong> ne sont pas tous réunis (' + failed + ' en échec). ' +
-        'Corrigez les points ci-dessous puis relancez.</p>' + rows;
-    bootstrap.Modal.getOrCreateInstance(modalEl).show();
+    return modalEl;
 }
 
-async function triggerDeploy(slug) {
-    // 1. Precheck : la modale de mise en place n'est proposée que si tout est prêt.
-    let pre;
+function _showPlanModal(job) {
+    const modalEl = _ensurePlanModal();
+    const rows = planRows(job.plan);
+    modalEl.querySelector('#updatePlanRows').innerHTML = rows.length
+        ? '<table class="table table-sm mb-2"><tbody>' + rows.map(r =>
+            '<tr><td class="text-muted" style="width:38%">' + escapeHtml(r.label)
+            + '</td><td>' + escapeHtml(r.value) + '</td></tr>').join('')
+            + '</tbody></table>'
+        : '<p class="text-muted">Le moteur n\'expose pas de détail de plan pour ce job.</p>';
+
+    // Un champ de saisie pour chaque clé .env à compléter (missing_required) :
+    // les valeurs voyagent dans approve {values} — non secrètes (le moteur
+    // refuse tout secret dans la demande). Les clés passent en contexte
+    // d'ATTRIBUT (for=, id=, data-plan-key=) : escapeAttr (convention
+    // utils.js — escapeHtml ne neutralise pas les guillemets).
+    const missing = rows.filter(r => r.label === '.env à compléter').map(r => r.value);
+    const inputsBox = modalEl.querySelector('#updatePlanInputs');
+    inputsBox.innerHTML = missing.length
+        ? '<div class="border rounded p-2 mb-2"><div class="fw-bold small mb-2">Clés .env à compléter :</div>'
+            + missing.map(k => '<label class="form-label small mb-0" for="planInput_' + escapeAttr(k) + '">'
+                + escapeHtml(k) + '</label>'
+                + '<input class="form-control form-control-sm mb-2" type="text" id="planInput_'
+                + escapeAttr(k) + '" data-plan-key="' + escapeAttr(k) + '">').join('')
+            + '</div>'
+        : '';
+
+    const approveBtn = modalEl.querySelector('#updatePlanApprove');
+    const cancelBtn = modalEl.querySelector('#updatePlanCancel');
+
+    approveBtn.onclick = async () => {
+        const values = {};
+        inputsBox.querySelectorAll('input[data-plan-key]').forEach(inp => {
+            if (inp.value.trim()) values[inp.getAttribute('data-plan-key')] = inp.value.trim();
+        });
+        approveBtn.disabled = true;
+        try {
+            await api.approveUpdateJob(job.id, values);
+            bootstrap.Modal.getOrCreateInstance(modalEl).hide();
+            showToast('Mise à jour', 'Plan approuvé — le moteur poursuit le job.', 'success');
+        } catch (e) {
+            approveBtn.disabled = false;
+            showToast('Mise à jour', e.message, 'danger');
+        }
+    };
+    cancelBtn.onclick = async () => {
+        cancelBtn.disabled = true;
+        try {
+            await api.cancelUpdateJob(job.id);
+            bootstrap.Modal.getOrCreateInstance(modalEl).hide();
+            showToast('Mise à jour', 'Annulation demandée — le moteur arrête le job.', 'info');
+        } catch (e) {
+            cancelBtn.disabled = false;
+            showToast('Mise à jour', e.message, 'danger');
+        }
+    };
+    // Instanciation explicite : décision bloquante — pas d'Échap, pas de
+    // clic extérieur (cf. commentaire de _ensurePlanModal).
+    bootstrap.Modal.getOrCreateInstance(
+        modalEl, { backdrop: 'static', keyboard: false }).show();
+}
+
+// ── Suivi (poll miroir) ─────────────────────────────────────────────────────
+
+function _toastVerdict(slug, job, isInstall) {
+    const action = isInstall ? 'Installation' : 'Mise à jour';
+    if (job.isSuccess) {
+        showToast(action, slug + (isInstall ? ' est installée.' : ' est à jour.'), 'success');
+    } else if (job.state === 'cancelled') {
+        showToast(action, slug + ' : job annulé — rien n\'a été modifié.', 'info');
+    } else if (job.state === 'rolled_back') {
+        showToast(action, slug + ' : échec, retour arrière effectué — l\'app est restée en ' + (job.verdict && job.verdict.from_version ? job.verdict.from_version : 'version précédente') + '.', 'danger');
+    } else if (job.isFailure) {
+        showToast(action, slug + ' : échec' + (job.remedy ? ' — ' + job.remedy : '') + '.', 'danger');
+    }
+}
+
+function _endWatch(w, job) {
+    if (_jobWatch === w) _jobWatch = null;
+    if (w.timer) clearInterval(w.timer);
+    if (typeof w.onFinish === 'function') {
+        try { w.onFinish(job); } catch (e) { /* callback d'affichage : jamais bloquant */ }
+    }
+    if (w.resolve) w.resolve(job || null);
+}
+
+async function _appendJobLog(jobId, step) {
     try {
-        pre = await api.getAppDeployPrecheck(slug);
-    } catch (e) {
-        showToast('Déploiement', 'Precheck indisponible : ' + e.message + ' — déploiement non lancé.', 'warning');
-        return false;
+        const data = await api.updateJobLog(jobId, step, 0);
+        const lines = (data && Array.isArray(data.lines)) ? data.lines : [];
+        if (!lines.length) return;
+        const pre = document.getElementById('jobWatchLog');
+        if (!pre || !_jobWatch || _jobWatch.jobId !== jobId) return;
+        const text = lines.map(l => (typeof l === 'string')
+            ? l : (((l && (l.message || l.msg)) != null) ? String(l.message || l.msg) : JSON.stringify(l))).join('\n');
+        if (!text) return;
+        pre.textContent += (pre.textContent ? '\n' : '') + '[' + step + '] ' + text;
+        pre.scrollTop = pre.scrollHeight;
+    } catch (e) { /* journal pas encore écrit pour cette étape : au tick suivant */ }
+}
+
+async function _jobTick() {
+    const w = _jobWatch;
+    if (!w) return;
+    if (!pollShouldRun(document.visibilityState, Date.now() - w.startedAt)) {
+        // Onglet caché : polling suspendu — mais le plafond de 2 h compte le
+        // temps RÉEL (startedAt fixe) : le temps passé caché le consomme.
+        // Visible et plafond dépassé : abandon du SUIVI — le job, lui,
+        // continue.
+        if (document.visibilityState === 'visible') {
+            const slug = w.slug;
+            _endWatch(w, null);
+            showToast('Suivi arrêté', slug + ' : suivi dépassé (2 h) — le job continue côté moteur.', 'warning');
+        }
+        return;
     }
-    if (pre && pre.ready === false) {
-        _showDeployBlockersModal(slug, pre.checks || []);
-        return false;
-    }
-    // 2. Prérequis OK : lancement + suivi.
+    let job;
     try {
-        const resp = await api.deployApp(slug);
-        await openDeployModal(slug);
-        return true;
-    } catch (e) {
-        showToast('Déploiement', e.message, 'warning');
-        return false;
+        const data = await api.listUpdateJobs({ subject: w.slug, limit: 25 });
+        const mine = ((data && data.jobs) || []).find(j => j && j.id === w.jobId);
+        // Le job a quitté les actifs (verdict entre deux polls) : vue complète.
+        job = mapJobView(mine || await api.getUpdateJob(w.jobId));
+    } catch (e) { return; } // erreur transitoire : retentée au tick suivant
+    if (!job || !job.id || _jobWatch !== w) return;
+
+    // Journal en direct : les nouveaux événements du moteur (seq croissants)
+    // alimentent le <pre> à chaque tick — updateJobEvents (contrat T7).
+    try {
+        const ev = await api.updateJobEvents(w.jobId, w.eventsAfter);
+        const list = (ev && Array.isArray(ev.events)) ? ev.events : [];
+        if (list.length) {
+            const pre = document.getElementById('jobWatchLog');
+            const text = list.map(e => (typeof e === 'string')
+                ? e : (((e && (e.message || e.msg || e.text)) != null)
+                    ? String(e.message || e.msg || e.text) : JSON.stringify(e))).join('\n');
+            const lastSeq = Number(list[list.length - 1].seq);
+            w.eventsAfter = Number.isFinite(lastSeq)
+                ? lastSeq : w.eventsAfter + list.length;
+            if (text && pre && _jobWatch === w) {
+                pre.textContent += (pre.textContent ? '\n' : '') + text;
+                pre.scrollTop = pre.scrollHeight;
+            }
+        }
+    } catch (e) { /* événements pas encore écrits : au tick suivant */ }
+
+    _renderJobModal(job);
+    if (job.step && job.step !== w.logStep) {
+        w.logStep = job.step;
+        _appendJobLog(job.id, job.step);
     }
+    if (job.state !== w.lastState || job.step !== w.lastStep) {
+        const step = stepLabel(job.step);
+        if (step && !job.terminal) showToast(w.slug, step, 'info');
+        w.lastState = job.state;
+        w.lastStep = job.step;
+        if (typeof w.onChange === 'function') {
+            try { w.onChange(job); } catch (e) { /* callback d'affichage */ }
+        }
+    }
+    if (job.isAwaitingApproval && !w.planOpened) {
+        w.planOpened = true;
+        _showPlanModal(job);
+    }
+    if (job.terminal) {
+        const slug = w.slug;
+        const onChange = w.onChange;
+        _toastVerdict(slug, job, job.mode === 'install');
+        _endWatch(w, job);
+        if (typeof onChange === 'function') {
+            try { onChange(job); } catch (e) { /* callback d'affichage */ }
+        }
+    }
+}
+
+/**
+ * Suit un job soumis (poll du miroir 2 s, pause onglet caché, plafond 2 h).
+ * opts : {onChange(job), onFinish(job)} — callbacks d'affichage (bandeau
+ * d'activité, rechargements) : jamais bloquants. Rend une Promise résolue
+ * avec la vue finale (ou null si le suivi est abandonné au plafond).
+ */
+function watchJob(view, opts) {
+    opts = opts || {};
+    // Un seul suivi à la fois : le nouveau remplace l'ancien (qui continue
+    // côté moteur — le verdict de l'ancien ne sera plus toasté).
+    if (_jobWatch) _endWatch(_jobWatch, null);
+    if (!view || !view.id) return Promise.resolve(null);
+    _jobWatch = {
+        jobId: view.id, slug: view.subject || '', startedAt: Date.now(),
+        timer: null, lastState: view.state, lastStep: view.step,
+        logStep: undefined, planOpened: false, eventsAfter: 0,
+        onChange: opts.onChange, onFinish: opts.onFinish, resolve: null,
+    };
+    // Le journal du job précédent ne doit jamais se mélanger au courant.
+    const previousLog = document.getElementById('jobWatchLog');
+    if (previousLog) previousLog.textContent = '';
+    _renderJobModal(view);
+    bootstrap.Modal.getOrCreateInstance(_ensureJobModal()).show();
+    const p = new Promise(resolve => { if (_jobWatch) _jobWatch.resolve = resolve; });
+    _jobWatch.timer = setInterval(_jobTick, JOB_POLL_MS);
+    _jobTick();
+    return p;
+}
+
+/** Soumet la mise à jour d'une app puis la suit. Rend la vue finale (ou null). */
+async function triggerDeploy(slug, opts) {
+    let view;
+    try {
+        view = await api.submitAppUpdate(slug); // 202 UpdateJobView ; 422/409/503 → throw
+    } catch (e) {
+        showToast('Mise à jour', e.message, 'warning');
+        return null;
+    }
+    return watchJob(view, opts);
+}
+
+/** Soumet l'installation d'une app du catalogue puis la suit (idem). */
+async function triggerInstall(slug, opts) {
+    let view;
+    try {
+        view = await api.submitAppInstall(slug); // 202 UpdateJobView ; refus → throw
+    } catch (e) {
+        showToast('Installation', e.message, 'warning');
+        return null;
+    }
+    return watchJob(view, opts);
 }

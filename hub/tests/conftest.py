@@ -218,7 +218,7 @@ def settings():
     fuie par un test précédent) traverse les frontières de test. github_token :
     muté sans restauration par test_github_catalog (TestRefresh) — sa fuite faisait
     gagner le champ env sur la valeur DB dans test_workshop_service
-    (deploy_service._get_github_token) ; masquée jusqu'à 3.88.1 par le
+    (host_commands.get_github_token) ; masquée jusqu'à 3.88.1 par le
     get_settings.cache_clear() de test_vpn, exposée depuis sa suppression.
     """
     s = get_settings()
@@ -298,6 +298,23 @@ def _stop_session_cleanup_task():
     force_stop_cleanup_task()
 
 
+@pytest.fixture(autouse=True)
+def _quiet_update_engine(monkeypatch):
+    """Le moteur de mise à jour n'est JAMAIS appelé pour de vrai en test :
+    ``update_jobs_mirror.get_engine`` rend un client fictif sans job actif
+    (garde-fou atelier ↔ moteur, livraison 3 tâche 11 ; boucle miroir).
+    Les tests qui scriptent des jobs surchargent eux-mêmes
+    ``app.update_jobs_mirror.get_engine`` (pattern _FakeEngine de
+    test_workshop_service)."""
+    from app import update_jobs_mirror as _mirror
+
+    class _QuietEngine:
+        async def list_jobs(self, *, active=False, compact=True):
+            return []
+
+    monkeypatch.setattr(_mirror, "get_engine", lambda: _QuietEngine())
+
+
 @pytest.fixture(scope="function")
 async def client(async_engine, async_session) -> AsyncGenerator[AsyncClient, None]:
     """Client HTTP de test avec base de données en mémoire"""
@@ -319,7 +336,7 @@ def no_publish(monkeypatch):
     """Neutralise la publication routing (regenerate) — compteur d'appels.
 
     Patche la source (app.routing_service.regenerate — résolue par les hooks à
-    import local : apps.py, deploy_service.py, main.py) ET la référence du
+    import local : apps.py, host_commands.py, main.py) ET la référence du
     router (app.routes.routing.regenerate). Fixture conftest partagée."""
     calls = {"n": 0}
 

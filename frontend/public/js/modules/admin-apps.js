@@ -539,8 +539,10 @@ function renderAppsTableRow(app) {
             </button>
         `;
     } else {
-        // Déployer : même condition d'affichage que l'ancien bouton ; les
-        // prechecks/bloqueurs restent gérés par triggerDeploy (admin-app-deploy.js).
+        // Mettre à jour via le moteur : même condition d'affichage que
+        // l'ancien bouton ; le plan puis la confirmation sont gérés par
+        // triggerDeploy (admin-app-deploy.js) — une app déjà à jour est
+        // refusée par le moteur (409/422 verbalisés).
         const canDeploy = Boolean(app.git_repo_url) && (!app.last_deployment || app.last_deployment.status !== 'success');
         actionsHtml = `
             <button class="btn btn-sm btn-primary me-1" data-action="openAppDetail" data-arg1="${escapeHtml(app.slug)}" title="Ouvrir la fiche de l'application">
@@ -553,8 +555,8 @@ function renderAppsTableRow(app) {
                 <ul class="dropdown-menu dropdown-menu-end">
                     ${canDeploy ? `
                     <li>
-                        <button class="dropdown-item" type="button" data-action="triggerDeploy" data-arg1="${escapeHtml(app.slug)}" title="Déployer automatiquement (clone, .env, build, démarrage)">
-                            ${hubIcon('rocket')}<span class="ms-1">Déployer</span>
+                        <button class="dropdown-item" type="button" data-action="triggerDeploy" data-arg1="${escapeHtml(app.slug)}" title="Mettre à jour via le moteur (plan puis confirmation)">
+                            ${hubIcon('rocket')}<span class="ms-1">Mettre à jour</span>
                         </button>
                     </li>
                     ` : ''}

@@ -442,7 +442,7 @@ function pollSystemUpdateJob() {
                 job = await api.getSystemUpdateJob();
             } catch (e) {
                 // Hub en redémarrage : erreur transitoire ignorée mais
-                // comptée — retente au prochain tick (pattern pollDeployStatus).
+                // comptée — retente au prochain tick (pattern watchJob).
                 if (session !== systemUpdatePollSession) return; // session stoppée entre-temps
                 systemUpdatePollErrors += 1;
                 if (systemUpdatePollErrors >= SYSTEM_UPDATE_MAX_POLL_ERRORS) {

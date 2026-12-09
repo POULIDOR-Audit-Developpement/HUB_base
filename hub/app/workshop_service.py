@@ -8,8 +8,8 @@ APPS/X/.workshop.env (7 clés, cf. WS_ENV_KEYS) est le CONTRAT de dualité
 entre hubctl (CLI hôte) et hub-api (UI) : lecture/écriture avec les mêmes
 sémantiques. Complément : APPS/X/.workshop.overrides.env (optionnel,
 committé par l'app) surcharge l'env compose de l'atelier — sous les clés
-du contrat, cf. _ws_override_env. Pattern d'exécution : deploy_service.py
-(task asyncio, lock global, logs en DB).
+du contrat, cf. _ws_override_env. Pattern d'exécution : host_commands.py
+(task asyncio, logs en DB).
 """
 from __future__ import annotations
 
@@ -25,17 +25,18 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session_maker
-from app.deploy_service import (
+from app.host_commands import (
     DeployTimeout,
-    _git_auth_args,
-    _get_github_token,
-    _run_cmd,
-    _wait_healthy,
     apply_env_values,
     get_apps_dir,
+    get_github_token as _get_github_token,
+    git_auth_args as _git_auth_args,
+    run_cmd as _run_cmd,
+    wait_healthy as _wait_healthy,
 )
 from app.github_client import normalize_github_url
 from app.models import WorkshopOperation
+from app.update_jobs_mirror import EngineStateUnknown, engine_has_active_job
 
 logger = logging.getLogger("hub.workshop")
 
@@ -177,7 +178,7 @@ def _write_ws_env_full(path: Path, config: dict[str, str]) -> None:
     path.write_text(body)
 
 
-# ── Helpers git (via _run_cmd, safe.directory comme deploy_service) ──
+# ── Helpers git (via _run_cmd, safe.directory comme host_commands) ──
 
 async def _git(app_dir: Path, *args: str, timeout: int = T_GIT,
               auth_args: list[str] | None = None) -> str:
@@ -386,7 +387,7 @@ def _alloc_subnet() -> str | None:
 
 # ── Env compose atelier ──
 
-# Allowlist déplacée dans app.compose_env (partagée avec deploy_service) ;
+# Allowlist déplacée dans app.compose_env (partagée avec host_commands) ;
 # alias privés conservés pour les appelants historiques.
 from app.compose_env import (  # noqa: E402
     COMPOSE_ENV_ALLOWLIST as _COMPOSE_ENV_ALLOWLIST,
@@ -572,7 +573,7 @@ async def has_active_workshop_operation(db: AsyncSession, slug: str | None = Non
     return (await db.execute(q)).scalars().first() is not None
 
 
-# ── Exécution des opérations (pattern deploy_service) ──
+# ── Exécution des opérations (pattern host_commands) ──
 
 LOGS_CAP = 100_000
 _WS_MTIME_WARN_S = 60  # dualité : hubctl vient probablement d'agir
@@ -608,6 +609,36 @@ def cancel_all_workshop_operations() -> None:
     for task in list(_workshop_tasks):
         task.cancel()
     _workshop_tasks.clear()
+
+
+async def _ensure_engine_quiet(slug: str) -> None:
+    """Garde-fou atelier ↔ moteur (livraison 3, tâche 11) — fail-CLOSED,
+    décision du mainteneur du 09/12 : une opération atelier ne démarre JAMAIS
+    sur un parc dont l'état de mise à jour est inconnu.
+
+    - un job actif du moteur sur CE sujet, ou un job Hub actif (il touche
+      tout le parc) → ``engine_job_active`` ;
+    - moteur injoignable ou réponse hors contrat (démon arrêté, jeton
+      absent, timeout) → ``engine_unreachable`` : l'état est INCONNU, le
+      refus est la seule conduite sûre.
+
+    Lève ``ValueError`` verbalisée (raison en tête, conduite à tenir) — le
+    même sort que tout refus métier d'opération : ``_run_workshop_operation``
+    la journalise dans l'opération (statut failed, ❌ message). L'inverse
+    (un job refusé parce que l'atelier est actif) reste garanti par le
+    moteur lui-même.
+    """
+    try:
+        blocked = await engine_has_active_job(slug)
+    except EngineStateUnknown as e:
+        raise ValueError(
+            f"engine_unreachable : service de mise à jour injoignable "
+            f"({e}) — démarrez `hubctl-update` (systemctl start "
+            "hubctl-update) puis réessayez") from e
+    if blocked:
+        raise ValueError(
+            "engine_job_active : une mise à jour est en cours sur cette app "
+            "(moteur) — attends le verdict ou annule")
 
 
 async def start_workshop_operation(slug: str, operation: str,
@@ -657,6 +688,11 @@ async def _run_workshop_operation(op_id: int, slug: str, operation: str,
         try:
             if handler is None:
                 raise RuntimeError(f"Opération inconnue : {operation}")
+            # Garde-fou atelier ↔ moteur, UN seul point d'appel pour TOUTES
+            # les opérations mutantes du dispatch (create, update, ship,
+            # remove, recreate : toutes démarrent/arrêtent/reconstruisent
+            # des conteneurs du périmètre de l'app cible).
+            await _ensure_engine_quiet(slug)
             if operation in ("create", "update"):
                 await handler(op_id, slug, ref)
             else:

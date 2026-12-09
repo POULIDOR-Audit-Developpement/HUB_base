@@ -506,6 +506,15 @@ class Application(Base):
     # Informations sur l'hébergement de l'application
     is_remote = Column(Boolean, default=False)  # True si hébergée sur un serveur distant (pas le même que le HUB)
     registered_from_ip = Column(String(45), nullable=True)  # IP source lors de l'auto-enregistrement
+
+    # Identité de l'app sur l'hôte (système de mise à jour, spec 2026-12-06 § 16).
+    # Résolue par le Hub (update_identity.resolve_app_identity) et enregistrée
+    # sur la fiche à la soumission d'un job ou au scan d'adoption — jamais
+    # devinée par le moteur. NULL tant que l'identité n'a pas été résolue.
+    # Nullable sans défaut : l'INSERT de la migration 026 (app système) ne les porte pas.
+    host_path = Column(String(512), nullable=True)  # dossier réel de l'app sur l'hôte (APPS/<dossier>, dossier != slug possible)
+    compose_project = Column(String(100), nullable=True)  # projet Docker Compose réel (label com.docker.compose.project)
+    remote_scheme = Column(String(16), nullable=True)  # schéma de l'origine git : https | ssh | none (sans dépôt)
     
     # Système d'approbation pour l'auto-enregistrement
     approval_status = Column(SQLEnum(ApprovalStatus), default=ApprovalStatus.approved)  # pending pour les auto-register
@@ -1102,29 +1111,10 @@ class PortAllocation(Base):
     allocated_at = Column(DateTime, default=utcnow)
 
 
-class AppDeployment(Base):
-    """Déploiement automatique d'une app (clone -> .env -> build -> up -> health).
-
-    Lien par app_slug (pas de FK, cohérent avec PortAllocation).
-    Un déploiement à la fois globalement (lock asyncio dans deploy_service).
-    """
-
-    __tablename__ = "app_deployments"
-
-    id = Column(Integer, primary_key=True, index=True)
-    app_slug = Column(String(50), index=True, nullable=False)
-    status = Column(String(16), default="pending", nullable=False)  # pending|running|success|failed
-    current_step = Column(String(50), nullable=True)  # clone|env|build|up|health
-    logs = Column(Text, default="")
-    triggered_by = Column(String(100), nullable=True)  # username admin
-    started_at = Column(DateTime, default=utcnow)
-    finished_at = Column(DateTime, nullable=True)
-
-
 class WorkshopOperation(Base):
     """Opération atelier (create|update|ship|remove) pilotée depuis l'UI.
 
-    Lien par app_slug (pas de FK, cohérent avec AppDeployment/PortAllocation).
+    Lien par app_slug (pas de FK, cohérent avec PortAllocation).
     Une opération à la fois globalement (lock asyncio dans workshop_service).
     """
 
@@ -1139,6 +1129,70 @@ class WorkshopOperation(Base):
     triggered_by = Column(String(100), nullable=True)
     started_at = Column(DateTime, default=utcnow)
     finished_at = Column(DateTime, nullable=True)
+
+
+# Les 12 états qu'un job du moteur de mise à jour de l'hôte peut porter
+# (hubctl_cli/engine_journal.py et engine_tx.py). Tout job est soit terminal
+# (verdict rendu : la ligne du miroir ne bouge plus), soit non terminal (dans
+# la file, en exécution ou en attente : approbation, étape hôte, reprise).
+# Ces tuples vivent ici, à côté de la colonne `UpdateJob.state` qu'ils
+# décrivent, pour n'avoir qu'un seul point d'import (`from app.models import
+# UpdateJob, TERMINAL_STATES`) : models.py n'importe que database, donc aucun
+# risque d'import circulaire.
+# NB : ACTIVE_STATES désigne « non terminal » (même lecture que
+# `GET /jobs?active=1` du démon), un sens PLUS LARGE que la constante homonyme
+# du moteur (`preparing`, `running`, `rolling_back` : jobs en exécution, qui
+# sert à la reprise après coupure).
+TERMINAL_STATES = ("succeeded", "failed", "rolled_back", "rollback_failed", "cancelled")
+ACTIVE_STATES = (
+    "queued",
+    "preparing",
+    "awaiting_approval",
+    "blocked_host_step",
+    "running",
+    "rolling_back",
+    "interrupted",
+)
+
+
+class UpdateJob(Base):
+    """Miroir d'un job du moteur de mise à jour de l'hôte (système de mise à
+    jour, spec 2026-12-06 § 14).
+
+    La source de vérité d'un job est le journal de l'hôte (`job.json`), jamais
+    cette table : la tâche de fond `update_jobs_mirror` y recopie chaque vue du
+    démon, l'UI ne lit que le Hub. Une ligne par job du moteur — l'identifiant
+    est le sien (`AAAAMMJJ-HHMMSS-<kind>-<sujet>-<4 hex>`), pas une FK : le
+    sujet est un slug d'app ou « hub ».
+    `kind`, `subject`, `state` sont les seules colonnes obligatoires (toujours
+    connues d'un job) ; les horodatages sont ceux du moteur, jamais l'horloge
+    du Hub.
+    """
+
+    __tablename__ = "update_jobs"
+
+    id = Column(String(80), primary_key=True)  # identifiant du moteur, 75 caractères au plus (22 + kind + slug de 50)
+    kind = Column(String(10), nullable=False)  # app|hub
+    subject = Column(String(100), index=True, nullable=False)  # slug de l'app, « hub » pour le Hub
+    state = Column(String(24), index=True, nullable=False)  # cf. TERMINAL_STATES / ACTIVE_STATES
+    step = Column(String(32), nullable=True)  # identity|prechecks|fetch|…|switch|rollback|install_finalize
+    plan = Column(JSON, nullable=True)  # plan soumis à approbation (versions, .env, étapes hôte)
+    verdict = Column(JSON, nullable=True)  # reason, remedy, warnings…
+    versions = Column(JSON, nullable=True)  # {"from": …, "to": …}
+    timings = Column(JSON, nullable=True)  # durées par étape
+    mode = Column(String(16), nullable=True)  # request.mode : update|install
+    origin = Column(String(16), nullable=True)  # ui|cli — qui a déclenché le job
+    triggered_by = Column(String(100), nullable=True)  # username admin (origine ui)
+    # Défaut posé côté serveur, donc identique que la table vienne de create_all
+    # ou de la migration 074 : un INSERT SQL nu peut omettre la colonne.
+    switch_started = Column(Boolean, nullable=False, default=False, server_default="false")
+    created_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, nullable=True)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+
+    def __repr__(self):
+        return f"<UpdateJob {self.id} state='{self.state}'>"
 
 
 class M2MHealState(Base):

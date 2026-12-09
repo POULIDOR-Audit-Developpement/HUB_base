@@ -24,6 +24,14 @@ const modulePath = join(
     dirname(fileURLToPath(import.meta.url)),
     '..', 'public', 'js', 'modules', 'admin-app-detail.js'
 );
+// updates-model.js est chargé dans le MÊME eval : ses const top-level
+// (jobBadge, stepLabel, mapJobView) sont les globales lexicales dont
+// dépend appDetailDeployBadgeHtml — en production, les scripts classiques
+// partagent ce scope global lexical.
+const modelPath = join(
+    dirname(fileURLToPath(import.meta.url)),
+    '..', 'public', 'js', 'modules', 'updates-model.js'
+);
 
 // --- Stubs (le module n'accède pas au DOM au chargement) ---
 // Même sémantique que utils.js : textContent -> innerHTML échappe & < >
@@ -41,7 +49,8 @@ globalThis.parseUTCDate = isoString => {
 };
 
 (0, eval)(
-    readFileSync(modulePath, 'utf8')
+    readFileSync(modelPath, 'utf8') + '\n'
+    + readFileSync(modulePath, 'utf8')
     // Les `let`/`const` d'un eval indirect restent confinés à son scope
     // lexical : on expose les fonctions testables via un shim évalué dans
     // le même scope.
@@ -166,13 +175,17 @@ assert.ok(t.appDetailUsersBadgeHtml(['a']).includes('1 utilisateur'), 'singulier
 assert.ok(t.appDetailUsersBadgeHtml([]).includes('0 utilisateurs'));
 assert.ok(t.appDetailUsersBadgeHtml(null).includes('0 utilisateurs'));
 
-// Statut de déploiement
-assert.ok(t.appDetailDeployBadgeHtml('success').includes('text-bg-success'));
-assert.ok(t.appDetailDeployBadgeHtml('success').includes('Réussi'));
-assert.ok(t.appDetailDeployBadgeHtml('failed').includes('text-bg-danger'));
-assert.ok(t.appDetailDeployBadgeHtml('running').includes('text-bg-warning'));
+// Statut des jobs du moteur de mise à jour (12 états, updates-model —
+// livraison 3, tâche 12 : le contrat success/failed de l'ancien moteur
+// disparaît au profit de succeeded/failed + libellés du miroir).
+assert.ok(t.appDetailDeployBadgeHtml('succeeded').includes('bg-success'));
+assert.ok(t.appDetailDeployBadgeHtml('succeeded').includes('Réussie'));
+assert.ok(t.appDetailDeployBadgeHtml('failed').includes('bg-danger'));
+assert.ok(t.appDetailDeployBadgeHtml('failed').includes('Échec'));
+assert.ok(t.appDetailDeployBadgeHtml('running').includes('bg-primary'));
 assert.ok(t.appDetailDeployBadgeHtml('running').includes('En cours'));
-assert.ok(t.appDetailDeployBadgeHtml(undefined).includes('inconnu'));
+assert.ok(t.appDetailDeployBadgeHtml('awaiting_approval').includes('À approuver'));
+assert.ok(t.appDetailDeployBadgeHtml(undefined).includes('?'));
 
 // Zones scrollables (historique déploiements + changelog) : wrapper et règle CSS
 const detailSource = readFileSync(join(dirname(modulePath), 'admin-app-detail.js'), 'utf8');

@@ -108,7 +108,7 @@ var _updateBySlug = {};   // slug -> payload update-check COMPLET (toute répons
 var _activityBySlug = {}; // slug -> { label, detail?, step?, total? }
 
 // Helper global : l'activité est posée/levée par les fonctions déclencheuses
-// (runAppAction, updateApp/pollDeployStatus, deployBranch) et par le polling
+// (runAppAction, updateApp/triggerDeploy, deployBranch) et par le polling
 // du modal atelier (workshop-ui.js, chargé APRÈS ce fichier). Chaque écriture
 // re-rend le bandeau de la carte concernée.
 window.AppHealthActivity = {
@@ -626,108 +626,31 @@ async function deployBranch(slug) {
     }
 }
 
-// ─── Mise à jour (pipeline deploy : pull --ff-only → .env → build → up → health) ───
-
-var POLL_MS = 2000;
-var POLL_TIMEOUT_MS = 600000;
-var STEP_LABELS = {
-    clone: 'Récupération du code',
-    env: 'Mise à jour de la configuration',
-    build: 'Build des images',
-    up: 'Démarrage',
-    health: 'Vérification santé',
-    done: 'Terminé'
-};
-// Ordre fixe du pipeline deploy — alimente la progression « n/total » + la
-// barre du bandeau d'activité (étape hors ordre → pas de step/total).
-var _DEPLOY_STEP_ORDER = ['clone', 'env', 'build', 'up', 'health'];
-
-function pollDeployStatus(slug, deploymentId) {
-    return new Promise(function (resolve) {
-        var lastStep = null;
-        var started = Date.now();
-        var timer = setInterval(async function () {
-            // Plafond temporel évalué EN TÊTE de tick : aucune sortie anticipée
-            // (erreur réseau, id étranger) ne peut contourner le timeout.
-            if (Date.now() - started > POLL_TIMEOUT_MS) {
-                clearInterval(timer);
-                showToast('Mise à jour', 'Délai dépassé pour ' + slug + ' — vérifiez le statut du déploiement', 'danger');
-                resolve(false);
-                return;
-            }
-            var st;
-            try {
-                st = await api.getAppDeployStatus(slug);
-            } catch (e) {
-                return; // erreur transitoire : on retente au prochain tick
-            }
-            var cur = st && st.current;
-            // Ne conclure que sur LE déploiement qu'on a lancé (un autre peut passer devant)
-            if (!cur || cur.id !== deploymentId) return;
-            if (cur.current_step && cur.current_step !== lastStep) {
-                lastStep = cur.current_step;
-                var stepLabel = STEP_LABELS[cur.current_step] || cur.current_step;
-                showToast('Mise à jour', slug + ' — ' + stepLabel, 'info');
-                // Le bandeau suit l'étape courante : progression « n/5 » + barre
-                // seulement pour une étape connue du pipeline (idx < 0 → sans
-                // step/total). PAS de clear ici : le finally de updateApp est
-                // la source unique de nettoyage (succès, échec, timeout).
-                var act = { label: 'Mise à jour — ' + stepLabel };
-                var idx = _DEPLOY_STEP_ORDER.indexOf(cur.current_step);
-                if (idx >= 0) {
-                    act.step = idx + 1;
-                    act.total = _DEPLOY_STEP_ORDER.length;
-                }
-                AppHealthActivity.set(slug, act);
-            }
-            if (cur.status === 'success') {
-                clearInterval(timer);
-                showToast('Mise à jour', slug + ' est à jour', 'success');
-                loadAppsHealth();
-                resolve(true);
-            } else if (cur.status === 'failed') {
-                clearInterval(timer);
-                var logs = (cur.logs || '').slice(-300);
-                showToast('Mise à jour', slug + ' : déploiement échoué (' + (STEP_LABELS[cur.current_step] || cur.current_step || '?') + ')' + (logs ? '\n' + logs : ''), 'danger');
-                resolve(false);
-            }
-        }, POLL_MS);
-    });
-}
+// ─── Mise à jour par le moteur (livraison 3 : plan puis confirmation) ───
 
 async function updateApp(slug) {
     // Anti double-clic : une activité déjà posée sur ce slug (action ou MAJ en
     // cours) suffit — l'ancien bouton « Mettre à jour » n'est plus rendu.
     if (AppHealthActivity.get(slug)) return;
-    if (!confirm('Mettre à jour ' + slug + " ? L'application va être mise à jour, reconstruite puis redémarrée.")) return;
+    if (!confirm('Mettre à jour ' + slug + ' ? Le moteur propose un plan — aucune action n\'est menée avant votre confirmation.')) return;
+    AppHealthActivity.set(slug, { label: 'Mise à jour…' });
     try {
-        var res = await api.deployApp(slug); // 201 ; 400/409/422 → throw (message = detail)
-        showToast('Mise à jour', 'Déploiement #' + res.deployment_id + ' lancé pour ' + slug, 'info');
-        // Bandeau d'activité posé après le lancement ; pollDeployStatus le met
-        // à jour à chaque changement d'étape (libellé + progression « n/5 »).
-        AppHealthActivity.set(slug, { label: 'Mise à jour…' });
-        await pollDeployStatus(slug, res.deployment_id);
-    } catch (e) {
-        // api.request jette sur tout non-2xx sans exposer le statut ni le body.
-        // 'Erreur serveur' = body sans champ detail = le format 422 du backend
-        // (message + checks) → re-precheck pour lister les blocages. Les 400/409
-        // ont un detail lisible : affichés tels quels, sans precheck (latence).
-        var msg = (e && e.message) || 'Erreur inconnue';
-        if (msg === 'Erreur serveur') {
-            try {
-                var pre = await api.getAppDeployPrecheck(slug);
-                if (pre && Array.isArray(pre.checks)) {
-                    var ko = pre.checks.filter(function (c) { return c.status === 'fail'; })
-                        .map(function (c) { return c.label + ' : ' + (c.detail || 'KO'); })
-                        .join('\n');
-                    msg = 'Prérequis de déploiement non satisfaits pour ' + slug + (ko ? '\n' + ko : '\nCause possiblement transitoire — réessayez.');
-                }
-            } catch (_) { /* precheck indisponible : message d'origine */ }
-        }
-        showToast('Mise à jour', msg, 'danger');
+        // Le suivi complet vit dans triggerDeploy (admin-app-deploy.js) :
+        // modale de plan à awaiting_approval (Approuver/Annuler), remède +
+        // Recontrôler à blocked_host_step, Reprendre à interrupted, journal
+        // <pre>, verdict toasté. Le bandeau suit l'étape courante via le
+        // modèle front (updates-model.stepLabel) — le moteur n'a pas d'ordre
+        // fixe d'étapes : pas de progression « n/total ».
+        await triggerDeploy(slug, {
+            onChange: function (job) {
+                var label = stepLabel(job.step) || job.stateLabel;
+                AppHealthActivity.set(slug, { label: 'Mise à jour — ' + label });
+            },
+            onFinish: function () { loadAppsHealth(); },
+        });
     } finally {
-        // Source UNIQUE de nettoyage du bandeau : pollDeployStatus ne clear
-        // jamais lui-même — succès, échec ou timeout, il disparaît ici.
+        // Source UNIQUE de nettoyage du bandeau : verdict, abandon du suivi
+        // (plafond 2 h) ou refus de soumission — il disparaît ici.
         AppHealthActivity.clear(slug);
     }
 }

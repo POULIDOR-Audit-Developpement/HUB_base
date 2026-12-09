@@ -4,8 +4,8 @@
 """Tests du service auto-tag sémantique (spec 2026-11-28-auto-tag-deploy).
 
 Helper PUR `resolve_semver_tag` (aucune IO) + orchestrateur async
-`tag_deployed_app` (subprocess git mockés, pattern _FakeProc/_install_fake_exec
-de test_app_deploy.py). Contrats figés ici : idempotent (tag déjà présent →
+`tag_deployed_app` (subprocess git mockés, pattern _FakeProc/_install_fake_exec).
+Contrats figés ici : idempotent (tag déjà présent →
 skip sans push), auth par extraheader (token jamais en argv), ne lève JAMAIS.
 """
 import pytest

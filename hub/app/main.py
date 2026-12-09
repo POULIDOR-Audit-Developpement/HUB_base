@@ -27,7 +27,7 @@ from app.outbox import outbox_service
 from app.models import User, ErrorLog, utcnow
 from app.auth import get_password_hash, cleanup_expired_tokens, get_current_admin, generate_oidc_sub
 from app.config import get_settings, build_cors_config, get_instance_id
-from app.routes import auth, users, apps, service_accounts, audit, docs, events, app_backups, profiles, apps_health, messages, account_requests, snapshots, vpn, oidc, github_catalog, hub_restore, tags, user_groups, app_groups, app_deploy, workshop, jwt_keys, app_certs, pki_ca, admin_backup, atelier, vault, system_update
+from app.routes import auth, users, apps, service_accounts, audit, docs, events, app_backups, profiles, apps_health, messages, account_requests, snapshots, vpn, oidc, github_catalog, hub_restore, tags, user_groups, app_groups, workshop, jwt_keys, app_certs, pki_ca, admin_backup, atelier, vault, system_update, updates
 from app.routes import settings as settings_routes
 from app.routes import network as network_routes
 from app.routes import app_recreate
@@ -110,6 +110,7 @@ _msg_dispatch_task = None
 _outbox_worker_task = None
 _github_token_check_task = None
 _m2m_heal_task = None
+_update_jobs_mirror_task = None
 
 
 async def create_default_admin():
@@ -375,7 +376,7 @@ async def periodic_backup_scheduler():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _cleanup_task, _docker_sync_task, _log_purge_task, _backup_scheduler_task, _snapshot_scheduler_task, _msg_dispatch_task, _m2m_heal_task
+    global _cleanup_task, _docker_sync_task, _log_purge_task, _backup_scheduler_task, _snapshot_scheduler_task, _msg_dispatch_task, _m2m_heal_task, _update_jobs_mirror_task
     
     # Startup
     logger.info("🚀 Démarrage du Hub d'Authentification...")
@@ -457,6 +458,12 @@ async def lifespan(app: FastAPI):
     from app.m2m_heal import start_m2m_heal_task
     _m2m_heal_task = start_m2m_heal_task()
 
+    # Démarrer le miroir des jobs du moteur de mise à jour : recopie les vues
+    # du démon hôte dans update_jobs (spec 2026-12-06, § 14) — l'UI ne lit
+    # que le Hub, la source de vérité reste le journal de l'hôte.
+    from app.update_jobs_mirror import start_update_jobs_mirror
+    _update_jobs_mirror_task = start_update_jobs_mirror()
+
     # Démarrer le moniteur de vivacité du token GitHub (alerte admins si invalide)
     from app.github_token_monitor import periodic_github_token_check
     _github_token_check_task = asyncio.create_task(periodic_github_token_check())
@@ -515,16 +522,6 @@ async def lifespan(app: FastAPI):
             await cleanup_stale_snapshots(kill_db)
     except Exception as exc:
         logger.warning(f"⚠️ Kill-switch snapshots au démarrage a échoué: {exc}")
-
-    # Kill-switch déploiements : requalifier les pending/running orphelins (crash)
-    try:
-        from app.deploy_service import requalify_stuck_deployments
-        async with async_session_maker() as dep_db:
-            requalified = await requalify_stuck_deployments(dep_db)
-        if requalified:
-            logger.info(f"♻️ {requalified} déploiement(s) stuck requalifié(s) en échec")
-    except Exception as exc:
-        logger.warning(f"⚠️ Kill-switch déploiements au démarrage a échoué: {exc}")
 
     logger.info("✅ Hub prêt !")
     yield
@@ -594,10 +591,12 @@ async def lifespan(app: FastAPI):
             await _m2m_heal_task
         except asyncio.CancelledError:
             pass
-
-    # Annuler les déploiements automatiques en cours
-    from app.deploy_service import cancel_all_deployments
-    cancel_all_deployments()
+    if _update_jobs_mirror_task:
+        _update_jobs_mirror_task.cancel()
+        try:
+            await _update_jobs_mirror_task
+        except asyncio.CancelledError:
+            pass
 
     # Annuler les opérations atelier en cours
     from app.workshop_service import cancel_all_workshop_operations
@@ -982,11 +981,11 @@ app.include_router(app_socle_check.router)
 app.include_router(vpn.router)
 app.include_router(oidc.router)
 app.include_router(github_catalog.router)
-app.include_router(app_deploy.router)
 app.include_router(workshop.router)
 app.include_router(atelier.router)
 app.include_router(vault.router)
 app.include_router(system_update.router)
+app.include_router(updates.router)
 app.include_router(hub_restore.router)
 app.include_router(admin_backup.router)
 app.include_router(tags.router)

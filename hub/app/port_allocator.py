@@ -316,68 +316,6 @@ async def _used_subnets(db: AsyncSession, cutoff=None) -> set[str]:
     return {a.subnet for a in allocs if a.subnet}
 
 
-async def reconcile_subnet_with_docker(
-    db: AsyncSession, slug: str, allocation: PortAllocation, settings
-) -> str | None:
-    """Aligne l'allocation Hub sur le sous-réseau réel du réseau Docker vivant.
-
-    Le compose des apps épingle l'IPAM sur ${APP_SUBNET} : si l'allocation Hub
-    diverge du réseau existant (ré-allocation après purge / re-création /
-    host instable, pendant que le réseau persistait), tout `make up` tente de
-    recréer le réseau — refusé si des conteneurs tiers y sont attachés (exit 2,
-    exemple-app-3 2026-10-10), conteneurs de l'app cassés sinon
-    (« network not found », exemple-app-2-test #9).
-
-    Règle : le réseau vivant gagne. L'allocation DB est réécrite ; l'appelant
-    écrit ensuite APP_SUBNET réconcilié dans le .env (aucune divergence
-    restante → Compose ne touche plus au réseau).
-
-    - Ne s'applique qu'à l'hôte local (le scan ne reflète pas un démon distant).
-    - Un seul réseau attendu pour le projet : ambiguïté (0 ou 2+) → no-op.
-    - Best-effort : retourne le CIDR réconcilié, ou None si rien à faire.
-    """
-    if not getattr(settings, "subnet_scan_docker_enabled", True):
-        return None
-    if allocation.host != settings.get_hub_host():
-        return None
-    try:
-        subnets = await asyncio.to_thread(
-            docker_scanner.get_project_network_subnets, slug
-        )
-    except Exception as e:
-        logger.warning("Scan du réseau Docker du projet '%s' échoué : %s", slug, e)
-        return None
-    if len(subnets) != 1:
-        if len(subnets) > 1:
-            logger.warning(
-                "⚠️ Plusieurs réseaux Docker pour le projet '%s' (%s) : "
-                "réconciliation du sous-réseau ignorée.",
-                slug, ", ".join(sorted(subnets)),
-            )
-        return None
-    real = next(iter(subnets))
-    if allocation.subnet == real:
-        return None
-    warning_extra = ""
-    if is_in_daemon_default_pool(real):
-        warning_extra = (
-            f" — ⚠️ {real} est dans les POOLS PAR DÉFAUT du daemon Docker "
-            "(172.16/12, 192.168/16) : chevauchement avec les pools de la "
-            "machine hôte (F15). Migration recommandée : ré-épingler "
-            f"APP_SUBNET sur le pool dédié ({settings.app_subnet_pool}) puis "
-            "`make up` pour recréer le réseau."
-        )
-    logger.warning(
-        "🔄 Réconciliation subnet pour '%s' : allocation Hub %s → réseau Docker "
-        "vivant %s (le réseau gagne, sinon Compose le recrée et casse le déploiement)%s",
-        slug, allocation.subnet, real, warning_extra,
-    )
-    allocation.subnet = real
-    await db.commit()
-    await db.refresh(allocation)
-    return real
-
-
 def pick_free_subnet(
     used: set[str],
     *,

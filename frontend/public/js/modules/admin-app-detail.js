@@ -274,13 +274,11 @@ function appDetailUsersBadgeHtml(users) {
 }
 
 /** Badge de statut d'un déploiement : Réussi / Échoué / En cours… / brut. */
-function appDetailDeployBadgeHtml(status) {
-    switch (status) {
-        case 'success': return '<span class="badge text-bg-success">Réussi</span>';
-        case 'failed': return '<span class="badge text-bg-danger">Échoué</span>';
-        case 'running': return '<span class="badge text-bg-warning">En cours…</span>';
-        default: return '<span class="badge text-bg-light border">' + escapeHtml(status || 'inconnu') + '</span>';
-    }
+function appDetailDeployBadgeHtml(state) {
+    // Badge du moteur de mise à jour (12 états, updates-model) — fallback
+    // brut pour un état inconnu, jamais un crash.
+    const badge = jobBadge(state);
+    return '<span class="badge ' + badge.cls + '">' + escapeHtml(badge.label) + '</span>';
 }
 
 // ===== Ouverture / fermeture / routage =====
@@ -854,20 +852,21 @@ function loadAppDetailSections() {
 
 // ===== Section Mises à jour =====
 
-/** Charge (ou recharge via le bouton Actualiser) le statut de déploiement. */
+/** Charge (ou recharge via le bouton Actualiser) les jobs du moteur du sujet
+ * (miroir : actifs en tête, terminaux ensuite). */
 async function refreshAppDetailDeployments() {
     const slug = _appDetailSlug;
     if (!slug || slug === '__new__') return;
     const container = document.getElementById('appDetailDeployments');
     if (container) container.innerHTML = '<span class="text-muted">Chargement…</span>';
     try {
-        const data = await api.getAppDeployStatus(slug);
+        const data = await api.listUpdateJobs({ subject: slug, limit: 10 });
         renderAppDetailDeployments(slug, data);
     } catch (error) {
         if (_appDetailSlug !== slug) return;
         const box = document.getElementById('appDetailDeployments');
         if (box) {
-            box.innerHTML = '<span class="text-muted">Historique de déploiement indisponible : '
+            box.innerHTML = '<span class="text-muted">Historique des mises à jour indisponible : '
                 + escapeHtml(error.message || 'erreur réseau') + '</span>';
         }
         stopAppDetailPolling();
@@ -875,58 +874,57 @@ async function refreshAppDetailDeployments() {
 }
 
 /**
- * Rend le dernier déploiement (badge, durée = finished-started,
- * triggered_by, date fr) et l'historique (≤ 10 entrées, dates fr), chaque
- * entrée dans un <details> avec les logs du déploiement dans un <pre>.
- * current.status === 'running' → poll 2 s tant que la fiche est visible.
+ * Rend les jobs du moteur du sujet (vues du miroir) : le job actif en tête
+ * (badge d'état, étape courante, démarré à, déclencheur), puis l'historique
+ * des jobs terminaux (≤ 10, dates fr). Un job actif → poll 2 s tant que la
+ * fiche est visible.
  */
 function renderAppDetailDeployments(slug, data) {
     if (_appDetailSlug !== slug) return;
     const container = document.getElementById('appDetailDeployments');
     if (!container) return;
 
-    const current = data && data.current ? data.current : null;
-    const history = Array.isArray(data && data.history) ? data.history : [];
+    const jobs = Array.isArray(data && data.jobs) ? data.jobs.map(mapJobView) : [];
+    const current = jobs.find(j => j.isActive) || null;
+    const history = jobs.filter(j => j.terminal).slice(0, 10);
 
     if (!current && history.length === 0) {
-        container.innerHTML = '<span class="text-muted">Aucun déploiement enregistré pour cette application.</span>';
+        container.innerHTML = '<span class="text-muted">Aucune mise à jour enregistrée pour cette application.</span>';
         stopAppDetailPolling();
         return;
     }
 
     const parts = [];
     if (current) {
-        const duration = formatAppDetailDuration(current.started_at, current.finished_at);
-        parts.push('<div class="mb-2"><strong>Dernier déploiement :</strong> '
-            + appDetailDeployBadgeHtml(current.status)
+        const step = stepLabel(current.step);
+        const duration = formatAppDetailDuration(current.created_at, current.updated_at);
+        parts.push('<div class="mb-2"><strong>Mise à jour en cours :</strong> '
+            + appDetailDeployBadgeHtml(current.state)
             + '<span class="text-muted">'
+            + (step ? ' · ' + escapeHtml(step) : '')
             + (duration ? ' · ' + escapeHtml(duration) : '')
             + (current.triggered_by ? ' · par ' + escapeHtml(current.triggered_by) : '')
-            + ' · ' + formatAppDetailDateTime(current.started_at)
             + '</span></div>');
     }
 
     if (history.length > 0) {
-        const items = history.slice(0, 10).map(dep => {
-            const duration = formatAppDetailDuration(dep.started_at, dep.finished_at);
-            const logs = (typeof dep.logs === 'string' && dep.logs.trim()) ? dep.logs : '(aucun log)';
+        const items = history.map(job => {
+            const duration = formatAppDetailDuration(job.created_at, job.finished_at);
+            const kindLabel = job.mode === 'install' ? 'Installation' : 'Mise à jour';
             return '<details class="border-bottom pb-1 mb-1">'
-                + '<summary style="cursor:pointer">' + appDetailDeployBadgeHtml(dep.status)
-                + ' <span class="text-muted">' + formatAppDetailDateTime(dep.started_at)
+                + '<summary style="cursor:pointer">' + appDetailDeployBadgeHtml(job.state)
+                + ' <span class="text-muted">' + kindLabel
+                + ' · ' + formatAppDetailDateTime(job.finished_at || job.updated_at)
                 + (duration ? ' · ' + escapeHtml(duration) : '')
-                + (dep.triggered_by ? ' · par ' + escapeHtml(dep.triggered_by) : '')
-                + '</span></summary>'
-                + '<pre class="bg-light border rounded p-2 font-monospace" style="max-height:220px;overflow:auto;font-size:.75rem">'
-                + escapeHtml(logs)
-                + '</pre>'
-                + '</details>';
+                + (job.triggered_by ? ' · par ' + escapeHtml(job.triggered_by) : '')
+                + '</span></summary></details>';
         }).join('');
         parts.push('<div class="text-muted mb-1">Historique :</div><div class="appdetail-scroll">' + items + '</div>');
     }
 
     container.innerHTML = parts.join('');
 
-    if (current && current.status === 'running') startAppDetailDeployPoll(slug);
+    if (current) startAppDetailDeployPoll(slug);
     else stopAppDetailPolling();
 }
 
@@ -949,7 +947,7 @@ function startAppDetailDeployPoll(slug) {
             return;
         }
         try {
-            const data = await api.getAppDeployStatus(slug);
+            const data = await api.listUpdateJobs({ subject: slug, limit: 10 });
             renderAppDetailDeployments(slug, data); // redémarre/stoppe selon le statut
         } catch (error) {
             // Erreur transitoire : l'affichage est conservé, retentée au tick suivant.
