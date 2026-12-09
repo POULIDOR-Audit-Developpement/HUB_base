@@ -1,3 +1,17 @@
+## [3.127.0] - 9 décembre 2026
+
+### 🆕 Nouvelle version
+
+| Fonctionnalité | Description |
+|----------------|-------------|
+| **Centre de mises à jour** | L'onglet « Mises à jour » devient le point d'entrée unique : carte Hub (version → cible du parc, « Mettre à jour le Hub » avec plan/approbation, suivi poursuivi pendant la recréation de `hub-api`), liste des apps (badges d'état, « Mettre à jour »), panneau de suivi partagé (étapes, durées, journal en direct 2 s — pause onglet caché), historique consultable. L'interface legacy est retirée (`/update-status`, `/update`, `/update-job`, module `system-update.js`) — `GET /api/admin/system/stats` est conservé à l'URL identique pour le cockpit. |
+| **Retour manuel d'une mise à jour** | Bouton par composant quand un point de restauration existe (`can_rollback`/`rollback_target`), confirmation explicite (texte réglementaire §13), audité avec le point choisi. La base est restaurée automatiquement (DROP/replay) ; le point d'origine est conservé après un retour réussi. Requiert le moteur 0.32.0 (`kind=rollback`) côté démon. |
+| **Notifications de verdict** | Une notification unique par job aux admins actifs (réussite, échec, retour arrière, annulation, « étape hôte requise ») avec lien et diffusion temps réel ; colonnes `notified`/`restore_point`/`rollback_tags` sur `update_jobs` (migration 077, idempotente). |
+| **Routes du centre** | `POST /api/admin/updates/hub`, `POST /api/admin/updates/apps/{slug}/rollback` (`{"confirm": true}` obligatoire), `GET /api/admin/updates/apps/{slug}`, `GET /api/admin/updates/status` (passthrough du statut du parc — remplace l'ancien `update-status`). |
+
+---
+
+
 ## [3.126.1] - 9 décembre 2026
 
 ### 🔧 Consolidation des mineurs de la livraison 3
@@ -46,32 +60,6 @@
 
 > Ce fichier documente toutes les modifications apportées à la documentation et à l'API.
 > Les agents IA peuvent utiliser `/api/docs/changelog` pour consulter cet historique.
-
----
-
-## [3.126.1] - 9 décembre 2026
-
-### 🆕 Nouvelle version
-
-> ⚠️ Cette entrée a été créée automatiquement par `sync_version.py`.
-> Veuillez compléter les détails des modifications.
-
-| Fonctionnalité | Description |
-|----------------|-------------|
-| **À compléter** | Décrivez les changements de cette version |
-
----
-
-## [3.126.0] - 9 décembre 2026
-
-### 🆕 Nouvelle version
-
-> ⚠️ Cette entrée a été créée automatiquement par `sync_version.py`.
-> Veuillez compléter les détails des modifications.
-
-| Fonctionnalité | Description |
-|----------------|-------------|
-| **À compléter** | Décrivez les changements de cette version |
 
 ---
 
