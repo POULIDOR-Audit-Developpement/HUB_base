@@ -255,6 +255,18 @@ def test_verdict_notification_titles_truncated_and_hub_named():
     assert hub["action_url"] == "/admin-hub"
     app_notification = verdict_notification(_Row(), {})
     assert app_notification["action_url"] == "/admin-apps"
+    # Un retour manuel de sujet hub (kind=rollback) pointe la vue Hub —
+    # le lien suit le sujet, jamais le kind (revue finale) : le fixer sur
+    # /admin-apps (« Voir l'application ») pour un sujet sans fiche était
+    # un cul-de-sac de plus du retour hub.
+    hub_rollback = verdict_notification(_Row(kind="rollback", subject="hub",
+                                             verdict={"reason": "ok"}), {})
+    assert hub_rollback["action_url"] == "/admin-hub"
+    assert hub_rollback["action_label"] == "Voir le Hub"
+    # Un retour manuel d'app reste sur la vue des applications.
+    app_rollback = verdict_notification(_Row(kind="rollback", verdict=None),
+                                        {})
+    assert app_rollback["action_url"] == "/admin-apps"
 
 
 def test_notifying_transitions():

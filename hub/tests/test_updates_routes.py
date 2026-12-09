@@ -63,6 +63,10 @@ RESTORE_POINT = f"/journal/{ORIGIN_ID}/restore/manifest.json"
 ROLLBACK_PATH = f"{SUBMIT_PATH}/rollback"
 ROLLBACK_ID = "20261209-091500-rollback-exemple-app-ff31"
 HUB_JOB_ID = "20261209-093000-hub-hub-ab99"
+# Retour manuel du Hub (revue finale) : le sujet « hub » n'a pas de fiche
+# Application — POST /apps/hub/rollback suit l'exemption du GET.
+HUB_ROLLBACK_PATH = f"{PREFIX}/apps/hub/rollback"
+HUB_ROLLBACK_ID = "20261209-093500-rollback-hub-cc42"
 # Marqueur lisible : la moindre fuite du PAT dans la réponse ou l'audit
 # saute aux yeux.
 PAT = "ghp_PAT-MARQUEUR-jamais-echo-0123456789abcdef"
@@ -1211,6 +1215,103 @@ async def test_rollback_submits_and_audits(client, admin_token, admin_user,
     assert ORIGIN_ID in audit.details
     assert RESTORE_POINT in audit.details
     assert ROLLBACK_ID in audit.details
+
+
+async def test_rollback_hub_requires_confirmation(client, admin_token,
+                                                  async_session, tmp_path,
+                                                  monkeypatch):
+    """POST /apps/hub/rollback sans {"confirm": true} → 409 AVANT tout
+    échange : le sujet « hub » suit la même règle qu'une app (décision 7),
+    SANS fiche — l'exemption du GET (la carte Hub affiche le bouton) ne
+    saute jamais la confirmation."""
+    _use_engine(monkeypatch, tmp_path)
+    await _seed_success_with_point(async_session, job_id=HUB_JOB_ID,
+                                   kind="hub", subject="hub")
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs").respond(
+            202, json={"job": _submitted_view()})
+        for body in (None, {}, {"confirm": False}):
+            kwargs = {"json": body} if body is not None else {}
+            r = await client.post(HUB_ROLLBACK_PATH,
+                                  headers=get_auth_header(admin_token),
+                                  **kwargs)
+            assert r.status_code == 409, body
+            assert r.json()["detail"], body
+        assert not route.called  # aucun create_job sans confirmation
+    assert await async_session.get(UpdateJob, HUB_ROLLBACK_ID) is None
+    assert await _audits(async_session, "manual_rollback_requested") == []
+
+
+async def test_rollback_hub_submits(client, admin_token, admin_user,
+                                    async_session, tmp_path, monkeypatch):
+    """Le retour arrière du HUB : le sujet « hub » n'a pas de fiche
+    Application — la même exemption que le GET (l'exemption manquante
+    rendait le bouton de la carte Hub mort : 404 garanti) ; {"confirm":
+    true} + point conservé du job hub réussi → job kind=rollback
+    subject=hub soumis au moteur avec restore_of, 202 rendu en vue de
+    miroir, audit manual_rollback_requested SANS source_app_slug (le
+    sujet n'est pas une app)."""
+    await _seed_success_with_point(async_session, job_id=HUB_JOB_ID,
+                                   kind="hub", subject="hub")
+    _use_engine(monkeypatch, tmp_path)
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs").respond(
+            202, json={"job": _submitted_view(
+                id=HUB_ROLLBACK_ID, kind="rollback", subject="hub",
+                request={"restore_of": HUB_JOB_ID})})
+        r = await client.post(HUB_ROLLBACK_PATH, json={"confirm": True},
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 202
+    body = r.json()
+    assert body["id"] == HUB_ROLLBACK_ID
+    assert body["kind"] == "rollback" and body["subject"] == "hub"
+    assert body["state"] == "queued"
+    assert body["origin"] == "ui" and body["triggered_by"] == "admin"
+    # La requête : kind=rollback, subject=hub, restore_of = le job hub
+    # d'origine, sans auto-approbation.
+    sent = route.calls.last.request
+    assert json.loads(sent.content) == {
+        "kind": "rollback", "subject": "hub",
+        "dry_run": False, "auto_approve": False,
+        "restore_of": HUB_JOB_ID}
+    assert sent.headers["X-Atelier-Token"] == TOKEN
+    # Ligne miroir immédiate : origine UI et admin déclencheur posés.
+    row = await async_session.get(UpdateJob, HUB_ROLLBACK_ID)
+    assert row is not None
+    assert row.origin == "ui" and row.triggered_by == "admin"
+    assert row.state == "queued" and row.kind == "rollback"
+    # Audit : cible = hub, SANS source_app_slug (le sujet n'est pas une
+    # app — même contrat que POST /hub), point et job d'origine cités.
+    audits = await _audits(async_session, "manual_rollback_requested")
+    assert len(audits) == 1
+    audit = audits[0]
+    assert audit.target == "hub"
+    assert audit.source_app_slug is None
+    assert audit.response_status == 202
+    assert audit.user_id == admin_user.id
+    assert HUB_JOB_ID in audit.details
+    assert RESTORE_POINT in audit.details
+    assert HUB_ROLLBACK_ID in audit.details
+
+
+async def test_rollback_hub_without_restore_point_refuses(
+        client, admin_token, async_session, tmp_path, monkeypatch):
+    """Job hub réussi SANS point conservé → 409 détecté VIA LE MIROIR,
+    sans parler au moteur (même ruling que les apps)."""
+    _use_engine(monkeypatch, tmp_path)
+    await _seed_job(async_session, job_id=HUB_JOB_ID, kind="hub",
+                    subject="hub", state="succeeded",
+                    verdict={"reason": "updated"}, restore_point=None,
+                    created_at=datetime(2026, 12, 9, 9, 30, 0))
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs").respond(
+            202, json={"job": _submitted_view()})
+        r = await client.post(HUB_ROLLBACK_PATH, json={"confirm": True},
+                              headers=get_auth_header(admin_token))
+        assert r.status_code == 409
+        assert r.json()["detail"]
+        assert not route.called  # refus local : jamais le moteur
+    assert await _audits(async_session, "manual_rollback_requested") == []
 
 
 async def test_rollback_409_passthrough(client, admin_token, admin_user,

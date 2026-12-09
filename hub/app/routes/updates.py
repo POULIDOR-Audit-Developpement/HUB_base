@@ -681,11 +681,14 @@ async def rollback_app_update(
     moteur rejoue sa restauration éprouvée (base, .env, images) depuis le
     point conservé du job d'origine.
 
-    (1) 404 app inconnue du Hub ; (2) 409 sans confirmation explicite
-    ({"confirm": true} — cf. ``RollbackRequest``) ; (3) 409 sans point
-    conservé, détecté VIA LE MIROIR (``_rollback_open`` sur le dernier
-    job terminal : le Hub ne soumet pas un retour qu'il sait impossible)
-    ; (4) job ``kind=rollback`` soumis au moteur avec
+    (1) 404 app inconnue du Hub — « hub » excepté : sujet du miroir sans
+    fiche, la carte Hub du centre soumet sur la MÊME route que le GET lit
+    (l'exemption manquante rendait le bouton mort : 404 garanti) ; (2) 409
+    sans confirmation explicite ({"confirm": true} — cf.
+    ``RollbackRequest``) ; (3) 409 sans point conservé, détecté VIA LE
+    MIROIR (``_rollback_open`` sur le dernier job terminal : le Hub ne
+    soumet pas un retour qu'il sait impossible) ; (4) job
+    ``kind=rollback`` soumis au moteur avec
     ``restore_of=<job-id d'origine>`` — le moteur refuse en 400/409 si ce
     job est inconnu de lui ou sans point sur le disque : restitué tel
     quel, jamais un 502 ; (5) sur 202 : ligne miroir immédiate
@@ -693,12 +696,13 @@ async def rollback_app_update(
     ``manual_rollback_requested`` citant le point choisi et le job
     d'origine, et la vue rendue est celle du miroir.
     """
-    found = await db.execute(
-        select(Application).where(Application.slug == slug))
-    if found.scalars().first() is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Application « {slug} » inconnue du Hub.")
+    if slug != "hub":
+        found = await db.execute(
+            select(Application).where(Application.slug == slug))
+        if found.scalars().first() is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Application « {slug} » inconnue du Hub.")
     if not body.confirm:
         raise HTTPException(
             status_code=409,

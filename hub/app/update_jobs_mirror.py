@@ -193,10 +193,12 @@ def _notifying_transition(prev_state, new_state) -> bool:
     return False
 
 
-def _action_for(kind) -> tuple[str, str]:
+def _action_for(kind, subject=None) -> tuple[str, str]:
     """Le lien et son libellé selon le sujet du job : la vue des
-    applications pour une app, la vue Hub pour le Hub."""
-    if kind == "hub":
+    applications pour une app, la vue Hub pour le Hub. Un retour manuel
+    de sujet hub (``kind="rollback"``, ``subject="hub"``) pointe la vue
+    Hub comme un job kind=hub — le lien suit le SUJET, pas le kind."""
+    if kind == "hub" or subject == "hub":
         return "/admin-hub", "Voir le Hub"
     return "/admin-apps", "Voir l'application"
 
@@ -237,7 +239,7 @@ def verdict_notification(job_row, origin_view) -> Optional[dict]:
     mode = getattr(job_row, "mode", None)
     kind = getattr(job_row, "kind", None)
     subject = getattr(job_row, "subject", None) or "?"
-    action_url, action_label = _action_for(kind)
+    action_url, action_label = _action_for(kind, subject)
     motif = f" — motif : {reason}" if reason else ""
 
     if state == "succeeded":
