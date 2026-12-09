@@ -2509,6 +2509,9 @@ class UpdateJobView(BaseModel):
     (le miroir ne bouge plus). `timings` est le JSON du miroir tel quel —
     durées par étape (spec §15 : « les six étapes avec état et durée ») ;
     repris sans interprétation, absent d'une vue antérieure → None.
+    `versions` (from/to du moteur) est exposé pareil : l'historique du
+    centre le lit en repli du verdict (versions.from/to — vivant depuis
+    l'exposition, code mort avant) ; utile aux recettes T7/exports.
     """
 
     id: str
@@ -2518,6 +2521,7 @@ class UpdateJobView(BaseModel):
     step: Optional[str] = None
     plan: Optional[Dict[str, Any]] = None
     verdict: Optional[Dict[str, Any]] = None
+    versions: Optional[Dict[str, Any]] = None  # from/to, JSON du moteur
     timings: Optional[Dict[str, Any]] = None  # durées par étape (§15)
     mode: Optional[str] = None  # request.mode : update | install
     origin: Optional[str] = None  # ui | cli | legacy
@@ -2539,7 +2543,7 @@ class UpdateJobView(BaseModel):
         return cls(
             id=row.id, kind=row.kind, subject=row.subject, state=row.state,
             step=row.step, plan=row.plan, verdict=row.verdict,
-            timings=row.timings, mode=row.mode,
+            versions=row.versions, timings=row.timings, mode=row.mode,
             origin=row.origin, triggered_by=row.triggered_by,
             switch_started=bool(row.switch_started),
             created_at=row.created_at, updated_at=row.updated_at,

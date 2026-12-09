@@ -266,6 +266,9 @@ async def test_list_jobs_reads_mirror(client, admin_token, async_session):
     # timings : le JSON du miroir tel quel (durées par étape, spec §15 —
     # le bandeau de suivi n'a plus qu'une durée globale).
     assert view["timings"] == {"prechecks": 3.0, "build": 61.0}
+    # versions (from/to du moteur) : exposé tel quel — le repli
+    # versions.from/to de historyRows (front) devient vivant.
+    assert view["versions"] == {"from": "1.0.0", "to": "1.1.0"}
     assert view["created_at"] == "2026-12-09T07:30:00"
     # Verdict terminal : terminal=True, remedy = celui du verdict.
     assert jobs[0]["terminal"] is True and jobs[0]["remedy"] is None
