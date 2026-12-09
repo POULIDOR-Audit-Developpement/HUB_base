@@ -2506,7 +2506,9 @@ class UpdateJobView(BaseModel):
     ``sudo ./install.sh`` quand le job est `blocked_host_step` (l'étape
     hôte reste à faire sur la machine — même remède unique), sinon le
     remède porté par le verdict ; `terminal` reprend TERMINAL_STATES
-    (le miroir ne bouge plus).
+    (le miroir ne bouge plus). `timings` est le JSON du miroir tel quel —
+    durées par étape (spec §15 : « les six étapes avec état et durée ») ;
+    repris sans interprétation, absent d'une vue antérieure → None.
     """
 
     id: str
@@ -2516,6 +2518,7 @@ class UpdateJobView(BaseModel):
     step: Optional[str] = None
     plan: Optional[Dict[str, Any]] = None
     verdict: Optional[Dict[str, Any]] = None
+    timings: Optional[Dict[str, Any]] = None  # durées par étape (§15)
     mode: Optional[str] = None  # request.mode : update | install
     origin: Optional[str] = None  # ui | cli | legacy
     triggered_by: Optional[str] = None
@@ -2535,7 +2538,8 @@ class UpdateJobView(BaseModel):
                   else verdict.get("remedy"))
         return cls(
             id=row.id, kind=row.kind, subject=row.subject, state=row.state,
-            step=row.step, plan=row.plan, verdict=row.verdict, mode=row.mode,
+            step=row.step, plan=row.plan, verdict=row.verdict,
+            timings=row.timings, mode=row.mode,
             origin=row.origin, triggered_by=row.triggered_by,
             switch_started=bool(row.switch_started),
             created_at=row.created_at, updated_at=row.updated_at,

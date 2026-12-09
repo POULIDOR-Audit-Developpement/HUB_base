@@ -7,9 +7,9 @@
  * Vue « Mises à jour » de la page admin : carte Hub (version → cible,
  * badges d'état git, mise à jour du Hub via le moteur), liste des apps
  * (version → cible, badges, mise à jour, retour manuel), bandeau de suivi
- * partagé (alimenté par watchJob — modale, journal `<pre>`, poll 2 s,
- * pause onglet caché), historique (jobs terminaux du miroir, journal
- * consultable) et badge navbar « mise à jour disponible » (porté par la
+ * partagé (alimenté par watchJob — modale, journal `<pre>`, durées par
+ * étape quand le moteur les rend, poll 2 s, pause onglet caché),
+ * historique (jobs terminaux du miroir, journal consultable) et badge navbar « mise à jour disponible » (porté par la
  * route STRICTE du centre — seule définition depuis le retrait du
  * module legacy system-update, livraison 4).
  *
@@ -426,6 +426,11 @@ function ucRenderWatch() {
     const job = ucWatchJob;
     const step = stepLabel(job.step);
     const elapsed = ucElapsedMs(job);
+    // Durées par étape (spec §15 : « les six étapes avec état et durée »)
+    // — le JSON timings du miroir, traduit par stepTimings ; rien quand
+    // le moteur n'en rend pas encore (dégradation sobre : seule la durée
+    // globale reste affichée).
+    const stepTimes = stepTimings(job.timings);
     let html = '<div class="card border-0 shadow-sm mb-3">'
         + '<div class="card-header bg-transparent d-flex align-items-center flex-wrap gap-2">'
         + '<span><i class="bi bi-activity me-2"></i>Suivi</span>'
@@ -434,6 +439,12 @@ function ucRenderWatch() {
         + ' — ' + escapeHtml(String(job.subject || '')) + '</span>'
         + (step && !job.terminal ? '<span class="small text-muted">étape : '
             + escapeHtml(step) + '</span>' : '')
+        + (stepTimes.length
+            ? '<span class="small text-muted">étapes : '
+                + stepTimes.map(function (t) {
+                    return escapeHtml((t.label || t.key) + ' ' + ucDuration(t.sec));
+                }).join(' · ') + '</span>'
+            : '')
         + (elapsed !== null ? '<span class="small text-muted ms-auto">durée : '
             + escapeHtml(ucDuration(Math.round(elapsed / 1000))) + '</span>' : '')
         + '</div>';

@@ -10,7 +10,9 @@
  * manuel, spec §13), mapRollbackStatus (can_rollback/rollback_target),
  * jobKindLabel (libellé kind/mode), appUpdateRows (construction des lignes
  * de la liste des apps + mapping badge/état), historyRows (historique du
- * miroir), jobVerdictMessage (verdict → message/ton du panneau de suivi).
+ * miroir), jobVerdictMessage (verdict → message/ton du panneau de suivi),
+ * stepTimings (durées par étape du JSON timings, spec §15) + mapJobView
+ * (timings/versions portés vers le bandeau).
  *
  * Usage : node frontend/tests/updates-center.mjs
  */
@@ -30,7 +32,7 @@ const modulePath = join(
     + `
 ;globalThis.__updatesCenterTest = { rollbackConfirmText, mapRollbackStatus,
     jobKindLabel, appUpdateRows, historyRows, jobVerdictMessage,
-    mapJobView, pollShouldRun };`
+    mapJobView, pollShouldRun, stepTimings };`
 );
 const t = globalThis.__updatesCenterTest;
 for (const [name, fn] of Object.entries(t)) {
@@ -272,6 +274,37 @@ assert.deepEqual(t.historyRows([]), []);
 assert.deepEqual(t.historyRows(null), []);
 assert.deepEqual(t.historyRows([{ id: 'z', state: null, terminal: true }]).length, 1);
 
+// ===== stepTimings : durées par étape du JSON timings (spec §15) =====
+// « les six étapes avec état et durée » — UpdateJobView expose le JSON du
+// miroir tel quel ; la fonction pure le traduit en lignes affichables.
+
+const STEP_SECS = t.stepTimings({ prechecks: 3.0, fetch: 4.2, build: 61.0 });
+assert.deepEqual(STEP_SECS.map(r => r.key), ['prechecks', 'fetch', 'build'],
+    'l\'ordre des clés (ordre d\'exécution côté moteur) est conservé');
+assert.deepEqual(STEP_SECS.map(r => r.label),
+    ['Contrôles', 'Récupération', 'Construction'], 'étapes traduites');
+assert.equal(STEP_SECS[0].sec, 3.0);
+assert.equal(STEP_SECS[2].sec, 61.0);
+// Étape inconnue du vocabulaire : label brut, jamais un crash.
+const unknownStep = t.stepTimings({ etope_inconnue: 2 });
+assert.equal(unknownStep[0].label, 'etope_inconnue');
+
+// Forme timestamps {started, finished} ISO : durée déduite.
+assert.deepEqual(
+    t.stepTimings({ switch: { started: '2026-12-09T10:00:00Z',
+                              finished: '2026-12-09T10:01:30Z' } }),
+    [{ key: 'switch', label: 'Bascule', sec: 90 }]);
+
+// Dégradation sobre : valeurs illisibles écartées, jamais un « NaN s ».
+assert.deepEqual(t.stepTimings({ a: 0, b: -4, c: 'x', d: null,
+                                 e: { started: 'bof' }, f: NaN }), [{ key: 'a', label: 'a', sec: 0 }],
+    'seules les valeurs exploitables restent (0 s inclus)');
+assert.deepEqual(t.stepTimings({}), []);
+assert.deepEqual(t.stepTimings(null), []);
+assert.deepEqual(t.stepTimings(undefined), []);
+assert.deepEqual(t.stepTimings([1, 2]), []);
+assert.deepEqual(t.stepTimings('nimportequoi'), []);
+
 // ===== jobVerdictMessage : verdict → {title, body, tone} du panneau =====
 // (l'affichage local du panneau de suivi ; les notifications admins sont
 // celles du backend — UserMessage + SSE — jamais dupliquées ici)
@@ -318,6 +351,13 @@ assert.equal(t.jobVerdictMessage(undefined), null);
 // ===== Garde de non-régression : le socle livraison 3 reste chargé =====
 assert.equal(t.pollShouldRun('visible', 0), true);
 assert.equal(t.mapJobView({ id: 'x', state: 'running', subject: 'alpha' }).stateClass, 'bg-primary');
+// mapJobView porte timings/versions vers le bandeau de suivi (§15) —
+// dict illisible → null (dégradation sobre côté ucRenderWatch).
+assert.deepEqual(
+    t.mapJobView({ id: 'x', state: 'running', subject: 'alpha',
+                   timings: { fetch: 4.2 } }).timings, { fetch: 4.2 });
+assert.equal(t.mapJobView({ id: 'x', state: 'running' }).timings, null);
+assert.deepEqual(t.mapJobView({ id: 'x', state: 'running', timings: [] }).timings, null);
 
 console.log('updates-center.mjs : tout est vert (rollbackConfirmText exact §13, mapRollbackStatus, '
-    + 'jobKindLabel, appUpdateRows, historyRows, jobVerdictMessage)');
+    + 'jobKindLabel, appUpdateRows, historyRows, jobVerdictMessage, stepTimings §15)');

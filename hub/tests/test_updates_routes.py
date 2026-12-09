@@ -231,7 +231,8 @@ async def test_list_jobs_reads_mirror(client, admin_token, async_session):
     """GET /jobs lit le MIROIR (jamais le moteur) : ordre created_at
     décroissant, filtres active/subject/limit, vue complète (remedy par
     la règle du moteur, terminal)."""
-    await _seed_job(async_session)  # exemple-app, running, 07:31
+    await _seed_job(async_session,  # exemple-app, running, 07:31
+                    timings={"prechecks": 3.0, "build": 61.0})
     await _seed_job(async_session, job_id="20261209-073200-hub-hub-cd34",
                     kind="hub", subject="hub", state="succeeded",
                     verdict={"reason": "ok", "remedy": None},
@@ -262,6 +263,9 @@ async def test_list_jobs_reads_mirror(client, admin_token, async_session):
     assert view["switch_started"] is True
     assert view["terminal"] is False and view["remedy"] is None
     assert view["plan"] == {"target": "1.1.0"}
+    # timings : le JSON du miroir tel quel (durées par étape, spec §15 —
+    # le bandeau de suivi n'a plus qu'une durée globale).
+    assert view["timings"] == {"prechecks": 3.0, "build": 61.0}
     assert view["created_at"] == "2026-12-09T07:30:00"
     # Verdict terminal : terminal=True, remedy = celui du verdict.
     assert jobs[0]["terminal"] is True and jobs[0]["remedy"] is None

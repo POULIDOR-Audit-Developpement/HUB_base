@@ -151,6 +151,8 @@ function mapJobView(view) {
         step: view.step || null,
         plan: (view.plan && typeof view.plan === 'object') ? view.plan : null,
         verdict: (view.verdict && typeof view.verdict === 'object') ? view.verdict : null,
+        timings: (view.timings && typeof view.timings === 'object' && !Array.isArray(view.timings))
+            ? view.timings : null,
         remedy: (typeof view.remedy === 'string' && view.remedy) ? view.remedy : null,
         mode: view.mode || null,
         origin: view.origin || null,
@@ -343,6 +345,43 @@ function historyRows(jobs) {
             durationSec: durationSec,
             finishedAt: job.finished_at || null,
         });
+    });
+    return rows;
+}
+
+// ===== Durées par étape (spec §15) =====
+
+/**
+ * Les durées par étape d'un job — PURE, testée par
+ * frontend/tests/updates-center.mjs. `timings` est le JSON du moteur
+ * stocké par le miroir (colonne timings), rendu tel quel par
+ * UpdateJobView : {étape → durée} — durée en secondes (nombre) ou
+ * timestamps {started, finished} ISO dont la durée est déduite. Une
+ * étape illisible (valeur absente, négative, non déducible) est
+ * ÉCARTÉE — dégradation sobre, jamais un « NaN s » ; dict absent/vide →
+ * [] (le bandeau de suivi n'affiche rien). L'ordre des clés (l'ordre
+ * d'exécution côté moteur) est conservé.
+ */
+function stepTimings(timings) {
+    if (!timings || typeof timings !== 'object' || Array.isArray(timings)) return [];
+    const rows = [];
+    Object.keys(timings).forEach(function (step) {
+        const value = timings[step];
+        let sec = null;
+        if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+            sec = value;
+        } else if (value && typeof value === 'object') {
+            const started = (typeof value.started === 'string')
+                ? Date.parse(value.started) : NaN;
+            const finished = (typeof value.finished === 'string')
+                ? Date.parse(value.finished) : NaN;
+            if (Number.isFinite(started) && Number.isFinite(finished)
+                    && finished >= started) {
+                sec = Math.round((finished - started) / 1000);
+            }
+        }
+        if (sec === null) return;
+        rows.push({ key: String(step), label: stepLabel(step), sec: sec });
     });
     return rows;
 }
