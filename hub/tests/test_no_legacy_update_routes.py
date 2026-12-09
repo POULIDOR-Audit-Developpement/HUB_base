@@ -10,7 +10,10 @@ centre (`routes/updates.py` : GET /api/admin/updates/status,
 POST /api/admin/updates/hub, POST /api/admin/apps/{slug}/rollback…) et
 le module front `system-update.js` par `updates-center.js`. Ce garde
 empêche toute réintroduction — code OU commentaire — des routes et du
-module legacy dans `hub/app` et `frontend/public/js` :
+module legacy dans `hub/app`, `frontend/public/js` ET
+`frontend/public/index.html` (revue finale : le vecteur de régression
+le plus plausible est un script tag ou un panneau réintroduit dans la
+page elle-même) :
 
 - les chemins legacy `/update-status`, `/update-job`, `/update/run`
   (les traits d'union sont les routes HUB legacy ; le moteur, lui,
@@ -31,6 +34,9 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 HUB_APP_DIR = REPO_ROOT / "hub" / "app"
 FRONTEND_JS_DIR = REPO_ROOT / "frontend" / "public" / "js"
+# La page elle-même : le vecteur de régression le plus plausible est un
+# script tag / panneau legacy réintroduit dans index.html (revue finale).
+INDEX_HTML = REPO_ROOT / "frontend" / "public" / "index.html"
 
 FORBIDDEN = (
     "/update-status",
@@ -40,19 +46,22 @@ FORBIDDEN = (
     "system_update.js",
 )
 
-SCANNED_SUFFIXES = (".py", ".js")
+SCANNED_SUFFIXES = (".py", ".js", ".html")
 
 
 def _scanned_files():
-    if not HUB_APP_DIR.is_dir() or not FRONTEND_JS_DIR.is_dir():
+    if (not HUB_APP_DIR.is_dir() or not FRONTEND_JS_DIR.is_dir()
+            or not INDEX_HTML.is_file()):
         # allow_module_level requis : en docker (make test-docker) les
         # sources ne sont pas toutes copiées dans l'image (hub/Dockerfile
         # ne copie que app/, migrations/, pki.py — jamais frontend/).
         pytest.skip(
-            f"dossiers introuvables: {HUB_APP_DIR}, {FRONTEND_JS_DIR}",
+            f"dossiers introuvables: {HUB_APP_DIR}, {FRONTEND_JS_DIR}, "
+            f"{INDEX_HTML}",
             allow_module_level=True)
     files = sorted(HUB_APP_DIR.rglob("*.py"))
     files += sorted(FRONTEND_JS_DIR.rglob("*.js"))
+    files.append(INDEX_HTML)
     assert files, "aucun fichier source trouvé pour le garde legacy"
     return files
 
