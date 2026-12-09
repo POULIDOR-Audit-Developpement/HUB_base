@@ -15,9 +15,10 @@ applicatif (propriétaire du dossier de stockage), le secret transporté par la
 variable d'environnement de l'exec `HUB_M2M_PAYLOAD` (base64) — jamais en
 argument ni sur une ligne de commande ; repli unique sous `root` limité à
 ouvrir le dossier. Aucun test ne touche au Docker réel : `_list_containers`
-est toujours remplacé et `exec_run` est simulé par `_FakeExec` ; seul
-`test_push_script_writes_expected_file` exécute le vrai script shell via
-subprocess sur `tmp_path`.
+est toujours remplacé et `exec_run` est simulé par `_FakeExec` ; seuls
+`test_push_script_writes_expected_file` et
+`test_push_script_exits_3_on_size_mismatch` exécutent le vrai script shell
+via subprocess sur `tmp_path`.
 """
 import base64
 import os

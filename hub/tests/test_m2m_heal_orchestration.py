@@ -142,14 +142,20 @@ async def _impasse_and_fakes(async_session, monkeypatch, settings, tmp_path):
 
     L'interrupteur est OUVERT par défaut du fichier (les déclenchements `auto`
     des tests passent) ; pas d'espacement (les réparations s'enchaînent sans
-    attente) ; pas de redémarrage. La rotation réelle écrit ses copies de
-    secrets dans `tmp_path`, jamais dans `/code/secrets`.
+    attente) ; pas de redémarrage. Cadence et délai sont ÉPINGLÉS aux valeurs
+    de la spec (§ 6.3.5, § 6.4) : les tests n'héritent d'aucun `M2M_AUTOHEAL_*`
+    exporté sur le poste (même parade que le test des réglages) ; la fixture
+    `settings` restaure ces champs après chaque test. La rotation réelle écrit
+    ses copies de secrets dans `tmp_path`, jamais dans `/code/secrets`.
     """
     await _seed_guard_app(async_session)
     await _three_refusals(async_session)
     settings.m2m_autoheal_enabled = True
     settings.m2m_autoheal_restart = False
     settings.m2m_autoheal_spacing_s = 0
+    settings.m2m_autoheal_adopt_timeout_s = 420
+    settings.m2m_autoheal_per_hour = 1
+    settings.m2m_autoheal_per_day = 3
     clock = {"now": utcnow()}
 
     monkeypatch.setattr(m2m_heal, "_utcnow", lambda: clock["now"])
@@ -466,6 +472,24 @@ async def _heal_actions(db) -> list:
     return [a.action for a in rows if a.action.startswith("m2m_heal") or a.action == "sa_secret_regenerated"]
 
 
+def _restart_once() -> tuple:
+    """Un `_restart` qui note ses appels et lève au second, avec cette liste.
+    Les tests « au délai » n'assertent « un seul redémarrage » qu'APRÈS leur
+    boucle d'attente : si la garde « une seule fois » de `_run_repair`
+    régressait, chaque redémarrage reculerait le délai de `RESTART_GRACE_S` et
+    la boucle ne finirait jamais — le test pendrait. Au second appel,
+    l'exception sort de la boucle (`_heal` conclut `interrupted`) : le test
+    échoue nettement, sur le nombre de redémarrages."""
+    restarts: list = []
+
+    async def _restart(container):
+        restarts.append(container)
+        if len(restarts) > 1:
+            raise AssertionError("second redémarrage : la garde « une seule fois » de _run_repair ne tient plus")
+
+    return _restart, restarts
+
+
 async def test_resumed_adoption_wait_restarts_the_container_at_the_deadline(
     async_session, monkeypatch, settings, _impasse_and_fakes,
 ):
@@ -487,13 +511,15 @@ async def test_resumed_adoption_wait_restarts_the_container_at_the_deadline(
         located_at.append(clock["now"])
         return await locate(slug)
 
+    restart, restarts = _restart_once()
     monkeypatch.setattr(m2m_heal, "_find_container", _locate)
+    monkeypatch.setattr(m2m_heal, "_restart", restart)
     clock["now"] = pushed_at + timedelta(seconds=10)   # le Hub revient 10 s après la poussée
 
     assert await m2m_heal.run_tick(async_session, now=clock["now"]) == []
-    assert m2m_heal._restart.await_count == 1, "le conteneur est redémarré au délai, une fois"
+    assert len(restarts) == 1, "le conteneur est redémarré au délai, une fois"
     assert located_at == [deadline], "re-localisé au délai, pas avant"
-    assert m2m_heal._restart.await_args.args[0].name == "guard-app-api"
+    assert restarts[0].name == "guard-app-api"
     assert clock["now"] == deadline + timedelta(seconds=RESTART_GRACE_S), "puis 120 s de plus, ni plus ni moins"
     assert (await m2m_heal.load_state(async_session, "guard-app")).last_error == "not_adopted"
     assert m2m_heal._push.await_count == 0, "la reprise d'attente ne repousse pas"
@@ -528,17 +554,21 @@ async def test_resumed_adoption_wait_adopts_during_the_restart_grace(
     assert await _heal_actions(async_session) == ["m2m_heal_adopted"]
 
 
-async def test_resumed_adoption_wait_past_the_deadline_still_restarts(async_session, settings, _impasse_and_fakes):
+async def test_resumed_adoption_wait_past_the_deadline_still_restarts(
+    async_session, monkeypatch, settings, _impasse_and_fakes,
+):
     """Le Hub est resté éteint au-delà du délai : à la reprise le délai est
     déjà franchi — le redémarrage est tenté dès le premier tour, puis on
     attend encore 120 s."""
     clock = _impasse_and_fakes
     settings.m2m_autoheal_restart = True
+    restart, restarts = _restart_once()
+    monkeypatch.setattr(m2m_heal, "_restart", restart)
     later = clock["now"]
     await _pushed_before_the_deadline(async_session, later, settings)
 
     assert await m2m_heal.run_tick(async_session, now=later) == []
-    assert m2m_heal._restart.await_count == 1
+    assert len(restarts) == 1, "un seul redémarrage, puis 120 s de grâce"
     assert clock["now"] == later + timedelta(seconds=RESTART_GRACE_S)
     assert (await m2m_heal.load_state(async_session, "guard-app")).last_error == "not_adopted"
 
@@ -602,16 +632,9 @@ def _aware_iso(naive_utc: datetime, hours: int) -> str:
     return naive_utc.replace(tzinfo=timezone.utc).astimezone(timezone(timedelta(hours=hours))).isoformat()
 
 
-def _pin_cadence(settings) -> None:
-    """Les défauts de cadence (§ 6.4 : 1 par heure, 3 par 24 h), quel que soit
-    l'environnement du poste — même parade que le test des réglages."""
-    settings.m2m_autoheal_per_hour, settings.m2m_autoheal_per_day = 1, 3
-
-
-async def test_aware_heal_time_within_the_hour_is_rate_limited(async_session, settings):
+async def test_aware_heal_time_within_the_hour_is_rate_limited(async_session):
     """Une réparation d'il y a 30 min, écrite avec un décalage : elle compte
     pour la cadence horaire (1 par heure), sans faire lever `heal_app`."""
-    _pin_cadence(settings)
     now = utcnow()
     await _set_state(async_session, heal_times=json.dumps([_aware_iso(now - timedelta(minutes=30), hours=2)]))
 
@@ -619,12 +642,11 @@ async def test_aware_heal_time_within_the_hour_is_rate_limited(async_session, se
     assert outcome == HealOutcome(status="refused", reason="rate_limited")
 
 
-async def test_aware_heal_time_outside_the_hour_is_converted_not_stripped(async_session, settings):
+async def test_aware_heal_time_outside_the_hour_is_converted_not_stripped(async_session):
     """Une réparation d'il y a 90 min (même décalage) est HORS de la fenêtre
     horaire : la réparation repart. Dépouiller l'horodatage de son fuseau au
     lieu de le convertir y verrait 30 min dans le FUTUR (90 min − 2 h de
     décalage) — un instant qui compte : c'est la conversion qui est prouvée."""
-    _pin_cadence(settings)
     now = utcnow()
     await _set_state(async_session, heal_times=json.dumps([_aware_iso(now - timedelta(minutes=90), hours=2)]))
 
