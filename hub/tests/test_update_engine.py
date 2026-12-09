@@ -25,6 +25,7 @@ sans moteur réel :
 import inspect
 import json
 import logging
+import secrets
 import traceback
 from pathlib import Path
 
@@ -404,14 +405,49 @@ async def test_timeout_raises_unreachable(call, error):
     pytest.param(httpx.RemoteProtocolError("server disconnected"),
                  id="protocol"),
 ])
-async def test_broken_connection_raises_unreachable(error):
+async def test_broken_connection_raises_unreachable(error, caplog):
     """Connexion coupée en cours d'échange : l'état du moteur est INCONNU,
     exactement comme sur un refus de connexion → EngineUnreachable (le
-    garde-fou atelier et le miroir ne dépendent que de cette exception)."""
+    garde-fou atelier et le miroir ne dépendent que de cette exception).
+    L'anomalie est journalisée par sa CLASSE et son contexte."""
+    caplog.set_level(logging.WARNING)
     with respx.mock(assert_all_called=False) as mock:
         mock.post(f"{ENGINE_HOST}/jobs").mock(side_effect=error)
         with pytest.raises(EngineUnreachable):
             await _engine().create_job("app", "demo")
+    logged = [r.getMessage() for r in caplog.records
+              if r.name == update_engine.logger.name]
+    assert len(logged) == 1
+    assert type(error).__name__ in logged[0]
+    assert "POST /jobs" in logged[0]
+
+
+async def test_transport_error_logs_class_never_message(caplog):
+    """Une erreur de protocole locale cite la VALEUR de l'en-tête dans son
+    message — donc le jeton. Seuls la classe de l'exception et le contexte
+    sont journalisés, et la cause n'est pas chaînée : sa traceback dirait
+    la même chose.
+
+    Classe et message sont ceux que produit la pile httpx → httpcore →
+    h11 pour un en-tête contenant un retour à la ligne (reproduit sur
+    httpx réel, revue du 09/12/2026) ; respx ne passe pas par h11, on
+    l'injecte donc telle quelle.
+    """
+    caplog.set_level(logging.DEBUG)
+    illegal = httpx.LocalProtocolError(f"Illegal header value b'{PAT}'")
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(f"{ENGINE_HOST}/jobs").mock(side_effect=illegal)
+        with pytest.raises(EngineUnreachable) as exc:
+            await _engine().list_jobs()
+    err = exc.value
+    assert PAT not in "".join(traceback.format_exception(err))
+    assert PAT not in f"{err!r} {err!s}"
+    _no_marker_in_logs(caplog, PAT)
+    logged = [r.getMessage() for r in caplog.records
+              if r.name == update_engine.logger.name]
+    assert len(logged) == 1
+    assert "LocalProtocolError" in logged[0]
+    assert "GET /jobs" in logged[0]
 
 
 async def test_unreachable_keeps_cause_without_leaking_request(caplog):
@@ -492,7 +528,6 @@ async def test_unexpected_status_is_logged_without_body(caplog):
                                        request={"x": CORPS_MARQUEUR})
     assert "403" in caplog.text
     assert "/jobs" in caplog.text
-    assert "CORPS-RESPONSE-MARQUEUR" not in caplog.text
     assert "CORPS-REPONSE-MARQUEUR" not in caplog.text
     assert CORPS_MARQUEUR not in caplog.text
     assert TOKEN not in caplog.text
@@ -687,6 +722,53 @@ def test_get_engine_without_token_raises(tmp_path, monkeypatch, content):
         with pytest.raises(EngineUnreachable):
             get_engine()
     assert not route.called
+
+
+@pytest.mark.parametrize("content", [
+    pytest.param("jeton-\u00e9", id="non-ascii"),
+    pytest.param("abc\ndef", id="retour-a-la-ligne"),
+    pytest.param("abc\x00def", id="caractere-nul"),
+])
+def test_get_engine_refuses_token_unusable_as_header(tmp_path, monkeypatch,
+                                                     content):
+    """Jeton inutilisable comme valeur d'en-tête HTTP → EngineUnreachable
+    AVANT tout échange, comme un jeton absent : l'état du moteur est
+    inconnu.
+
+    Un jeton non ASCII lève UnicodeEncodeError — aucune des deux
+    exceptions du contrat ; un retour à la ligne (interne : `strip()` ne
+    le retire pas) ou un caractère nul rend l'en-tête illégal (revue du
+    09/12/2026, reproduit sur httpx réel). La valeur du jeton n'est jamais
+    reprise dans le message.
+    """
+    token_file = tmp_path / "atelier_token"
+    token_file.write_text(content)
+    monkeypatch.setattr(get_settings(), "update_service_url", ENGINE_HOST)
+    monkeypatch.setattr(get_settings(), "atelier_service_token_file",
+                        str(token_file))
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.route(host="test-engine").respond(200, json={})
+        with pytest.raises(EngineUnreachable) as exc:
+            get_engine()
+    assert not route.called
+    assert content.strip() not in f"{exc.value!r} {exc.value}"
+
+
+async def test_get_engine_accepts_token_generated_by_hubctl(tmp_path,
+                                                           monkeypatch):
+    """Le filtre ne refuse aucun jeton légitime : celui que hubctl génère
+    (secrets.token_hex — ASCII hexadécimal) est transmis tel quel."""
+    token = secrets.token_hex(32)
+    token_file = tmp_path / "atelier_token"
+    token_file.write_text(f"{token}\n")
+    monkeypatch.setattr(get_settings(), "update_service_url", ENGINE_HOST)
+    monkeypatch.setattr(get_settings(), "atelier_service_token_file",
+                        str(token_file))
+    view = {"url": "", "pat_set": False}
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.get(f"{ENGINE_HOST}/source").respond(200, json=view)
+        assert await get_engine().get_source() == view
+    assert route.calls.last.request.headers["X-Atelier-Token"] == token
 
 
 async def test_get_engine_reads_settings(tmp_path, monkeypatch):

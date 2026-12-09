@@ -15,8 +15,8 @@ vault.py — même patron, même jeton :
   cf. _read_atelier_token) sur tout sauf GET /health (liveness publique) :
   aucune nouvelle surface, aucun nouveau secret ;
 - moteur injoignable (connexion refusée, timeout, connexion coupée en
-  cours d'échange) ou jeton absent ⇒ EngineUnreachable : l'appelant
-  répond un état verbalisé, JAMAIS un repli local ;
+  cours d'échange) ou jeton absent ou inutilisable ⇒ EngineUnreachable :
+  l'appelant répond un état verbalisé, JAMAIS un repli local ;
 - code hors contrat ou réponse illisible ⇒ EngineError(status, body).
 
 Contrat du démon (tâche 2 du plan, figé) :
@@ -73,7 +73,8 @@ INVALID_BODY_DETAIL = "Réponse invalide du moteur de mise à jour."
 
 class EngineUnreachable(Exception):
     """Le moteur n'a pas répondu — connexion refusée, timeout, connexion
-    coupée, jeton partagé absent côté Hub.
+    coupée — ou le jeton partagé manque côté Hub (absent, vide, inutilisable
+    comme en-tête).
 
     L'état du moteur est alors INCONNU : l'appelant renonce et le dit
     (503 verbalisé, opération d'atelier refusée, miroir inchangé), il ne
@@ -113,6 +114,16 @@ def _json_object(resp: httpx.Response) -> dict | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _header_safe(value: str) -> bool:
+    """Valeur utilisable comme valeur d'en-tête HTTP : ASCII imprimable.
+
+    Tout autre caractère fait échouer l'échange HORS du contrat
+    d'exceptions — UnicodeEncodeError pour du non-ASCII, en-tête illégal
+    pour un caractère de contrôle.
+    """
+    return bool(value) and value.isascii() and value.isprintable()
+
+
 class EngineClient:
     """Client du démon : base_url + jeton, sans état — chaque appel ouvre
     et ferme son propre httpx.AsyncClient (patron system_update.py)."""
@@ -133,8 +144,11 @@ class EngineClient:
 
         `path` est un chemin du moteur, sans query (elle est construite
         par `params`) ; `json_body` le corps, `None` = sans corps. Les
-        journaux ne citent que la méthode, le chemin et le message de
-        l'erreur httpx — jamais la requête, ses en-têtes ni son corps.
+        journaux ne citent que la méthode et le chemin, plus ce que
+        l'erreur httpx a de sûr : son message pour un refus de connexion
+        ou un délai, sa seule CLASSE pour toute autre erreur de transport
+        (un en-tête illégal y est cité en clair) — jamais la requête,
+        ses en-têtes ni son corps.
         """
         headers = {"X-Atelier-Token": self._token} if auth else None
         try:
@@ -152,11 +166,15 @@ class EngineClient:
             # inconnu, exactement comme sur un refus de connexion — même
             # exception, pour que le garde-fou atelier et le miroir ne
             # dépendent que d'elle.
-            logger.warning(f"connexion au moteur de mise à jour coupée "
-                           f"({method} {path}) : {e}")
+            # Seule la CLASSE est journalisée, et la cause n'est pas
+            # chaînée : une erreur de protocole locale (en-tête illégal)
+            # cite la valeur de l'en-tête — donc le jeton — dans son
+            # message.
+            logger.warning("connexion au moteur de mise à jour coupée "
+                           f"({method} {path}) : {type(e).__name__}")
             raise EngineUnreachable(
                 "Connexion au moteur de mise à jour coupée "
-                f"({method} {path})") from e
+                f"({method} {path})") from None
         except httpx.HTTPError as e:
             logger.warning(f"erreur HTTP vers le moteur de mise à jour "
                            f"({method} {path}) : {e}")
@@ -345,17 +363,19 @@ def get_engine() -> EngineClient:
     """Le client configuré par les réglages du Hub (update_service_url,
     jeton du fichier atelier, timeout update_engine_timeout).
 
-    Jeton absent, vide ou illisible → EngineUnreachable AVANT tout
-    échange : sans jeton, l'état du moteur est inconnu — l'appelant
-    renonce (à resynchroniser, pas un 401 du service). Même conduite
-    que les proxys (routes/system_update.py) : rien n'est journalisé
-    ici, _read_atelier_token le fait déjà pour un fichier illisible.
+    Jeton absent, vide, ou inutilisable comme valeur d'en-tête HTTP
+    (non ASCII, caractère de contrôle) → EngineUnreachable AVANT tout
+    échange : sans jeton utilisable, l'état du moteur est inconnu —
+    l'appelant renonce (à resynchroniser, pas un 401 du service). Même
+    conduite que les proxys (routes/system_update.py) : rien n'est
+    journalisé ici, _read_atelier_token le fait déjà pour un fichier
+    illisible.
     """
     settings = get_settings()
     token = _read_atelier_token(settings.atelier_service_token_file)
-    if not token:
+    if not _header_safe(token):
         raise EngineUnreachable(
-            "Jeton atelier absent ou illisible côté Hub "
-            f"({settings.atelier_service_token_file})")
+            "Jeton atelier absent, vide ou inutilisable comme en-tête "
+            f"HTTP côté Hub ({settings.atelier_service_token_file})")
     return EngineClient(settings.update_service_url, token,
                         timeout=settings.update_engine_timeout)
