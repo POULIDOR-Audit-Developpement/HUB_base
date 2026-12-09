@@ -1,7 +1,48 @@
+## [3.126.0] - 9 décembre 2026
+
+### ⚡ Les mises à jour d'apps depuis le Hub passent par le moteur de la station (livraison 3)
+
+- Le bouton « Mettre à jour » d'une application et l'ajout depuis le catalogue
+  pilotent le **moteur de mise à jour de la station** (`hubctl-update.service`) :
+  plan affiché puis confirmation admin (aucune auto-approbation), suivi des
+  étapes en direct, verdict avec remède, journal consultable.
+- Nouvelles routes admin : `POST /api/admin/updates/apps/{slug}` (mise à jour),
+  `…/install` (ajout en **une transaction serveur** — fiche créée, approuvée,
+  job soumis), `approve` / `recheck` / `resume` / `cancel`,
+  `GET /api/admin/updates/jobs` (miroir), `events` / `log` (passthrough),
+  `GET|PUT /source` (réglage de la source — nécessite hubctl 0.31.0 sur la
+  station).
+- Table miroir `update_jobs` : l'historique `app_deployments` migre tel quel
+  (table retirée) ; `last_deployment` est calculé depuis le miroir (contrat
+  front inchangé) ; les jobs lancés par la CLI apparaissent aussi.
+- **Identité des apps enregistrée sur la fiche** (`host_path`,
+  `compose_project`, `remote_scheme`) : dossier réel, projet compose réel,
+  remote normalisé HTTPS ; scan d'adoption admin (`POST /adopt`).
+- **Garde-fou** : un atelier refuse de démarrer quand le moteur signale un job
+  actif sur son périmètre ; moteur injoignable ⇒ refus (`fail-closed`).
+- Réglage : `M2M_AUTOHEAL_*` inchangés ; nouveaux `UPDATE_ENGINE_POLL_*` (miroir).
+- **Retraits** : `deploy_service`, `deploy_precheck`, `routes/app_deploy.py`,
+  hooks de démarrage/extinction — les helpers partagés sont extraits dans
+  `host_commands.py` (l'atelier et leurs usages restent intacts).
+- Documentation : GUIDE_ADMIN « Mettre à jour une application depuis le Hub ».
+
 # Changelog - Hub d'Authentification
 
 > Ce fichier documente toutes les modifications apportées à la documentation et à l'API.
 > Les agents IA peuvent utiliser `/api/docs/changelog` pour consulter cet historique.
+
+---
+
+## [3.126.0] - 9 décembre 2026
+
+### 🆕 Nouvelle version
+
+> ⚠️ Cette entrée a été créée automatiquement par `sync_version.py`.
+> Veuillez compléter les détails des modifications.
+
+| Fonctionnalité | Description |
+|----------------|-------------|
+| **À compléter** | Décrivez les changements de cette version |
 
 ---
 
