@@ -514,7 +514,15 @@ function ucFinishWatch(job) {
             && typeof updateHubVersionBadge === 'function') {
         updateHubVersionBadge(); // le Hub vient (probablement) de changer de version
     }
-    loadUpdatesCenter(false).catch(function () { /* rendu courant conservé */ });
+    loadUpdatesCenter(false)
+        .then(function () {
+            // Statut frais du centre : le badge navbar suit — retiré si la
+            // mise à jour n'est plus disponible (jamais un badge one-shot).
+            // Sonde échouée (ucStatus null, 503) → silencieux : l'état
+            // affiché reste le dernier connu.
+            if (ucStatus) applySystemUpdateBadge(ucStatus);
+        })
+        .catch(function () { /* rendu courant conservé */ });
 }
 
 // ===== Actions : mise à jour du Hub et des apps =====
@@ -809,17 +817,20 @@ function sweepUpdatesCenterChecks(force) {
 //
 // Repointé sur la route STRICTE du centre (GET /api/admin/updates/status) :
 // moteur injoignable ⇒ 503 → badge silencieux (jamais un état inventé).
-// Seule définition depuis le retrait du module front legacy (livraison 4) —
-// appelé par showDashboard() (auth-navigation.js) après le chargement de
-// currentUser.
+// Le point suit la sonde : retiré quand plus de mise à jour (fin de
+// ucFinishWatch re-évalue sur le statut frais du centre) — plus jamais un
+// badge one-shot. Seule définition depuis le retrait du module front
+// legacy (livraison 4) — appelé par showDashboard() (auth-navigation.js)
+// après le chargement de currentUser.
 
 /**
  * Badge navbar « mise à jour disponible » (admins only) : interroge le
  * statut du centre une fois, appelé par showDashboard() APRÈS le chargement
- * de currentUser. Fetch échoué (503 verbalisé côté route, session
- * expirée…) ⇒ silencieux, aucun badge. Sinon, si le méta OU un composant
- * est concerné, injecte le point orange cliquable à côté de
- * #navbarVersionBadge (clic ⇒ page admin, vue Mises à jour du centre).
+ * de currentUser. Le point SUIT la sonde : disponible → injecté ; plus
+ * disponible → retiré (jamais un badge one-shot qui survit à la mise à
+ * jour qu'il annonçait). Fetch échoué (503 verbalisé côté route, session
+ * expirée…) ⇒ silencieux : l'état affiché reste le dernier connu, aucun
+ * retrait sur une panne (comportement voulu — revue finale).
  */
 async function initSystemUpdateBadge() {
     if (typeof currentUser === 'undefined' || !currentUser?.is_admin) return;
@@ -830,9 +841,21 @@ async function initSystemUpdateBadge() {
     } catch (error) {
         return;
     }
-    if (updatesAvailableAnywhere(data)) {
-        showSystemUpdateBadgeDot();
-    }
+    applySystemUpdateBadge(data);
+}
+
+/** Le point orange suit la sonde : disponible → affiché, sinon retiré. */
+function applySystemUpdateBadge(data) {
+    if (updatesAvailableAnywhere(data)) showSystemUpdateBadgeDot();
+    else removeSystemUpdateBadgeDot();
+}
+
+/** Retire le point orange et masque le slot vide (idempotent). */
+function removeSystemUpdateBadgeDot() {
+    const slot = document.getElementById('systemUpdateBadgeSlot');
+    if (!slot) return;
+    while (slot.firstChild) slot.removeChild(slot.firstChild);
+    slot.classList.add('d-none');
 }
 
 /** Injecte le point orange cliquable dans le slot navbar (une seule fois). */

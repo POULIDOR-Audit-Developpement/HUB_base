@@ -20,6 +20,10 @@
  * (let) restent internes à l'eval — un greffon __ucSeed (appendu au
  * MÊME eval, donc dans la portée des let) les pose pour le test.
  *
+ * Couvert aussi : le badge navbar « mise à jour disponible » suit la
+ * sonde (affiché → retiré quand la mise à jour n'est plus disponible —
+ * plus jamais one-shot, revue finale ; 503 → silencieux, état inchangé).
+ *
  * Usage : node frontend/tests/updates-center-modal.mjs
  */
 import assert from 'node:assert/strict';
@@ -165,7 +169,9 @@ const centerSrc = readFileSync(join(modulesDir, 'updates-center.js'), 'utf8');
 // liaisons `let` internes (état du module) et les expose au test.
 (0, eval)(modelSrc);
 (0, eval)(centerSrc + `
-;globalThis.__ucTest = { rollbackCenterSubject, _openRollbackModal };
+;globalThis.__ucTest = { rollbackCenterSubject, _openRollbackModal,
+    initSystemUpdateBadge, applySystemUpdateBadge,
+    showSystemUpdateBadgeDot, removeSystemUpdateBadgeDot };
 ;globalThis.__ucSeed = function (patch) {
     if ('ucRollback' in patch) ucRollback = patch.ucRollback;
     if ('ucStatus' in patch) ucStatus = patch.ucStatus;
@@ -173,12 +179,16 @@ const centerSrc = readFileSync(join(modulesDir, 'updates-center.js'), 'utf8');
     if ('ucJobs' in patch) ucJobs = patch.ucJobs;
 };`);
 
-const { rollbackCenterSubject, _openRollbackModal } = globalThis.__ucTest;
+const { rollbackCenterSubject, _openRollbackModal,
+        initSystemUpdateBadge, applySystemUpdateBadge,
+        showSystemUpdateBadgeDot, removeSystemUpdateBadgeDot } = globalThis.__ucTest;
 const __ucSeed = globalThis.__ucSeed;
 assert.equal(typeof _openRollbackModal, 'function',
     '_openRollbackModal doit être une fonction après chargement du module');
 assert.equal(typeof rollbackCenterSubject, 'function',
     'rollbackCenterSubject doit être une fonction après chargement du module');
+assert.equal(typeof initSystemUpdateBadge, 'function',
+    'initSystemUpdateBadge doit être une fonction après chargement du module');
 
 // ===== Accès à la modale de test =====
 
@@ -339,6 +349,77 @@ __ucSeed({ ucRollback: { hub: { can_rollback: false, rollback_target: null } } }
     assert.equal(apiCalls.length, 0);
 }
 
+// ===== 7. Badge navbar : le point suit la sonde (plus jamais one-shot) =====
+// (revue finale : le point orange survit à la mise à jour qu'il annonçait)
+
+// Sha shape RÉELLE du moteur (cf. test_hub_update_status_passthrough) :
+// meta.update_available OU components[*].update_available.
+const STATUS_AVAILABLE = {
+    service: 'ok', checked_at: '2026-12-09T09:00:00+00:00',
+    meta: { name: 'POULIDOR', version: '3.126.0', version_target: '3.127.0',
+            update_available: true },
+    components: {},
+};
+const STATUS_UP_TO_DATE = {
+    service: 'ok', checked_at: '2026-12-09T09:00:00+00:00',
+    meta: { name: 'POULIDOR', version: '3.127.0', update_available: false },
+    components: {},
+};
+const STATUS_COMPONENT_ONLY = {
+    service: 'ok', checked_at: '2026-12-09T09:00:00+00:00',
+    meta: { name: 'POULIDOR', version: '3.127.0', update_available: false },
+    components: { HUB_base: { name: 'HUB_base', version: '3.126.0',
+                              update_available: true } },
+};
+
+const SLOT_ID = 'systemUpdateBadgeSlot';
+registry[SLOT_ID] = makeElement(SLOT_ID);
+const slot = registry[SLOT_ID];
+globalThis.currentUser = { is_admin: true };
+globalThis.api.token = 'jeton-de-test';
+let statusQueue = [];
+globalThis.api.getUpdatesStatus = async function () {
+    const next = statusQueue.shift();
+    if (next && next.throw) throw next.throw;
+    return next;
+};
+
+// Disponible → point orange injecté, slot visible.
+statusQueue = [STATUS_AVAILABLE];
+await initSystemUpdateBadge();
+assert.equal(slot.childElementCount, 1, 'MAJ disponible : point orange injecté');
+assert.equal(slot.classList.contains('d-none'), false, 'slot visible');
+// Idempotent : deux sondes positives n'empilent pas deux points.
+showSystemUpdateBadgeDot();
+assert.equal(slot.childElementCount, 1, 'une seule pastille (jamais empilée)');
+
+// Plus disponible → le point est RETIRÉ, slot vide masqué (one-shot corrigé).
+statusQueue = [STATUS_UP_TO_DATE];
+await initSystemUpdateBadge();
+assert.equal(slot.childElementCount, 0,
+    'plus de MAJ : le point est retiré (badge one-shot corrigé)');
+assert.equal(slot.classList.contains('d-none'), true, 'slot vide masqué');
+
+// Un composant du socle suffit à le remonter.
+statusQueue = [STATUS_COMPONENT_ONLY];
+await initSystemUpdateBadge();
+assert.equal(slot.childElementCount, 1,
+    'composant du socle concerné : le point remonte');
+
+// 503 (sonde échouée) : silencieux — l'état affiché reste le dernier connu.
+statusQueue = [{ throw: new Error('503 Statut du parc indisponible') }];
+await initSystemUpdateBadge();
+assert.equal(slot.childElementCount, 1,
+    'sonde échouée : badge silencieux, état inchangé');
+assert.equal(slot.classList.contains('d-none'), false);
+
+// Repli direct : donnée absente/malformée → retiré (l'UI n'invente pas).
+applySystemUpdateBadge(null);
+assert.equal(slot.childElementCount, 0, 'statut illisible → point retiré');
+removeSystemUpdateBadgeDot(); // idempotent sans crash
+assert.equal(slot.childElementCount, 0);
+
 console.log('updates-center-modal.mjs : tout est vert (modale statique §13, '
     + 'erreur DANS la modale + boutons réactivés — pas de cul-de-sac, '
-    + 'annulable, anti double-clic, réouverture propre, garde can_rollback)');
+    + 'annulable, anti double-clic, réouverture propre, garde can_rollback, '
+    + 'badge navbar suit la sonde — plus jamais one-shot)');
