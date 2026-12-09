@@ -27,13 +27,16 @@ import respx
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.models import AuditLog, UpdateJob
+from app.models import Application, AuditLog, UpdateJob
+from app.update_identity import REMEDIES, HubAppIdentity, IdentityError
 from tests.conftest import get_auth_header
 
 ENGINE_HOST = "http://test-engine:8778"
 PREFIX = "/api/admin/updates"
 TOKEN = "token-secret-123"
 JOB_ID = "20261209-073000-app-exemple-app-ab12"
+SUBMIT_PATH = f"{PREFIX}/apps/exemple-app"
+SUBMITTED_ID = "20261209-080000-app-exemple-app-be21"
 # Marqueur lisible : la moindre fuite du PAT dans la réponse ou l'audit
 # saute aux yeux.
 PAT = "ghp_PAT-MARQUEUR-jamais-echo-0123456789abcdef"
@@ -42,19 +45,24 @@ SOURCE_URL = "https://github.com/acme/parc.git"
 # Hint verbatim des 503 moteur injoignable (contrat front).
 UNREACHABLE_HINT = "systemctl status hubctl-update"
 
-# Les HUIT routes qui parlent au moteur (pas /adopt — scan local) : les
+# Les NEUF routes qui parlent au moteur (pas /adopt — scan local) : les
 # deux 503 (jeton absent, moteur injoignable) sont éprouvés sur TOUTES,
 # avec des corps valides pour les POST/PUT qui en exigent un (sinon la
-# validation 422 précède le handler).
+# validation 422 précède le handler) et le chemin moteur réel de chacune
+# (la soumission POST /apps/{slug} parle à POST /jobs).
 ENGINE_CALLS = (
-    ("get", f"{PREFIX}/jobs/{JOB_ID}/events?after=0", None),
-    ("get", f"{PREFIX}/jobs/{JOB_ID}/log?offset=0", None),
-    ("post", f"{PREFIX}/jobs/{JOB_ID}/approve", {"values": {}}),
-    ("post", f"{PREFIX}/jobs/{JOB_ID}/recheck", None),
-    ("post", f"{PREFIX}/jobs/{JOB_ID}/resume", None),
-    ("post", f"{PREFIX}/jobs/{JOB_ID}/cancel", None),
-    ("get", f"{PREFIX}/source", None),
-    ("put", f"{PREFIX}/source", {"url": SOURCE_URL, "pat": PAT}),
+    ("get", f"{PREFIX}/jobs/{JOB_ID}/events?after=0", None,
+     f"/jobs/{JOB_ID}/events"),
+    ("get", f"{PREFIX}/jobs/{JOB_ID}/log?offset=0", None,
+     f"/jobs/{JOB_ID}/log"),
+    ("post", f"{PREFIX}/jobs/{JOB_ID}/approve", {"values": {}},
+     f"/jobs/{JOB_ID}/approve"),
+    ("post", f"{PREFIX}/jobs/{JOB_ID}/recheck", None, f"/jobs/{JOB_ID}/recheck"),
+    ("post", f"{PREFIX}/jobs/{JOB_ID}/resume", None, f"/jobs/{JOB_ID}/resume"),
+    ("post", f"{PREFIX}/jobs/{JOB_ID}/cancel", None, f"/jobs/{JOB_ID}/cancel"),
+    ("get", f"{PREFIX}/source", None, "/source"),
+    ("put", f"{PREFIX}/source", {"url": SOURCE_URL, "pat": PAT}, "/source"),
+    ("post", SUBMIT_PATH, None, "/jobs"),
 )
 
 
@@ -97,6 +105,64 @@ async def _audits(async_session, action: str) -> list:
         select(AuditLog).where(AuditLog.action == action)
         .order_by(AuditLog.id))
     return list(result.scalars().all())
+
+
+# ── Soumission d'une mise à jour d'app (helpers) ────────────────────────────
+
+
+async def _seed_fiche(async_session, **overrides) -> Application:
+    """Une fiche app (locale, gérée, distante : faux par défaut)."""
+    values = dict(name="Exemple App", slug="exemple-app",
+                  api_url="http://exemple-app:8000", is_active=True)
+    values.update(overrides)
+    app_row = Application(**values)
+    async_session.add(app_row)
+    await async_session.commit()
+    await async_session.refresh(app_row)
+    return app_row
+
+
+def _ident() -> HubAppIdentity:
+    """L'identité que « résoudrait » resolve_app_identity (disque, git et
+    Docker sont absents en test : la résolution réelle est remplacée)."""
+    return HubAppIdentity(
+        slug="exemple-app", folder="ExempleApp",
+        path="/srv/hub/APPS/ExempleApp", compose_project="exemple-app",
+        remote_url="https://github.com/acme/exemple.git",
+        remote_scheme="https")
+
+
+def _ok_identity(monkeypatch):
+    """resolve_app_identity simulée : résout."""
+    async def fake_resolve(slug):
+        return _ident()
+
+    monkeypatch.setattr("app.routes.updates.resolve_app_identity",
+                        fake_resolve)
+
+
+def _failing_identity(monkeypatch, reason: str):
+    """resolve_app_identity simulée : lève IdentityError (raison du T5)."""
+    async def fake_resolve(slug):
+        raise IdentityError(reason, REMEDIES[reason], "constat de test")
+
+    monkeypatch.setattr("app.routes.updates.resolve_app_identity",
+                        fake_resolve)
+
+
+def _submitted_view(**overrides) -> dict:
+    """La vue du job que le moteur rend dans son 202 (POST /jobs)."""
+    view = {
+        "id": SUBMITTED_ID,
+        "kind": "app", "subject": "exemple-app", "state": "queued",
+        "step": None, "request": {"mode": "update"}, "plan": None,
+        "verdict": None, "versions": None, "timings": {},
+        "switch_started": False,
+        "created_at": "2026-12-09T08:00:00+00:00",
+        "updated_at": "2026-12-09T08:00:00+00:00",
+    }
+    view.update(overrides)
+    return view
 
 
 # ── Lectures du miroir ──────────────────────────────────────────────────────
@@ -321,18 +387,22 @@ async def test_engine_off_contract_502_not_audited(client, admin_token,
     assert await _audits(async_session, "update_job_approved") == []
 
 
-async def test_engine_unreachable_503(client, admin_token, async_session,
-                                      tmp_path, monkeypatch):
+async def test_engine_unreachable_503(client, admin_token, admin_user,
+                                      async_session, tmp_path, monkeypatch):
     """Moteur injoignable (ConnectError) → 503 avec le hint verbatim sur
     TOUTES les routes qui lui parlent (suivi temps réel, actions,
-    réglage Source)."""
+    réglage Source, soumission d'app)."""
     _use_engine(monkeypatch, tmp_path)
+    # La soumission doit passer les refus de fiche et résoudre l'identité
+    # (disque/Docker absents en test : identité simulée) avant de parler
+    # au moteur — c'est le moteur qui est en panne ici.
+    await _seed_fiche(async_session)
+    _ok_identity(monkeypatch)
     admin = get_auth_header(admin_token)
-    assert len(ENGINE_CALLS) == 8  # garde : aucune route moteur oubliée
-    for verb, path, body in ENGINE_CALLS:
+    assert len(ENGINE_CALLS) == 9  # garde : aucune route moteur oubliée
+    for verb, path, body, engine_path in ENGINE_CALLS:
         with respx.mock(assert_all_called=False) as mock:
-            getattr(mock, verb)(
-                f"{ENGINE_HOST}{path[len(PREFIX):].split('?')[0]}").mock(
+            getattr(mock, verb)(f"{ENGINE_HOST}{engine_path}").mock(
                 side_effect=httpx.ConnectError("Connection refused"))
             kwargs = {"json": body} if body is not None else {}
             r = await getattr(client, verb)(path, headers=admin, **kwargs)
@@ -340,15 +410,18 @@ async def test_engine_unreachable_503(client, admin_token, async_session,
         assert UNREACHABLE_HINT in r.json()["detail"], path
 
 
-async def test_token_missing_503(client, admin_token, tmp_path, monkeypatch):
+async def test_token_missing_503(client, admin_token, admin_user,
+                                 async_session, tmp_path, monkeypatch):
     """Jeton atelier absent → 503 TOKEN_MISSING_DETAIL (« jeton d'atelier
     absent »), DISTINCT du 503 moteur injoignable : la route lit le jeton
     elle-même avant tout échange — sur TOUTES les routes qui lui
     parlent."""
     _no_token(monkeypatch, tmp_path)
+    await _seed_fiche(async_session)
+    _ok_identity(monkeypatch)
     admin = get_auth_header(admin_token)
-    assert len(ENGINE_CALLS) == 8  # garde : aucune route moteur oubliée
-    for verb, path, body in ENGINE_CALLS:
+    assert len(ENGINE_CALLS) == 9  # garde : aucune route moteur oubliée
+    for verb, path, body, _engine_path in ENGINE_CALLS:
         kwargs = {"json": body} if body is not None else {}
         r = await getattr(client, verb)(path, headers=admin, **kwargs)
         assert r.status_code == 503, path
@@ -418,6 +491,170 @@ async def test_put_source_noop_not_audited(client, admin_token,
     assert len(audits) == 1  # seul le changement
     assert audits[0].response_status == 200
     assert SOURCE_URL in audits[0].details
+
+
+# ── Soumission d'une mise à jour d'app ──────────────────────────────────────
+
+
+async def test_submit_app_update_creates_job_and_audits(
+        client, admin_token, admin_user, async_session, tmp_path,
+        monkeypatch):
+    """POST /apps/{slug} : fiche OK → identité résolue puis enregistrée,
+    job soumis au moteur (mode update, SANS auto-approbation), 202 rendu
+    en vue de miroir (origin=ui, triggered_by), audit
+    update_job_triggered portant la soumission."""
+    await _seed_fiche(async_session)
+    _ok_identity(monkeypatch)
+    _use_engine(monkeypatch, tmp_path)
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs").respond(
+            202, json={"job": _submitted_view()})
+        r = await client.post(SUBMIT_PATH,
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 202
+    # La vue rendue est celle du miroir (même shape que GET /jobs/{id}).
+    body = r.json()
+    assert body["id"] == SUBMITTED_ID
+    assert body["state"] == "queued" and body["mode"] == "update"
+    assert body["origin"] == "ui" and body["triggered_by"] == "admin"
+    assert body["terminal"] is False and body["remedy"] is None
+    assert body["created_at"] == "2026-12-09T08:00:00"
+    # La requête du job : drapeaux au premier niveau + identité 5 clés,
+    # SANS auto-approbation (le job attendra awaiting_approval).
+    sent = route.calls.last.request
+    assert json.loads(sent.content) == {
+        "kind": "app", "subject": "exemple-app",
+        "dry_run": False, "auto_approve": False,
+        "mode": "update",
+        "identity": {"folder": "ExempleApp",
+                     "compose_project": "exemple-app",
+                     "remote_url": "https://github.com/acme/exemple.git",
+                     "app_slug": "exemple-app",
+                     "path": "/srv/hub/APPS/ExempleApp"}}
+    assert sent.headers["X-Atelier-Token"] == TOKEN
+    # Ligne miroir immédiate : origine UI et l'admin déclencheur posés.
+    row = await async_session.get(UpdateJob, SUBMITTED_ID)
+    assert row is not None
+    assert row.origin == "ui" and row.triggered_by == "admin"
+    assert row.state == "queued" and row.mode == "update"
+    # Audit : cible = slug, slug AUSSI dans source_app_slug (pattern du
+    # parc), résultat 202, détails kind subject dry_run + job.
+    audits = await _audits(async_session, "update_job_triggered")
+    assert len(audits) == 1
+    audit = audits[0]
+    assert audit.target == "exemple-app"
+    assert audit.source_app_slug == "exemple-app"
+    assert audit.response_status == 202
+    assert audit.user_id == admin_user.id
+    assert "app exemple-app" in audit.details
+    assert "dry_run=False" in audit.details
+    assert SUBMITTED_ID in audit.details
+
+
+async def test_submit_refuses_unresolvable_identity_without_side_effect(
+        client, admin_token, admin_user, async_session, tmp_path,
+        monkeypatch):
+    """Identité non résoluble (IdentityError no_remote) → 422
+    {message = remède, reason_key = raison}, AUCUN create_job appelé,
+    fiche inchangée (l'identité ne s'enregistre qu'après résolution)."""
+    await _seed_fiche(async_session)
+    _failing_identity(monkeypatch, "no_remote")
+    _use_engine(monkeypatch, tmp_path)
+    fiche = await async_session.get(Application, 1)
+    with respx.mock(assert_all_called=False) as mock:
+        engine_route = mock.post(f"{ENGINE_HOST}/jobs").respond(
+            202, json={"job": _submitted_view()})
+        r = await client.post(SUBMIT_PATH,
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 422
+    body = r.json()
+    assert body["reason_key"] == "no_remote"
+    assert body["message"] == REMEDIES["no_remote"]
+    assert not engine_route.called  # aucun create_job
+    # La fiche n'a pas bougé (identité non enregistrée).
+    assert fiche.host_path is None
+    assert fiche.compose_project is None
+    assert fiche.remote_scheme is None
+    assert await async_session.get(UpdateJob, SUBMITTED_ID) is None
+    assert await _audits(async_session, "update_job_triggered") == []
+
+
+async def test_submit_refuses_fiche_kinds(client, admin_token,
+                                          async_session, monkeypatch):
+    """Fiche atelier / distante / non gérée → 422 reason_key dédié,
+    refusée AVANT toute résolution d'identité (aucun travail disque/git)."""
+    def _forbidden_resolution(slug):
+        raise AssertionError("la fiche doit être refusée sans résolution")
+
+    monkeypatch.setattr("app.routes.updates.resolve_app_identity",
+                        _forbidden_resolution)
+    cases = (
+        ({"is_workshop": True}, "workshop_app"),
+        ({"is_remote": True}, "remote_app"),
+        ({"is_unmanaged": True}, "unmanaged"),
+    )
+    for overrides, reason_key in cases:
+        fiche = await _seed_fiche(async_session, slug="a-exemple",
+                                  **overrides)
+        r = await client.post(f"{PREFIX}/apps/a-exemple",
+                              headers=get_auth_header(admin_token))
+        assert r.status_code == 422, reason_key
+        assert r.json()["reason_key"] == reason_key, reason_key
+        assert r.json()["message"], reason_key
+        # Nettoyage pour le cas suivant (slug unique).
+        await async_session.delete(fiche)
+        await async_session.commit()
+
+
+async def test_submit_unknown_app_404(client, admin_token):
+    """Slug inconnu du Hub → 404, sans parler au moteur."""
+    with respx.mock(assert_all_called=False) as mock:
+        r = await client.post(f"{PREFIX}/apps/inconnue",
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 404
+    assert not mock.routes
+
+
+async def test_submit_passes_through_409(client, admin_token, admin_user,
+                                         async_session, tmp_path,
+                                         monkeypatch):
+    """409 du moteur (un job est déjà en cours) rendu TEL QUEL : pas de
+    ligne miroir, pas d'audit de déclenchement (l'audit porte les 202)."""
+    await _seed_fiche(async_session)
+    _ok_identity(monkeypatch)
+    _use_engine(monkeypatch, tmp_path)
+    conflict = {"detail": "un job est deja en cours pour cette app",
+                "job": _submitted_view(state="running")}
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post(f"{ENGINE_HOST}/jobs").respond(409, json=conflict)
+        r = await client.post(SUBMIT_PATH,
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 409
+    assert r.json() == conflict
+    assert route.called
+    assert await async_session.get(UpdateJob, SUBMITTED_ID) is None
+    assert await _audits(async_session, "update_job_triggered") == []
+
+
+async def test_submit_records_identity_on_fiche(client, admin_token,
+                                                async_session, tmp_path,
+                                                monkeypatch):
+    """Après un 202, les trois colonnes d'identité portent l'identité
+    résolue (lues en base après commit)."""
+    await _seed_fiche(async_session)
+    _ok_identity(monkeypatch)
+    _use_engine(monkeypatch, tmp_path)
+    fiche = await async_session.get(Application, 1)
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(f"{ENGINE_HOST}/jobs").respond(
+            202, json={"job": _submitted_view()})
+        r = await client.post(SUBMIT_PATH,
+                              headers=get_auth_header(admin_token))
+    assert r.status_code == 202
+    ident = _ident()
+    assert fiche.host_path == ident.path
+    assert fiche.compose_project == ident.compose_project
+    assert fiche.remote_scheme == ident.remote_scheme
 
 
 # ── Adoption du parc ────────────────────────────────────────────────────────
@@ -499,6 +736,7 @@ async def test_routes_require_admin(client, user_token):
         ("get", f"{PREFIX}/source", None),
         ("put", f"{PREFIX}/source", {"url": SOURCE_URL}),
         ("post", f"{PREFIX}/adopt", None),
+        ("post", SUBMIT_PATH, None),
     )
     for verb, path, body in calls:
         kwargs = {"json": body} if body is not None else {}

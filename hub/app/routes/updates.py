@@ -19,6 +19,10 @@ n'appelle que ces routes.
 - GET/PUT /source — réglage Source du parc : le PAT ne voyage que dans le
   corps de la requête vers le moteur, ne réapparaît JAMAIS (le moteur
   répond {url, pat_set}) et l'audit ne cite que l'url ;
+- POST /apps/{slug} — soumission de la mise à jour d'une app : identité
+  résolue par le Hub (update_identity) et enregistrée sur la fiche, job
+  soumis au moteur (mode update, sans auto-approbation — le plan attend
+  l'approbation de l'admin), ligne miroir posée dès le 202 ;
 - POST /adopt — adoption du parc existant (adoption_scan,
   update_identity) + audit des comptes (update_apps_adopted).
 
@@ -36,6 +40,7 @@ import json
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -43,13 +48,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import get_current_admin
 from app.config import get_settings
 from app.database import get_db
-from app.models import ACTIVE_STATES, UpdateJob, User
+from app.models import ACTIVE_STATES, Application, UpdateJob, User
 from app.routes.atelier import _read_atelier_token
 from app.routes.audit import log_action
 from app.routes.system_update import TOKEN_MISSING_DETAIL, UNREACHABLE_HINT
 from app.schemas import UpdateJobView
 from app.update_engine import EngineClient, EngineError, EngineUnreachable, \
     _header_safe
+from app.update_identity import IdentityError, identity_request, \
+    record_identity, resolve_app_identity
+from app.update_jobs_mirror import job_from_view
 from app.update_identity import adoption_scan
 
 logger = logging.getLogger("hub.updates")
@@ -385,6 +393,125 @@ async def set_update_source(
         except Exception as e:  # noqa: BLE001 — l'audit ne masque pas la réponse
             logger.warning(f"audit update_source_changed impossible : {e}")
     return _passthrough(status, payload)
+
+
+# ── Soumission d'une mise à jour d'app ──────────────────────────────────────
+
+
+def _refuse(reason_key: str, message: str) -> JSONResponse:
+    """Refus 422 : {"message", "reason_key"} — clé close pour le front
+    (reason_key), conduite à tenir verbalisée (message)."""
+    return JSONResponse(status_code=422,
+                        content={"message": message,
+                                 "reason_key": reason_key})
+
+
+@router.post("/apps/{slug}", status_code=202)
+async def submit_app_update(
+    slug: str,
+    request: Request,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Soumet la mise à jour d'une app au moteur — identité résolue par le
+    Hub au moment de la soumission, JAMAIS devinée par le moteur.
+
+    (1) 404 app inconnue du Hub ; (2) refus de FICHE avant toute
+    résolution : atelier → 422 ``workshop_app``, distante →
+    ``remote_app``, non gérée → ``unmanaged`` ; identité non résoluble →
+    422 (``reason_key`` = IdentityError.reason, ``message`` = le remède)
+    — aucun effet de bord ; (3) l'identité est enregistrée sur la fiche
+    PUIS commitée avant l'appel (le travail disque/git n'est jamais refait
+    à cause d'un refus du moteur) ; (4) POST /jobs (mode ``update``,
+    SANS auto-approbation — décision « plan puis confirmation » : le job
+    s'arrête en ``awaiting_approval``) ; (5) sur 202 : ligne miroir
+    immédiate (``origin="ui"``, ``triggered_by`` = l'admin) + audit
+    ``update_job_triggered``, et la vue rendue est celle du miroir — la
+    même que GET /jobs/{id}. 409 du moteur (un job est déjà en cours)
+    rendu tel quel, sans miroir ni audit.
+    """
+    found = await db.execute(
+        select(Application).where(Application.slug == slug))
+    app = found.scalars().first()
+    if app is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Application « {slug} » inconnue du Hub.")
+    # Refus de FICHE d'abord : aucune résolution (disque, git, Docker)
+    # pour une app qui n'en relève pas.
+    if app.is_workshop:
+        return _refuse("workshop_app",
+                       "cette app est un atelier : terminez ou publiez "
+                       "l'atelier avant de lancer une mise à jour")
+    if app.is_remote:
+        return _refuse("remote_app",
+                       "app hébergée sur un serveur distant : mettez-la à "
+                       "jour depuis ce serveur, pas depuis le Hub")
+    if app.is_unmanaged:
+        return _refuse("unmanaged",
+                       "app non gérée (launcher-only) : sa mise à jour "
+                       "passe par son déploiement d'origine, pas par le "
+                       "moteur")
+    try:
+        ident = await resolve_app_identity(slug)
+    except IdentityError as e:
+        return _refuse(e.reason, e.remedy)
+    # L'identité est un fait du parc : enregistrée et commitée AVANT la
+    # soumission — un refus du moteur (409, 503) ne la fera pas résoudre
+    # deux fois.
+    await record_identity(db, app, ident)
+    await db.commit()
+
+    engine = _engine_for_request()
+    try:
+        status, payload = await engine.create_job(
+            "app", slug,
+            request={"mode": "update",
+                     "identity": identity_request(ident)})
+    except EngineUnreachable as e:
+        raise _unreachable_503(e)
+    except EngineError as e:
+        return _engine_fault(e)
+    if status != 202:
+        # 409 « un job est déjà en cours », 400 demande refusée : la shape
+        # est décidée par le moteur, jamais déduite ni masquée ; rien
+        # n'est miroiré ni audité (l'audit update_job_triggered porte les
+        # déclenchements réels, le refus reste dans la réponse).
+        return _passthrough(status, payload)
+    view = payload.get("job")
+    if not isinstance(view, dict) or not view.get("id"):
+        # Le client garantit un corps objet, pas la clé « job » : sans job
+        # identifié, ni ligne miroir ni suivi possible — hors contrat.
+        raise HTTPException(
+            status_code=502,
+            detail="Réponse inattendue du moteur de mise à jour "
+                   "(202 sans job identifié).")
+    # Ligne miroir immédiate : le suivi commence à la première vue du
+    # miroir sans attendre son propre cycle de découverte, et l'origine
+    # réelle est posée (le miroir, à son tour suivant, ne l'écrase pas).
+    job_id = str(view["id"])
+    row = await db.get(UpdateJob, job_id)
+    if row is None:
+        row = UpdateJob(**job_from_view(view), origin="ui",
+                        triggered_by=current_admin.username)
+        db.add(row)
+    else:
+        # Le miroir a gagné la course entre le 202 et ce commit : il avait
+        # posé origin="cli" (job inconnu de lui au poll précédent) — la
+        # soumission UI est l'origine réelle, on la rétablit.
+        row.origin = "ui"
+        row.triggered_by = current_admin.username
+    try:
+        entry = await log_action(
+            db, current_admin.id, "update_job_triggered",
+            target=str(slug)[:100],
+            details=f"app {slug} dry_run=False job {job_id}",
+            request=request, response_status=202)
+        entry.source_app_slug = str(slug)[:50]
+        await db.commit()
+    except Exception as e:  # noqa: BLE001 — l'audit ne masque pas le 202
+        logger.warning(f"audit update_job_triggered impossible : {e}")
+    return UpdateJobView.from_row(row)
 
 
 # ── Adoption du parc ────────────────────────────────────────────────────────
