@@ -19,12 +19,14 @@ Gardes vérifiées ici :
   (l'INSERT de la migration 026 ne les porte pas — garde
   `test_migration_026_insert_covers_all_required_columns`) et restent NULL
   tant que l'identité n'est pas résolue ;
-- migrations 074 (table) et 075 (colonnes) : mêmes colonnes que les modèles
-  (une installation mise à jour doit offrir le schéma d'une installation
-  neuve), idempotentes, sans point-virgule en commentaire. La 074 est exécutée
-  pour de vrai par le runner sur SQLite (DDL commun aux deux dialectes) ; la
-  075 (`ADD COLUMN IF NOT EXISTS`, syntaxe PostgreSQL) est contrôlée sur son
-  texte. La 074 ne touche pas `app_deployments`.
+- migrations 074 (table), 075 (colonnes d'identité) et 077 (notification du
+  verdict + point de restauration, livraison 4) : mêmes colonnes que les
+  modèles (une installation mise à jour doit offrir le schéma d'une
+  installation neuve), idempotentes, sans point-virgule en commentaire. La
+  074 est exécutée pour de vrai par le runner sur SQLite (DDL commun aux deux
+  dialectes) ; la 075 et la 077 (`ADD COLUMN IF NOT EXISTS`, syntaxe
+  PostgreSQL) sont contrôlées sur leur texte. La 074 ne touche pas
+  `app_deployments`.
 """
 import re
 import shutil
@@ -48,6 +50,7 @@ from tests.test_migrations_runner import _patch_migrations_dir, temp_engine  # n
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 MIGRATION_074 = "074_create_update_jobs.sql"
 MIGRATION_075 = "075_app_identity_columns.sql"
+MIGRATION_077 = "077_update_job_notifications.sql"
 
 # Les types du modèle sont compilés pour PostgreSQL : le DDL que `create_all`
 # émet sur les installations du parc, à comparer mot pour mot aux migrations.
@@ -73,7 +76,15 @@ UPDATE_JOB_COLUMNS = [
     ("updated_at", "TIMESTAMP", None, True),
     ("started_at", "TIMESTAMP", None, True),
     ("finished_at", "TIMESTAMP", None, True),
+    # Livraison 4 (tâche 2) : en fin de modèle car posées par ALTER (la 077),
+    # jamais au milieu — SQLite n'insère une colonne qu'en bout de table.
+    ("notified", "BOOLEAN", None, False),     # verdict déjà notifié (une fois par job)
+    ("restore_point", "TEXT", None, True),    # chemin du manifeste du point de restauration
+    ("rollback_tags", "JSON", None, True),    # étiquettes des images conservées (retour manuel)
 ]
+# Les colonnes nées avec la livraison 4 : la 074 ne les porte pas (l'ordre du
+# modèle est le sien, bout de table), la 077 les ajoute.
+L4_MIRROR_COLUMNS = ("notified", "restore_point", "rollback_tags")
 IDENTITY_COLUMNS = [
     ("host_path", "VARCHAR", 512, True),      # dossier réel de l'app sur l'hôte
     ("compose_project", "VARCHAR", 100, True),  # projet Docker Compose réel
@@ -138,6 +149,11 @@ def test_update_job_columns_match_the_contract():
     ddl = str(CreateColumn(UpdateJob.__table__.c.switch_started).compile(dialect=POSTGRESQL))
     assert ddl.upper().startswith("SWITCH_STARTED BOOLEAN DEFAULT")
     assert ddl.upper().endswith("NOT NULL")
+    # `notified` (livraison 4, tâche 2) : même motif — défaut côté serveur,
+    # identique que la table vienne de create_all ou des migrations 074 + 077.
+    ddl = str(CreateColumn(UpdateJob.__table__.c.notified).compile(dialect=POSTGRESQL))
+    assert ddl.upper().startswith("NOTIFIED BOOLEAN DEFAULT")
+    assert ddl.upper().endswith("NOT NULL")
 
 
 def test_terminal_and_active_states_partition():
@@ -197,6 +213,10 @@ JOB_VALUES = {
     "origin": "ui",
     "triggered_by": "admin",
     "switch_started": True,
+    "notified": True,
+    "restore_point": "/var/lib/hubctl/restore/"
+                     "20261209-073000-app-exemple-app-1a2b/manifest.json",
+    "rollback_tags": ["exemple-app:1.2.3", "exemple-app:rollback-1a2b"],
     "created_at": T0,
     "updated_at": T0 + timedelta(seconds=3),
     "started_at": T0 + timedelta(seconds=1),
@@ -223,7 +243,8 @@ async def test_update_job_round_trip(async_session):
 @pytest.mark.asyncio
 async def test_update_job_minimal_row_defaults(async_session):
     """Un job que le moteur vient de créer (state queued) : tout est NULL, sauf
-    `switch_started` (faux)."""
+    `switch_started` et `notified` (faux — défauts côté serveur comme côté
+    Python)."""
     async_session.add(UpdateJob(
         id="20261209-073000-app-exemple-app-1a2b", kind="app",
         subject="exemple-app", state="queued",
@@ -233,7 +254,10 @@ async def test_update_job_minimal_row_defaults(async_session):
 
     row = await async_session.get(UpdateJob, "20261209-073000-app-exemple-app-1a2b")
     assert row.switch_started is False
-    optional = [name for name in JOB_VALUES if name not in ("id", "kind", "subject", "state", "switch_started")]
+    assert row.notified is False
+    optional = [name for name in JOB_VALUES
+                if name not in ("id", "kind", "subject", "state",
+                                "switch_started", "notified")]
     assert [name for name in optional if getattr(row, name) is not None] == []
 
 
@@ -355,15 +379,22 @@ def _added_columns(statements: list[str], table: str) -> list[tuple[str, str, in
 
 
 def test_migration_074_declares_the_model_table():
-    """La 074 est le DDL de `create_all`, écrit à la main : mêmes colonnes (ordre,
-    type, taille, nullabilité), même défaut serveur, et les index aux noms que
-    `create_all` donne (`ix_<table>_<colonne>`), sans quoi une installation
-    neuve porterait l'index deux fois."""
+    """La 074 est le DDL de `create_all`, écrit à la main — tel que la
+    livraison 3 l'a posé : mêmes colonnes (ordre, type, taille, nullabilité),
+    même défaut serveur, et les index aux noms que `create_all` donne
+    (`ix_<table>_<colonne>`), sans quoi une installation neuve porterait
+    l'index deux fois. Les trois colonnes de la livraison 4 (notification du
+    verdict + point de restauration) n'en font pas partie : posées par ALTER
+    (la 077) — SQLite ne les insère qu'en bout de table, le modèle les
+    déclare donc aussi en bout."""
     sql = _read_migration(MIGRATION_074)
     assert ";" not in _comment_text(sql)
     statements = _runner_statements(sql)
 
-    assert _create_table_columns(sql, "update_jobs") == _model_columns(UpdateJob.__table__)
+    assert _create_table_columns(sql, "update_jobs") == [
+        entry for entry in _model_columns(UpdateJob.__table__)
+        if entry[0] not in L4_MIRROR_COLUMNS
+    ]
     assert "switch_started BOOLEAN NOT NULL DEFAULT FALSE" in statements[0]
     assert statements[1:] == [
         "CREATE INDEX IF NOT EXISTS ix_update_jobs_subject ON update_jobs (subject)",
@@ -395,6 +426,32 @@ def test_migration_075_adds_nullable_identity_columns():
     assert _added_columns(statements, "applications") == IDENTITY_COLUMNS
     # Et le modèle déclare les mêmes
     assert _identity_columns(Application.__table__) == IDENTITY_COLUMNS
+
+
+def test_migration_077_adds_the_notification_columns():
+    """La 077 (livraison 4, tâche 2) ajoute exactement les trois colonnes du
+    miroir nées avec la livraison : `notified` NOT NULL à défaut serveur
+    false (les lignes migrées par la 076 naissent non notifiées), le chemin
+    du manifeste du point de restauration et les étiquettes du retour
+    manuel, tous deux nullable. `ADD COLUMN IF NOT EXISTS` : rejouable après
+    `create_all` sur une installation neuve, sans effet."""
+    sql = _read_migration(MIGRATION_077)
+    assert ";" not in _comment_text(sql)
+    statements = _runner_statements(sql)
+
+    assert statements == [
+        "ALTER TABLE update_jobs ADD COLUMN IF NOT EXISTS notified BOOLEAN NOT NULL DEFAULT false",
+        "ALTER TABLE update_jobs ADD COLUMN IF NOT EXISTS restore_point TEXT",
+        "ALTER TABLE update_jobs ADD COLUMN IF NOT EXISTS rollback_tags JSON",
+    ]
+    # Mêmes colonnes que le modèle (ordre compris — bout de table).
+    model = [entry for entry in _model_columns(UpdateJob.__table__)
+             if entry[0] in L4_MIRROR_COLUMNS]
+    assert model == [
+        ("notified", "BOOLEAN", None, False),
+        ("restore_point", "TEXT", None, True),
+        ("rollback_tags", "JSON", None, True),
+    ]
 
 
 async def _apply_real_migrations(names: tuple[str, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -473,7 +530,14 @@ async def test_migration_074_replays_after_create_all(temp_engine, tmp_path, mon
 @pytest.mark.asyncio
 async def test_migration_074_creates_the_table_alone(temp_engine, tmp_path, monkeypatch):
     """Sans `create_all` (rejeu par un administrateur, base existante), la 074
-    crée `update_jobs` telle que le modèle la décrit et se rejoue sans effet."""
+    crée `update_jobs` telle que le modèle la décrit MOINS les trois colonnes
+    nées avec la livraison 4 — posées par la 077, `ADD COLUMN IF NOT EXISTS`
+    étant une syntaxe PostgreSQL jamais exécutée sur SQLite (même traitement
+    que la 075 : contrôlée sur son texte par
+    test_migration_077_adds_the_notification_columns, qui vérifie qu'elle
+    ajoute exactement les colonnes manquantes). Ordre compris : SQLite
+    n'insère une colonne ALTER qu'en bout de table, le modèle les déclare
+    donc en bout aussi. Et la 074 se rejoue sans effet."""
     async with temp_engine.begin() as conn:
         await conn.run_sync(
             Base.metadata.create_all,
@@ -485,11 +549,14 @@ async def test_migration_074_creates_the_table_alone(temp_engine, tmp_path, monk
     await _apply_real_migrations((MIGRATION_074,), tmp_path, monkeypatch)
 
     columns, indexes = await _shape(temp_engine, "update_jobs")
-    # Mêmes colonnes, dans le même ordre. Nullabilité comparée hors clé
-    # primaire : sous SQLite une clé primaire n'implique pas NOT NULL (elle le
-    # fait sous PostgreSQL) — `create_all` le déclare donc lui-même.
-    model = [(col.name, col.nullable) for col in UpdateJob.__table__.columns if not col.primary_key]
+    # Mêmes colonnes (hors livraison 4), dans le même ordre. Nullabilité
+    # comparée hors clé primaire : sous SQLite une clé primaire n'implique
+    # pas NOT NULL (elle le fait sous PostgreSQL) — `create_all` le déclare
+    # donc lui-même.
+    model = [(col.name, col.nullable) for col in UpdateJob.__table__.columns
+             if not col.primary_key and col.name not in L4_MIRROR_COLUMNS]
     assert [(c[0], c[2]) for c in columns if c[0] != "id"] == model
-    assert [c[0] for c in columns] == [col.name for col in UpdateJob.__table__.columns]
+    assert [c[0] for c in columns] == [col.name for col in UpdateJob.__table__.columns
+                                       if col.name not in L4_MIRROR_COLUMNS]
     assert indexes == JOB_INDEXES
     assert (columns, indexes) == created

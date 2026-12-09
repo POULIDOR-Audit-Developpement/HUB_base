@@ -2506,7 +2506,12 @@ class UpdateJobView(BaseModel):
     ``sudo ./install.sh`` quand le job est `blocked_host_step` (l'étape
     hôte reste à faire sur la machine — même remède unique), sinon le
     remède porté par le verdict ; `terminal` reprend TERMINAL_STATES
-    (le miroir ne bouge plus).
+    (le miroir ne bouge plus). `timings` est le JSON du miroir tel quel —
+    durées par étape (spec §15 : « les six étapes avec état et durée ») ;
+    repris sans interprétation, absent d'une vue antérieure → None.
+    `versions` (from/to du moteur) est exposé pareil : l'historique du
+    centre le lit en repli du verdict (versions.from/to — vivant depuis
+    l'exposition, code mort avant) ; utile aux recettes T7/exports.
     """
 
     id: str
@@ -2516,6 +2521,8 @@ class UpdateJobView(BaseModel):
     step: Optional[str] = None
     plan: Optional[Dict[str, Any]] = None
     verdict: Optional[Dict[str, Any]] = None
+    versions: Optional[Dict[str, Any]] = None  # from/to, JSON du moteur
+    timings: Optional[Dict[str, Any]] = None  # durées par étape (§15)
     mode: Optional[str] = None  # request.mode : update | install
     origin: Optional[str] = None  # ui | cli | legacy
     triggered_by: Optional[str] = None
@@ -2535,9 +2542,30 @@ class UpdateJobView(BaseModel):
                   else verdict.get("remedy"))
         return cls(
             id=row.id, kind=row.kind, subject=row.subject, state=row.state,
-            step=row.step, plan=row.plan, verdict=row.verdict, mode=row.mode,
+            step=row.step, plan=row.plan, verdict=row.verdict,
+            versions=row.versions, timings=row.timings, mode=row.mode,
             origin=row.origin, triggered_by=row.triggered_by,
             switch_started=bool(row.switch_started),
             created_at=row.created_at, updated_at=row.updated_at,
             finished_at=row.finished_at, remedy=remedy,
             terminal=row.state in TERMINAL_STATES)
+
+
+class RollbackStatusView(BaseModel):
+    """Indice « retour manuel » d'un sujet du centre de mises à jour
+    (livraison 4) — lu du MIROIR par GET /api/admin/updates/apps/{slug},
+    jamais du moteur.
+
+    `can_rollback` applique le ruling du mainteneur sur le DERNIER job
+    terminal du sujet, tous kinds confondus : ``succeeded`` ∧ kind ∈
+    {app, hub} ∧ ``restore_point`` conservé — un rollback réussi en
+    dernier ne rouvre pas (point conservé mais un rollback n'est pas
+    re-annulable). `rollback_target` est la version d'origine du sujet —
+    le « from » du job réussi — que le retour restaurera ; None quand le
+    retour n'est pas possible ou que la version d'origine est inconnue
+    (installation). Le moteur garde la foi : sa soumission refuse en
+    400/409 si le point a disparu du disque (garde disque).
+    """
+
+    can_rollback: bool
+    rollback_target: Optional[str] = None

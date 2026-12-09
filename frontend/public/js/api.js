@@ -1546,17 +1546,6 @@ class HubAPI {
     // ===== Mises à jour du parc (admin, proxy service hôte hubctl) =====
 
     /**
-     * Etat du parc (versions locales vs origin/main) — proxy TOLÉRANT
-     * vers le service hôte hubctl update --serve : service injoignable
-     * ⇒ 200 {"service": "unreachable", "hint"} ; non-admin ⇒ 403.
-     * @param {boolean} [refresh] Force un re-check git côté hôte
-     * @returns {Promise<{service, checked_at?, meta?, components?, hint?}>}
-     */
-    async getSystemUpdateStatus(refresh) {
-        return this.request(`/admin/system/update-status${refresh ? "?refresh=1" : ""}`);
-    }
-
-    /**
      * Métriques serveur de l'hôte (CPU/RAM/disque/charge/uptime) — proxy
      * TOLÉRANT vers l'agent hôte hubctl update --serve : agent injoignable
      * ⇒ 200 {"service": "unreachable", "hint"} ; capteur en échec ⇒
@@ -1565,28 +1554,6 @@ class HubAPI {
      */
     async getSystemStats() {
         return this.request('/admin/system/stats');
-    }
-
-    /**
-     * Déclenche la mise à jour du Hub et du socle — passthrough STRICT
-     * du service hôte (202 job lancé, 409 déjà en cours, 503 service
-     * injoignable / token absent).
-     * @returns {Promise<Object>} Réponse du service (shape décidée par hubctl)
-     */
-    async runSystemUpdate() {
-        return this.request('/admin/system/update', {
-            method: 'POST'
-        });
-    }
-
-    /**
-     * Etat courant/dernier du job de mise à jour (polling front toutes
-     * les 2 s pendant l'exécution, cf. spec §5.3) — tolérant : service
-     * injoignable ⇒ 200 {"service": "unreachable"}.
-     * @returns {Promise<{state, started_at?, finished_at?, exit_code?, log_path?, tail?}>}
-     */
-    async getSystemUpdateJob() {
-        return this.request('/admin/system/update-job');
     }
 
     // ===== Certificat CA (endpoint PUBLIC, cf. cert-download.js) =====
@@ -2045,11 +2012,6 @@ class HubAPI {
         return this.request(`/admin/updates/jobs/${encodeURIComponent(id)}`);
     }
 
-    /** Les événements d'un job (suivi incrémental seq > after). */
-    async updateJobEvents(id, after) {
-        return this.request(`/admin/updates/jobs/${encodeURIComponent(id)}/events?after=${encodeURIComponent(after || 0)}`);
-    }
-
     /** Le journal d'une étape ({step, offset, next_offset, lines}). */
     async updateJobLog(id, step, offset) {
         const qs = new URLSearchParams();
@@ -2083,6 +2045,47 @@ class HubAPI {
     /** Annule un job (409 s'il est en cours d'exécution). */
     async cancelUpdateJob(id) {
         return this.request(`/admin/updates/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+    }
+
+    // ===== Centre de mises à jour (livraison 4, tâche 6) =====
+
+    /** Statut du parc — passthrough STRICT du moteur (GET /update/status :
+     * versions courante/cible du méta et de chaque composant,
+     * update_available, état git). PAS de repli {"service":"unreachable"}
+     * de l'ancienne route legacy : moteur injoignable ⇒ 503 verbalisé
+     * (request jette avec le `detail`), les consommateurs dégradent
+     * l'affichage sans jamais présenter un état inventé. ?refresh=1 est
+     * forwardé tel quel (le moteur ignore son cache TTL). */
+    async getUpdatesStatus(refresh) {
+        return this.request(`/admin/updates/status${refresh ? '?refresh=1' : ''}`);
+    }
+
+    /** Soumet la mise à jour du Hub au moteur — même flux que les apps :
+     * 202 UpdateJobView (kind=hub, subject="hub") qui s'arrête en
+     * awaiting_approval (plan puis confirmation, jamais d'auto-approbation) ;
+     * 409/400/503 → throw (message = detail). */
+    async submitHubUpdate() {
+        return this.request('/admin/updates/hub', { method: 'POST' });
+    }
+
+    /** L'indice « retour manuel » d'un sujet du miroir —
+     * {can_rollback: bool, rollback_target: str|null} ; 404 pour une app
+     * inconnue du Hub (le sujet « hub » est servi sans fiche — c'est ce que
+     * consomme la carte Hub du centre). */
+    async getAppUpdateInfo(slug) {
+        return this.request(`/admin/updates/apps/${encodeURIComponent(slug)}`);
+    }
+
+    /** Retour manuel de la dernière mise à jour réussie du sujet — 202
+     * UpdateJobView (kind=rollback). {"confirm": true} OBLIGATOIRE :
+     * sans, le backend refuse en 409 ; 409 aussi sans point conservé
+     * (message verbalisé à afficher). */
+    async rollbackAppUpdate(slug) {
+        return this.request(`/admin/updates/apps/${encodeURIComponent(slug)}/rollback`, {
+            method: 'POST',
+            body: JSON.stringify({ confirm: true }),
+            headers: { 'Content-Type': 'application/json' },
+        });
     }
 
     // ===== Atelier (vue santé) =====

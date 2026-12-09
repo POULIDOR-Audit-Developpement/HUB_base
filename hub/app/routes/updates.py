@@ -28,10 +28,29 @@ n'appelle que ces routes.
   (ports alloués, NON secrètes — HOST_UID et secrets sont faits par le
   moteur), identité déduite de la fiche (l'app n'est pas encore sur le
   disque), job mode install, ligne miroir posée dès le 202 ;
+- GET /apps/{slug} — l'indice « retour manuel » du sujet {can_rollback,
+  rollback_target}, lu du MIROIR (ruling mainteneur : le dernier job
+  terminal du sujet, tous kinds confondus, décide) ;
+- POST /apps/{slug}/rollback — retour manuel : {"confirm": true}
+  OBLIGATOIRE, job kind=rollback soumis avec restore_of=le job d'origine
+  (point conservé du miroir), audit manual_rollback_requested avec le
+  point choisi ;
+- POST /hub — soumission de la mise à jour du Hub (kind=hub,
+  SANS auto-approbation : plan puis confirmation), même flux que les apps ;
+- GET /status — passthrough du statut du parc (/update/status du moteur :
+  version courante → cible, update_available, état git) — le badge
+  navbar et la carte Hub du centre ; seule route de statut du parc
+  depuis le retrait de l'interface legacy (livraison 4) ;
+- GET /stats (sur le second router, préfixe /api/admin/system) —
+  métriques serveur de l'hôte pour le cockpit admin, relogée ici avec
+  son helper tolérant quand l'ancien module system_update.py a été
+  supprimé : URL inchangée (seul consommateur : cockpit.js) et
+  conduite inchangée — panne ⇒ 200 {"service": "unreachable", "hint"},
+  les métriques sont une information, pas une erreur ;
 - POST /adopt — adoption du parc existant (adoption_scan,
   update_identity) + audit des comptes (update_apps_adopted).
 
-Communs (patron routes/system_update.py) : un client NEUF par appel
+Communs : un client NEUF par appel
 (construit ici d'UNE SEULE lecture du jeton atelier,
 _read_atelier_token) — absent ⇒ 503 TOKEN_MISSING_DETAIL (« jeton
 d'atelier absent »), à distinguer du 503 moteur injoignable
@@ -41,6 +60,7 @@ corps) ; tout autre code hors contrat ⇒ 502 verbalisable. log_action ne
 commite pas : chaque route mutante audite PUIS commite, sans jamais
 masquer la réponse du moteur derrière une panne d'audit.
 """
+import httpx
 import json
 import logging
 
@@ -56,12 +76,11 @@ from app.database import get_db
 from app.github_client import normalize_github_url
 from app.host_commands import build_env_values, get_apps_dir
 from app.models import ACTIVE_STATES, Application, ApprovalStatus, \
-    UpdateJob, User, utcnow
+    TERMINAL_STATES, UpdateJob, User, utcnow
 from app.port_allocator import allocate_ports_for_app
 from app.routes.atelier import _read_atelier_token
 from app.routes.audit import log_action
-from app.routes.system_update import TOKEN_MISSING_DETAIL, UNREACHABLE_HINT
-from app.schemas import UpdateJobView
+from app.schemas import RollbackStatusView, UpdateJobView
 from app.update_engine import EngineClient, EngineError, EngineUnreachable, \
     _header_safe
 from app.update_identity import IdentityError, adoption_scan, identity_request, \
@@ -77,6 +96,17 @@ router = APIRouter(prefix="/api/admin/updates", tags=["updates"])
 # demande invalide, 404 job inconnu ou journal absent). Tout autre code
 # est hors contrat → 502.
 RESTITUTED_ERROR_STATUSES = frozenset({400, 404})
+
+# Messages verbatim (contrat front, cf. spec §8) — toute divergence ici
+# est une régression. Hint des 503 : journalctl -u hubctl-update.
+# (Relocated verbatim : hébergés par l'ancien module system_update.py,
+# supprimé en livraison 4 quand le centre est devenu la seule interface.)
+UNREACHABLE_HINT = ("vérifier hubctl-update.service "
+                    "(systemctl status hubctl-update)")
+TOKEN_MISSING_DETAIL = (
+    "Token atelier absent/illisible côté Hub (secrets/atelier_token) — "
+    "resynchronisez-le depuis ~/.config/hubctl/atelier_token "
+    "(journaux : journalctl -u hubctl-update)")
 
 
 class JobApprovalRequest(BaseModel):
@@ -95,7 +125,17 @@ class SourceUpdateRequest(BaseModel):
     pat: str | None = None
 
 
-# ── Communs (patron system_update.py) ───────────────────────────────────────
+class RollbackRequest(BaseModel):
+    """Corps de POST /apps/{slug}/rollback — {"confirm": true}
+    OBLIGATOIRE : le retour manuel restaure base, .env et images — il ne
+    se déclenche pas d'un corps amputé. Toute autre forme (corps absent,
+    vide, confirm à false) vaut le refus 409 « sans confirmation » : un
+    seul code, jamais un 422 de validation déguisé en autre chose."""
+
+    confirm: bool = False
+
+
+# ── Communs ─────────────────────────────────────────────────────────────────
 
 
 def _engine_for_request() -> EngineClient:
@@ -476,20 +516,28 @@ async def submit_app_update(
 
 
 async def _submit_and_track(request: Request, admin: User,
-                            db: AsyncSession, slug: str,
-                            job_request: dict, details_fmt: str):
-    """Le sort commun des soumissions d'app (mise à jour, installation) :
-    un POST /jobs au moteur, son (code, corps) restitué — 409 « un job est
-    déjà en cours », 400 demande refusée : la shape est décidée par le
-    moteur, jamais déduite ni masquée ; hors contrat → 502 ; 503 hint
+                            db: AsyncSession, subject: str,
+                            job_request: dict, details_fmt: str, *,
+                            kind: str = "app",
+                            audit_action: str = "update_job_triggered",
+                            **fmt) -> UpdateJobView:
+    """Le sort commun des soumissions du centre (mise à jour d'app,
+    installation, retour manuel, mise à jour du Hub) : un POST /jobs au
+    moteur — `kind` et `subject` portés par l'appelant (app et rollback →
+    le slug, hub → « hub ») —, son (code, corps) restitué — 409 « un job
+    est déjà en cours », 400 demande refusée : la shape est décidée par
+    le moteur, jamais déduite ni masquée ; hors contrat → 502 ; 503 hint
     verbatim — et, sur 202, la ligne miroir immédiate (``origin="ui"``,
-    ``triggered_by`` = l'admin) + l'audit ``update_job_triggered`` (cible =
-    slug, slug AUSSI posé sur ``source_app_slug``), sous couvert d'échec
-    d'audit. Rend la vue du miroir — la même que GET /jobs/{id}.
+    ``triggered_by`` = l'admin) + l'audit (`update_job_triggered`, ou
+    l'action portée par l'appelant — ``manual_rollback_requested`` pour
+    le retour manuel), sous couvert d'échec d'audit. Rend la vue du
+    miroir — la même que GET /jobs/{id}. Le slug est posé sur
+    ``source_app_slug`` pour tout sujet qui n'est pas « hub » (pattern du
+    parc : les sujets d'app, y compris un rollback d'app).
     """
     engine = _engine_for_request()
     try:
-        status, payload = await engine.create_job("app", slug,
+        status, payload = await engine.create_job(kind, subject,
                                                   request=job_request)
     except EngineUnreachable as e:
         raise _unreachable_503(e)
@@ -498,8 +546,8 @@ async def _submit_and_track(request: Request, admin: User,
     if status != 202:
         # 409 « un job est déjà en cours », 400 demande refusée : la shape
         # est décidée par le moteur, jamais déduite ni masquée ; rien
-        # n'est miroiré ni audité (l'audit update_job_triggered porte les
-        # déclenchements réels, le refus reste dans la réponse).
+        # n'est miroiré ni audité (l'audit de déclenchement porte les
+        # 202, le refus reste dans la réponse).
         return _passthrough(status, payload)
     view = payload.get("job")
     if not isinstance(view, dict) or not view.get("id"):
@@ -526,15 +574,211 @@ async def _submit_and_track(request: Request, admin: User,
         row.triggered_by = admin.username
     try:
         entry = await log_action(
-            db, admin.id, "update_job_triggered",
-            target=str(slug)[:100],
-            details=details_fmt.format(slug=slug, job_id=job_id),
+            db, admin.id, audit_action,
+            target=str(subject)[:100],
+            details=details_fmt.format(slug=subject, job_id=job_id, **fmt),
             request=request, response_status=202)
-        entry.source_app_slug = str(slug)[:50]
+        if subject != "hub":
+            entry.source_app_slug = str(subject)[:50]
         await db.commit()
     except Exception as e:  # noqa: BLE001 — l'audit ne masque pas le 202
-        logger.warning(f"audit update_job_triggered impossible : {e}")
+        logger.warning(f"audit {audit_action} impossible : {e}")
     return UpdateJobView.from_row(row)
+
+
+# ── Centre : indice de retour manuel, retour manuel, Hub, statut (L4) ───────
+
+
+# Kinds dont un job réussi, dernier du sujet, ouvre le retour manuel : un
+# rollback réussi en dernier ne rouvre PAS (ruling mainteneur — un
+# rollback n'est pas re-annulable), un échec non plus.
+ROLLBACK_CAPABLE_KINDS = frozenset({"app", "hub"})
+
+
+async def _last_terminal_job(db: AsyncSession, subject: str) -> UpdateJob | None:
+    """Le DERNIER job terminal du sujet, tous kinds confondus — la seule
+    source de l'indice de retour manuel est le MIROIR (jamais le moteur,
+    jamais une vue éphémère) ; même ordre que GET /jobs (created_at puis
+    id décroissants — le moteur refuse les jobs simultanés d'un sujet,
+    la file est série)."""
+    return (await db.execute(
+        select(UpdateJob)
+        .where(UpdateJob.subject == subject,
+               UpdateJob.state.in_(TERMINAL_STATES))
+        .order_by(UpdateJob.created_at.desc().nulls_last(),
+                  UpdateJob.id.desc())
+        .limit(1))).scalars().first()
+
+
+def _rollback_open(row: UpdateJob | None) -> bool:
+    """Le ruling du retour manuel sur le dernier job terminal du sujet :
+    ``succeeded`` ∧ kind ∈ {app, hub} ∧ ``restore_point`` conservé. Le
+    moteur, LUI, garde la foi au moment de la soumission : il refuse en
+    400/409 si le point a disparu du disque (garde disque, purged par la
+    prochaine mise à jour réussie)."""
+    return bool(
+        row is not None
+        and row.state == "succeeded"
+        and row.kind in ROLLBACK_CAPABLE_KINDS
+        and (row.restore_point or "").strip())
+
+
+def _rollback_target(row: UpdateJob) -> str | None:
+    """La version d'origine du sujet — celle que le retour manuel
+    restaurera : le « from » du champ ``versions`` du job réussi, sinon
+    le ``from_version`` de son verdict ; absente (installation : l'app
+    n'existait pas avant) → None, l'UI n'invente pas."""
+    versions = row.versions if isinstance(row.versions, dict) else {}
+    verdict = row.verdict if isinstance(row.verdict, dict) else {}
+    for candidate in (versions.get("from"), verdict.get("from_version")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate
+    return None
+
+
+@router.get("/apps/{slug}")
+async def app_rollback_status(
+    slug: str,
+    _: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> RollbackStatusView:
+    """L'indice « retour manuel » d'un sujet du centre — {"can_rollback",
+    "rollback_target"} — lu du MIROIR (le moteur n'est JAMAIS parlé pour
+    une relecture, même règle que GET /jobs) : le DERNIER job terminal du
+    sujet, tous kinds confondus, décide (ruling mainteneur, cf.
+    ``_rollback_open``).
+
+    404 app inconnue du Hub (même refus que les autres routes
+    /apps/{slug}) — « hub » excepté : sujet du miroir sans fiche, la
+    carte Hub du centre lit la même route. Le moteur fait foi à la
+    soumission : un job actif n'occulte pas le dernier terminal (l'indice
+    reste vrai, la file série refusera le 409), un point disparu du
+    disque refusera le rollback.
+    """
+    if slug != "hub":
+        found = await db.execute(
+            select(Application).where(Application.slug == slug))
+        if found.scalars().first() is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Application « {slug} » inconnue du Hub.")
+    row = await _last_terminal_job(db, slug)
+    if not _rollback_open(row):
+        return RollbackStatusView(can_rollback=False, rollback_target=None)
+    return RollbackStatusView(can_rollback=True,
+                              rollback_target=_rollback_target(row))
+
+
+@router.post("/apps/{slug}/rollback", status_code=202)
+async def rollback_app_update(
+    slug: str,
+    request: Request,
+    body: RollbackRequest = RollbackRequest(),
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Retour manuel de la dernière mise à jour réussie du sujet — le
+    moteur rejoue sa restauration éprouvée (base, .env, images) depuis le
+    point conservé du job d'origine.
+
+    (1) 404 app inconnue du Hub — « hub » excepté : sujet du miroir sans
+    fiche, la carte Hub du centre soumet sur la MÊME route que le GET lit
+    (l'exemption manquante rendait le bouton mort : 404 garanti) ; (2) 409
+    sans confirmation explicite ({"confirm": true} — cf.
+    ``RollbackRequest``) ; (3) 409 sans point conservé, détecté VIA LE
+    MIROIR (``_rollback_open`` sur le dernier job terminal : le Hub ne
+    soumet pas un retour qu'il sait impossible) ; (4) job
+    ``kind=rollback`` soumis au moteur avec
+    ``restore_of=<job-id d'origine>`` — le moteur refuse en 400/409 si ce
+    job est inconnu de lui ou sans point sur le disque : restitué tel
+    quel, jamais un 502 ; (5) sur 202 : ligne miroir immédiate
+    (``origin="ui"``, ``triggered_by`` = l'admin) + audit
+    ``manual_rollback_requested`` citant le point choisi et le job
+    d'origine, et la vue rendue est celle du miroir.
+    """
+    if slug != "hub":
+        found = await db.execute(
+            select(Application).where(Application.slug == slug))
+        if found.scalars().first() is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Application « {slug} » inconnue du Hub.")
+    if not body.confirm:
+        raise HTTPException(
+            status_code=409,
+            detail="Confirmation absente : le retour manuel exige "
+                   '{"confirm": true}.')
+    row = await _last_terminal_job(db, slug)
+    if not _rollback_open(row):
+        raise HTTPException(
+            status_code=409,
+            detail="Aucun point de restauration conservé pour ce sujet : "
+                   "le retour manuel n'est pas possible (le dernier job "
+                   "terminal n'est pas une mise à jour réussie avec point "
+                   "conservé).")
+    origin_id = str(row.id)
+    restore_point = str(row.restore_point)
+    return await _submit_and_track(
+        request, current_admin, db, slug,
+        {"restore_of": origin_id},
+        "app {slug} job {job_id} restore_of={restore_of} "
+        "point={point}",
+        kind="rollback", audit_action="manual_rollback_requested",
+        restore_of=origin_id, point=restore_point)
+
+
+@router.post("/hub", status_code=202)
+async def submit_hub_update(
+    request: Request,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Soumet la mise à jour du Hub au moteur — même flux que les apps
+    (``awaiting_approval`` → plan → approbation → suivi), SANS résolution
+    d'identité (le sujet « hub » est mis à jour par le méta du parc, le
+    moteur le sait) : job ``kind=hub``, ``subject="hub"``, SANS
+    auto-approbation (décision 7 : plan puis confirmation — l'ancien
+    bouton auto-approuvait). 202 → vue du miroir + audit
+    ``update_job_triggered`` cible « hub » (SANS source_app_slug) ;
+    409/400/404 restitués tels quels, hors contrat → 502, les trois 503
+    comme partout.
+    """
+    return await _submit_and_track(
+        request, current_admin, db, "hub", {},
+        "hub dry_run=False job {job_id}", kind="hub")
+
+
+@router.get("/status")
+async def update_park_status(
+    refresh: bool = False,
+    _: User = Depends(get_current_admin),
+) -> Response:
+    """Le statut du parc — passthrough du moteur (``/update/status`` :
+    version courante → cible du méta et de chaque composant,
+    ``update_available``, état git) : la carte Hub du centre et le badge
+    navbar « mise à jour disponible ». Seule route de statut du parc
+    depuis le retrait de l'interface legacy (livraison 4).
+
+    ?refresh=1 est forwardé tel quel : le moteur ignore son cache TTL et
+    refait le cycle fetch. STRICT — pas de repli ``{"service":
+    "unreachable"}`` de l'ancienne route : les 503 (jeton absent, jeton
+    inutilisable, moteur injoignable) sont verbalisés, le centre dégrade
+    l'affichage mais ne présente jamais un état inventé comme un état du
+    parc ; un code hors contrat reste un 502 verbalisable.
+    """
+    engine = _engine_for_request()
+    try:
+        # Lecture primitive du client (_view) : /update/status n'était
+        # pas au contrat figé de la tâche 2, pas de méthode publique
+        # dédiée — même transport (jeton, timeout, EngineError) que les
+        # autres lectures, une seule mécanique d'échange.
+        view = await engine._view(
+            "/update/status", params={"refresh": "1"} if refresh else None)
+    except EngineUnreachable as e:
+        raise _unreachable_503(e)
+    except EngineError as e:
+        return _engine_fault(e)
+    return _passthrough(200, view)
 
 
 # ── Installation d'une app du catalogue ─────────────────────────────────────
@@ -706,3 +950,88 @@ async def adopt_update_apps(
                 "report": result,
             }) from e
     return result
+
+
+# ── Cockpit : métriques serveur de l'hôte (relocat de system_update.py) ─────
+
+
+system_router = APIRouter(prefix="/api/admin/system", tags=["updates"])
+
+
+async def _proxy_get_status_or_job(path: str) -> dict:
+    """Proxy GET tolérant vers le service hôte (recette vault /status).
+
+    Read-only. Service injoignable (ConnectError/timeout) ⇒ 200
+    {"service": "unreachable", "hint": …}. Autre HTTPError / réponse non
+    JSON / non-objet / code ≠ 200 ⇒ 502 verbalisable. Timeout
+    settings.update_timeout (30 s) : la collecte de statut à froid côté
+    hôte (cache TTL 60 s expiré ⇒ git fetch des dépôts) prend ~10 s sur
+    le parc réel — un timeout plus court faisait répondre le premier
+    appel « unreachable » puis le suivant « ok » (badge instable à
+    chaque cycle TTL).
+
+    Aujourd'hui le seul appelant est GET /stats (cockpit) : l'ancien
+    trio legacy du même module a disparu avec lui (livraison 4) — le
+    helper est conservé tel quel car sa recette (panne ⇒ 200 verbalisé,
+    jamais un 503 que le cockpit rejetterait) reste le contrat de la
+    route qu'il sert.
+    """
+    settings = get_settings()
+    base_url = settings.update_service_url.rstrip("/")
+    token = _read_atelier_token(settings.atelier_service_token_file)
+    if not token:
+        raise HTTPException(status_code=503, detail=TOKEN_MISSING_DETAIL)
+    headers = {"X-Atelier-Token": token}
+    try:
+        async with httpx.AsyncClient(
+                timeout=settings.update_timeout) as http:
+            resp = await http.get(f"{base_url}{path}", headers=headers)
+    except (httpx.ConnectError, httpx.TimeoutException) as e:
+        logger.warning(f"service update hôte injoignable ({path}) : {e}")
+        return {"service": "unreachable", "hint": UNREACHABLE_HINT}
+    except httpx.HTTPError as e:
+        logger.warning(f"erreur HTTP vers le service update hôte : {e}")
+        raise HTTPException(
+            status_code=502,
+            detail="Erreur de communication avec le service update hôte.")
+    try:
+        payload = resp.json()
+    except ValueError:
+        logger.warning(f"réponse non JSON du service update hôte "
+                       f"(HTTP {resp.status_code})")
+        raise HTTPException(
+            status_code=502,
+            detail="Réponse invalide du service update hôte.")
+    if not isinstance(payload, dict):
+        logger.warning(f"réponse non-objet du service update hôte "
+                       f"(HTTP {resp.status_code})")
+        raise HTTPException(
+            status_code=502,
+            detail="Réponse invalide du service update hôte.")
+    # 401/403/409/500 JSON du service : ne JAMAIS présenter un code
+    # d'erreur comme un état exploitable — 502 verbalisable.
+    if resp.status_code != 200:
+        logger.warning(f"code HTTP inattendu du service update hôte "
+                       f"({path} : HTTP {resp.status_code})")
+        raise HTTPException(
+            status_code=502,
+            detail="Réponse invalide du service update hôte.")
+    return dict(payload)
+
+
+@system_router.get("/stats")
+async def system_stats(_: User = Depends(get_current_admin)):
+    """Métriques serveur de l'hôte (cockpit admin) — proxy GET
+    {base}/stats, tolérant à la panne (cf. _proxy_get_status_or_job).
+
+    URL inchangée malgré la relocation (l'ancien module du même préfixe
+    a été supprimé, le cockpit n'a pas bougé). Payload upstream transmis
+    tel quel (contrat hubctl : {service, timestamp, uptime_seconds,
+    cpu:{percent, cores, load1}, memory:{total_mb, used_mb,
+    available_mb, percent, swap_percent}, disk:{path, total_gb, used_gb,
+    free_gb, percent}}). Agent injoignable ⇒ 200 {"service":
+    "unreachable", "hint"} : les métriques sont une information de
+    cockpit, pas une erreur — la tuile correspondante doit dégrader
+    proprement.
+    """
+    return await _proxy_get_status_or_job("/stats")

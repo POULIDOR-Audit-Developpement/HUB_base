@@ -55,7 +55,7 @@ const ADMIN_HUB_THEMES = [
         icon: 'refresh-cw',
         title: 'Système',
         tools: [
-            { key: 'updates', icon: 'rocket', name: 'Mises à jour', desc: 'Socle et composants du parc' },
+            { key: 'updates', icon: 'rocket', name: 'Mises à jour', desc: 'Hub, socle et applications du parc' },
         ],
     },
 ];
@@ -181,7 +181,7 @@ function leaveAdminHubView() {
 /**
  * Charge les données de l'outil à l'ouverture — reprend exactement les
  * déclencheurs shown.bs.tab des anciens onglets (init.js, admin-vpn.js,
- * admin-atelier.js, admin-routing.js, system-update.js) plus les
+ * admin-atelier.js, admin-routing.js, updates-center.js) plus les
  * data-action des anciens boutons (loadGithubApps, switchBackupWorkspace).
  */
 function loadAdminHubTool(key) {
@@ -226,9 +226,10 @@ function loadAdminHubTool(key) {
             if (typeof startRoutingPolling === 'function') startRoutingPolling();
             break;
         case 'updates':
-            // false : statut servi par le cache hôte (TTL 60 s) — re-check
-            // git réservé au bouton « Vérifier maintenant » et au post-job.
-            if (typeof loadSystemUpdates === 'function') loadSystemUpdates(false);
+            // Centre de mises à jour (livraison 4) : statut servi par le
+            // cache du moteur (TTL 60 s) — re-check git réservé au bouton
+            // « Vérifier maintenant » et au post-verdict.
+            if (typeof loadUpdatesCenter === 'function') loadUpdatesCenter(false);
             break;
         case 'groups':
             // Parité : l'ancien onglet Groupes ne rechargeait rien
@@ -346,15 +347,19 @@ async function refreshHubAppsStatus() {
 }
 
 /**
- * Statut update-status avec cache + mémo de la promesse en vol (le tick
+ * Statut du parc avec cache + mémo de la promesse en vol (le tick
  * cockpit et refreshHubStatuses peuvent converger au même moment sans
- * doubler l'appel). Ne lève jamais : panne ⇒ null, les consommateurs
- * (badge, alerte cockpit) dégradent en « état inconnu ».
+ * doubler l'appel). Route STRICTE du centre (GET /api/admin/updates/status,
+ * livraison 4 — seule route de statut du parc depuis le retrait de
+ * l'interface legacy) :
+ * moteur injoignable ⇒ 503 verbalisé, request jette → catch ⇒ null, les
+ * consommateurs (badge de ligne, alerte cockpit) dégradent en « état
+ * inconnu » sans jamais présenter un état inventé.
  */
 function fetchHubUpdatesStatus() {
     if (_hubUpdatesStatusData) return Promise.resolve(_hubUpdatesStatusData);
     if (!_hubUpdatesStatusPromise) {
-        _hubUpdatesStatusPromise = api.getSystemUpdateStatus()
+        _hubUpdatesStatusPromise = api.getUpdatesStatus()
             .then(data => { _hubUpdatesStatusData = data; return data; })
             .catch(() => null)
             .finally(() => { _hubUpdatesStatusPromise = null; });
@@ -378,10 +383,10 @@ function countHubUpdatesAvailable(data) {
 }
 
 /**
- * Mises à jour : composants concernés. Endpoint existant :
- * api.getSystemUpdateStatus() (system-update.js, badge navbar) via le
- * cache partagé fetchHubUpdatesStatus() — SANS ?refresh=1 pour éviter un
- * re-check git lourd à chaque affichage du hub.
+ * Mises à jour : composants concernés. Endpoint du centre :
+ * api.getUpdatesStatus() (livraison 4 — la route legacy du statut est
+ * restituée en T5) via le cache partagé fetchHubUpdatesStatus() — SANS
+ * ?refresh=1 pour éviter un re-check git lourd à chaque affichage du hub.
  */
 async function refreshHubUpdatesStatus() {
     const data = await fetchHubUpdatesStatus();

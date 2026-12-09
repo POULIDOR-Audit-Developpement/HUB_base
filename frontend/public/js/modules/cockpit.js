@@ -6,7 +6,8 @@
  *
  * Remplit #cockpitBody (créé par renderAdminHub, admin-hub.js) avec les
  * métriques serveur de l'hôte : GET /api/admin/system/stats (proxy TOLÉRANT
- * vers l'agent hôte hubctl update --serve, cf. backend system_update.py).
+ * vers l'agent hôte hubctl update --serve, cf. backend routes/updates.py
+ * qui héberge aussi le centre de mises à jour).
  *
  * Contrat du proxy :
  * - 200 {service: "ok"|"degraded", timestamp, uptime_seconds,
@@ -96,7 +97,8 @@ async function loadCockpit() {
 /**
  * Données d'alertes, tolérantes aux pannes : CA lue une fois par session,
  * mises à jour via le cache partagé de admin-hub.js (fetchHubUpdatesStatus
- * ne lève jamais, un seul fetch par affichage du hub).
+ * ne lève jamais — route STRICTE du centre : 503 verbalisé côté route,
+ * catch ⇒ null —, un seul fetch par affichage du hub).
  */
 async function refreshCockpitSideData() {
     if (cockpitCaPending) {
@@ -268,11 +270,12 @@ function cockpitKpisHtml(stats) {
 
 function cockpitAlertsHtml() {
     const rows = [];
-    // Mises à jour du socle — cache partagé admin-hub.js, aucun fetch propre.
+    // Mises à jour du socle — cache partagé admin-hub.js (route STRICTE du
+    // centre GET /api/admin/updates/status, livraison 4), aucun fetch propre.
     const count = cockpitUpdatesData ? countHubUpdatesAvailable(cockpitUpdatesData) : null;
     if (count === null) {
-        // Fetch partagé encore en vol (premier affichage : /update-status fait
-        // ses checks git sans cache) ≠ panne réelle : distinguer les deux.
+        // Fetch partagé encore en vol (premier affichage : la lecture du
+        // statut fait ses checks git sans cache) ≠ panne réelle : distinguer les deux.
         const inFlight = (typeof _hubUpdatesStatusPromise !== 'undefined' && _hubUpdatesStatusPromise !== null);
         rows.push(cockpitAlertRow('muted', 'refresh-cw',
             inFlight ? 'Mises à jour du socle : vérification…' : 'Mises à jour du socle : état inconnu'));

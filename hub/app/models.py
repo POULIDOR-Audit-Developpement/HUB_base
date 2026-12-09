@@ -1190,6 +1190,19 @@ class UpdateJob(Base):
     updated_at = Column(DateTime, nullable=True)
     started_at = Column(DateTime, nullable=True)
     finished_at = Column(DateTime, nullable=True)
+    # Livraison 4 (tâche 2) — posées en bout de modèle car ajoutées par ALTER
+    # (migration 077) : SQLite n'insère une colonne qu'en bout de table, une
+    # base migrée et une base neuve (`create_all`) doivent être ordonnées
+    # pareil.
+    # `notified` : verdict (ou entrée dans blocked_host_step) déjà notifié aux
+    # admins — une seule notification par job, drapeau posé par le miroir à
+    # la transition. Défaut côté serveur (même motif que switch_started) :
+    # identique que la table vienne de create_all ou des migrations 074 + 077.
+    notified = Column(Boolean, nullable=False, default=False, server_default="false")
+    # Chemin du manifeste du point de restauration, tel que le moteur le
+    # rend ; le retour manuel (tâche 3) le lit.
+    restore_point = Column(Text, nullable=True)
+    rollback_tags = Column(JSON, nullable=True)  # étiquettes des images conservées
 
     def __repr__(self):
         return f"<UpdateJob {self.id} state='{self.state}'>"
