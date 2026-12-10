@@ -774,21 +774,20 @@ function _ensureRollbackModal() {
         modalEl.tabIndex = -1;
         modalEl.innerHTML = `
             <div class="modal-dialog">
-                <div class="modal-content">
-                    <div class="modal-header">
-                        <h5 class="modal-title" id="updatesRollbackTitle"></h5>
+                <div class="modal-content uc-modal">
+                    <div class="hub-card-head">
+                        ${hubIcon('rotate-ccw')}
+                        <h5 class="modal-title mb-0" id="updatesRollbackTitle"></h5>
                     </div>
-                    <div class="modal-body">
-                        <p class="mb-2">Le moteur rejoue sa restauration éprouvée depuis le
-                        point de restauration conservé (base, configuration, images).
-                        <span id="updatesRollbackTarget" class="text-muted small"></span></p>
-                        <div class="alert alert-warning mb-2" id="updatesRollbackText"></div>
-                        <div class="alert alert-danger d-none mb-0" id="updatesRollbackError"></div>
+                    <div class="cockpit-section">
+                        <span id="updatesRollbackTarget" class="uc-meta"></span>
+                        <div id="updatesRollbackText" class="uc-step warn mt-2"></div>
+                        <div class="alert alert-danger d-none mb-0 mt-2" id="updatesRollbackError"></div>
                     </div>
-                    <div class="modal-footer">
-                        <button type="button" class="btn btn-secondary" id="updatesRollbackCancel">Annuler</button>
-                        <button type="button" class="btn btn-danger" id="updatesRollbackConfirm">
-                            <i class="bi bi-arrow-counterclockwise me-1"></i>Confirmer le retour arrière</button>
+                    <div class="uc-actions uc-modalfoot">
+                        <button type="button" class="uc-btn ghost" id="updatesRollbackCancel">Annuler</button>
+                        <button type="button" class="uc-btn warn" id="updatesRollbackConfirm">
+                            ${hubIcon('rotate-ccw')}Confirmer le retour arrière</button>
                     </div>
                 </div>
             </div>`;
@@ -875,18 +874,19 @@ function _ensureJournalModal() {
         modalEl.tabIndex = -1;
         modalEl.innerHTML = `
             <div class="modal-dialog modal-lg modal-dialog-scrollable">
-                <div class="modal-content">
-                    <div class="modal-header">
-                        <h5 class="modal-title" id="updatesJournalTitle"></h5>
-                        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                <div class="modal-content uc-modal">
+                    <div class="hub-card-head">
+                        ${hubIcon('terminal')}
+                        <h5 class="modal-title mb-0" id="updatesJournalTitle"></h5>
+                        <span id="updatesJournalVerdict" class="hub-status-badge ms-auto d-none"></span>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fermer"></button>
                     </div>
-                    <div class="modal-body">
-                        <div id="updatesJournalMeta" class="small text-muted mb-2"></div>
-                        <pre id="updatesJournalLog" class="bg-light border rounded p-2 font-monospace mb-0"
-                             style="max-height:260px;overflow:auto;font-size:.75rem"></pre>
+                    <div class="cockpit-section">
+                        <div id="updatesJournalMeta" class="uc-meta"></div>
                     </div>
-                    <div class="modal-footer">
-                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fermer</button>
+                    <pre id="updatesJournalLog" class="uc-log"></pre>
+                    <div class="uc-actions uc-modalfoot">
+                        <button type="button" class="uc-btn ghost" data-bs-dismiss="modal">Fermer</button>
                     </div>
                 </div>
             </div>`;
@@ -905,6 +905,18 @@ async function showCenterJournal(jobId) {
     modalEl.querySelector('#updatesJournalMeta').textContent = job
         ? (ucDate(job.created_at) + (job.finished_at ? ' → ' + ucDate(job.finished_at) : ''))
         : '';
+    // Pilule verdict de l'en-tête (habillage cockpit) : teinte ucJobPillClass,
+    // label du modèle — masquée sans job (l'UI n'invente pas).
+    const verdictPill = modalEl.querySelector('#updatesJournalVerdict');
+    if (verdictPill) {
+        verdictPill.className = 'hub-status-badge ms-auto d-none';
+        verdictPill.textContent = '';
+        if (job) {
+            verdictPill.className = 'hub-status-badge ms-auto '
+                + ucJobPillClass(job.state);
+            verdictPill.textContent = jobBadge(job.state).label;
+        }
+    }
     const pre = modalEl.querySelector('#updatesJournalLog');
     pre.textContent = 'Chargement du journal…';
     bootstrap.Modal.getOrCreateInstance(modalEl).show();
