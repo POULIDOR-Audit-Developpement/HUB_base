@@ -50,6 +50,9 @@ PREFIX = "/api/admin/updates"
 # Métriques cockpit (relocat de l'ancien module system_update.py) : URL
 # inchangée — second router de routes/updates.py, préfixe /api/admin/system.
 STATS_PATH = "/api/admin/system/stats"
+# Sonde daemon (badge cockpit « Daemon opérationnel / hors ligne ») : même
+# second router, get_engine().health() — GET /health du moteur SANS jeton.
+DAEMON_PATH = "/api/admin/system/daemon"
 TOKEN = "token-secret-123"
 JOB_ID = "20261209-073000-app-exemple-app-ab12"
 SUBMIT_PATH = f"{PREFIX}/apps/exemple-app"
@@ -1583,6 +1586,7 @@ async def test_routes_require_admin(client, user_token):
         ("post", f"{PREFIX}/hub", None),
         ("get", f"{PREFIX}/status", None),
         ("get", STATS_PATH, None),
+        ("get", DAEMON_PATH, None),
     )
     for verb, path, body in calls:
         kwargs = {"json": body} if body is not None else {}
@@ -1695,3 +1699,84 @@ async def test_stats_requires_auth(client, user_token, tmp_path,
     headers = get_auth_header(user_token)
     assert (await client.get(STATS_PATH,
                              headers=headers)).status_code == 403
+
+
+# ── Cockpit : sonde daemon (badge « Daemon opérationnel / hors ligne ») ─────
+#
+# GET /api/admin/system/daemon — get_engine().health() (SANS jeton) : la
+# sonde du badge cockpit, même conduite tolérante que /stats (toujours
+# 200 — la panne est une information). Payload /health du moteur transmis
+# tel quel derrière le verdict {"daemon": "ok"} : le Hub n'invente aucun
+# champ.
+
+
+async def test_daemon_probe_ok(client, admin_token, tmp_path, monkeypatch):
+    """Démon vivace → 200 {"daemon": "ok", **payload /health} : passthrough
+    honnête du payload, et la sonde SANS jeton ne transmet pas
+    l'en-tête X-Atelier-Token."""
+    _use_engine(monkeypatch, tmp_path)
+    payload = {"service": "update-agent", "ok": True,
+               "engine": "1.2.3", "job_active": False}
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.get(f"{ENGINE_HOST}/health").respond(200, json=payload)
+        r = await client.get(DAEMON_PATH,
+                             headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    assert r.json() == {"daemon": "ok", **payload}
+    assert route.called
+    assert "X-Atelier-Token" not in route.calls.last.request.headers
+
+
+async def test_daemon_probe_unreachable(client, admin_token, tmp_path,
+                                        monkeypatch):
+    """Moteur injoignable → 200 {"daemon": "unreachable", "hint": verbatim}
+    — même conduite que /stats : le badge cockpit dégrade, il ne reçoit
+    jamais d'erreur à présenter."""
+    _use_engine(monkeypatch, tmp_path)
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(f"{ENGINE_HOST}/health").mock(
+            side_effect=httpx.ConnectError("Connection refused"))
+        r = await client.get(DAEMON_PATH,
+                             headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    assert r.json() == {
+        "daemon": "unreachable",
+        "hint": ("vérifier hubctl-update.service "
+                 "(systemctl status hubctl-update)"),
+    }
+
+
+async def test_daemon_probe_error_off_contract(client, admin_token, tmp_path,
+                                               monkeypatch):
+    """Réponse hors contrat du moteur (500) → 200 {"daemon": "error",
+    "detail"} verbalisé court — le corps du moteur n'est jamais présenté
+    comme un état exploitable (style _off_contract_502)."""
+    _use_engine(monkeypatch, tmp_path)
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(f"{ENGINE_HOST}/health").respond(
+            500, json={"detail": "boom"})
+        r = await client.get(DAEMON_PATH,
+                             headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    body = r.json()
+    assert body["daemon"] == "error"
+    assert body["detail"] == ("Le moteur de mise à jour a répondu un code "
+                              "hors contrat (HTTP 500).")
+
+
+async def test_daemon_probe_no_token_unreachable(client, admin_token,
+                                                 tmp_path, monkeypatch):
+    """Jeton atelier absent côté Hub → get_engine renonce AVANT tout
+    échange : sonde « unreachable » (l'état du démon est inconnu), et
+    aucun appel HTTP n'est tenté (respx sans route : tout échange
+    lèverait AllMockedAssertionError)."""
+    _no_token(monkeypatch, tmp_path)
+    with respx.mock(assert_all_called=False):
+        r = await client.get(DAEMON_PATH,
+                             headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    assert r.json() == {
+        "daemon": "unreachable",
+        "hint": ("vérifier hubctl-update.service "
+                 "(systemctl status hubctl-update)"),
+    }

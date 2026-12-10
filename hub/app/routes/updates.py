@@ -47,6 +47,10 @@ n'appelle que ces routes.
   supprimé : URL inchangée (seul consommateur : cockpit.js) et
   conduite inchangée — panne ⇒ 200 {"service": "unreachable", "hint"},
   les métriques sont une information, pas une erreur ;
+- GET /daemon (second router) — sonde de vivacité du démon
+  (get_engine().health(), SANS jeton) pour le badge cockpit :
+  toujours 200 — {"daemon": "ok", …payload} / {"daemon": "unreachable",
+  "hint"} / {"daemon": "error", "detail"} ;
 - POST /adopt — adoption du parc existant (adoption_scan,
   update_identity) + audit des comptes (update_apps_adopted).
 
@@ -82,7 +86,7 @@ from app.routes.atelier import _read_atelier_token
 from app.routes.audit import log_action
 from app.schemas import RollbackStatusView, UpdateJobView
 from app.update_engine import EngineClient, EngineError, EngineUnreachable, \
-    _header_safe
+    _header_safe, get_engine
 from app.update_identity import IdentityError, adoption_scan, identity_request, \
     record_identity, resolve_app_identity
 from app.update_jobs_mirror import job_from_view
@@ -1035,3 +1039,37 @@ async def system_stats(_: User = Depends(get_current_admin)):
     proprement.
     """
     return await _proxy_get_status_or_job("/stats")
+
+
+@system_router.get("/daemon")
+async def system_daemon(_: User = Depends(get_current_admin)):
+    """Sonde de vivacité du démon hubctl-update (badge cockpit) —
+    get_engine().health(), GET /health du moteur SANS jeton.
+
+    Même conduite tolérante que /stats (cf. _proxy_get_status_or_job) :
+    la panne est une information de cockpit, jamais une erreur — toujours
+    200. Vivace ⇒ {"daemon": "ok", …payload /health} — payload transmis
+    tel quel (la shape est celle du moteur, le Hub n'invente aucun champ).
+    Injoignable (connexion, timeout, ou jeton atelier absent côté Hub :
+    get_engine renonce avant tout échange) ⇒ {"daemon": "unreachable",
+    "hint"} — l'état du démon est INCONNU, le hint verbatim dit où
+    regarder. Réponse hors contrat (EngineError) ⇒ {"daemon": "error",
+    "detail"} verbalisé court, style _off_contract_502 : le corps du
+    moteur n'est jamais présenté comme un état exploitable.
+    """
+    try:
+        engine = get_engine()
+    except EngineUnreachable:
+        return {"daemon": "unreachable", "hint": UNREACHABLE_HINT}
+    try:
+        payload = await engine.health()
+    except EngineUnreachable as e:
+        logger.warning(f"sonde daemon : moteur injoignable : {e}")
+        return {"daemon": "unreachable", "hint": UNREACHABLE_HINT}
+    except EngineError as e:
+        logger.warning(f"sonde daemon : réponse hors contrat du moteur "
+                       f"(HTTP {e.status})")
+        return {"daemon": "error",
+                "detail": f"Le moteur de mise à jour a répondu un code "
+                          f"hors contrat (HTTP {e.status})."}
+    return {"daemon": "ok", **payload}

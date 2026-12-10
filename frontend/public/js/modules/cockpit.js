@@ -36,6 +36,7 @@ let cockpitInFlight = false;        // anti-chevauchement des ticks
 const cockpitCpuSamples = [];       // buffer circulaire CPU % (60 max)
 let cockpitLastStats = null;        // dernière réponse /admin/system/stats
 let cockpitStatsError = null;       // dernier échec réseau (message)
+let cockpitLastDaemon = null;       // dernière sonde /admin/system/daemon (null = échec fetch)
 let cockpitCaInfo = null;           // /api/pki/ca/info (lue une fois)
 let cockpitCaPending = true;        // CA pas encore obtenue (session en cours)
 let cockpitUpdatesData = null;      // cache partagé admin-hub.js (update-status)
@@ -75,19 +76,36 @@ async function loadCockpit() {
     if (!cockpitHubVisible() || cockpitInFlight) return;
     cockpitInFlight = true;
     try {
-        cockpitLastStats = await api.getSystemStats();
-        cockpitStatsError = null;
-        // Buffer sparkline : un échantillon par relevé exploitable seulement.
-        if (cockpitLastStats && cockpitLastStats.cpu
-            && (cockpitLastStats.service === 'ok' || cockpitLastStats.service === 'degraded')) {
-            pushCockpitCpuSample(cockpitLastStats.cpu.percent);
+        // Sonde daemon : voyage avec le tick 10 s existant (aucun poll
+        // supplémentaire) et sous allSettled — elle ne fait JAMAIS échouer
+        // le chargement du cockpit (fetch en échec ⇒ null = « état
+        // inconnu », convention admin-hub.js).
+        const [statsSettled, daemonSettled] = await Promise.allSettled([
+            api.getSystemStats(),
+            api.getDaemonStatus(),
+        ]);
+        if (statsSettled.status === 'fulfilled') {
+            cockpitLastStats = statsSettled.value;
+            cockpitStatsError = null;
+            // Buffer sparkline : un échantillon par relevé exploitable seulement.
+            if (cockpitLastStats && cockpitLastStats.cpu
+                && (cockpitLastStats.service === 'ok' || cockpitLastStats.service === 'degraded')) {
+                pushCockpitCpuSample(cockpitLastStats.cpu.percent);
+            }
+        } else {
+            const error = statsSettled.reason;
+            console.warn('Cockpit : /api/admin/system/stats injoignable.', error);
+            cockpitStatsError = (error && error.message) ? error.message : 'Erreur réseau';
+            // cockpitLastStats garde la dernière valeur exploitable (éventuelle).
         }
+        cockpitLastDaemon = (daemonSettled.status === 'fulfilled')
+            ? daemonSettled.value : null;
     } catch (error) {
-        console.warn('Cockpit : /api/admin/system/stats injoignable.', error);
+        console.warn('Cockpit : échec de chargement des métriques.', error);
         cockpitStatsError = (error && error.message) ? error.message : 'Erreur réseau';
         // cockpitLastStats garde la dernière valeur exploitable (éventuelle).
     }
-    setCockpitStatusBadge();
+    setCockpitStatusBadge(cockpitLastDaemon);
     renderCockpitBody(); // métriques d'abord : la CA/updates ne bloquent pas
     await refreshCockpitSideData();
     renderCockpitBody(); // re-rendu sec avec les alertes fraîches
@@ -113,30 +131,44 @@ async function refreshCockpitSideData() {
     cockpitUpdatesData = await fetchHubUpdatesStatus();
 }
 
-/** Badge d'état de l'en-tête du cockpit (via hubctl / dégradé / …). */
-function setCockpitStatusBadge() {
+/**
+ * Badge d'état de l'en-tête du cockpit — piloté par la SONDE dédiée
+ * GET /api/admin/system/daemon (voyage avec le tick 10 s existant, jamais
+ * d'échec pour le chargement du cockpit) ; le contenu du cockpit reste
+ * sur /stats. `daemon` = payload de la sonde, null si le fetch a échoué
+ * (convention admin-hub.js : catch ⇒ null ⇒ « état inconnu », jamais un
+ * état inventé). Re-render ciblé du badge, aucune animation.
+ */
+function setCockpitStatusBadge(daemon) {
     const badge = document.getElementById('cockpitStatusBadge');
     if (!badge) return;
     badge.classList.remove('ok', 'warn');
-    // Dernier fetch en échec : les valeurs affichées sont périmées → état
-    // réseau prioritaire sur le dernier service connu.
-    if (cockpitStatsError) {
-        badge.textContent = 'erreur réseau';
+    badge.removeAttribute('title');
+    if (daemon && daemon.daemon === 'ok') {
+        badge.textContent = 'Daemon opérationnel';
+        badge.classList.add('ok');
+        const title = daemon.engine
+            ? ('moteur ' + String(daemon.engine)
+                + (daemon.job_active ? ' · job en cours' : ' · au repos'))
+            : '';
+        if (title) badge.title = title;
         return;
     }
-    const service = cockpitLastStats ? cockpitLastStats.service : null;
-    if (service === 'ok') {
-        badge.textContent = 'via hubctl';
-        badge.classList.add('ok');
-    } else if (service === 'degraded') {
-        badge.textContent = 'dégradé';
+    if (daemon && daemon.daemon === 'unreachable') {
+        badge.textContent = 'Daemon hors ligne';
         badge.classList.add('warn');
-    } else if (service === 'unreachable') {
-        badge.textContent = 'indisponible';
-        badge.classList.add('warn');
-    } else {
-        badge.textContent = 'erreur réseau';
+        if (daemon.hint) badge.title = String(daemon.hint);
+        return;
     }
+    if (daemon && daemon.daemon === 'error') {
+        badge.textContent = 'Daemon en erreur';
+        badge.classList.add('warn');
+        if (daemon.detail) badge.title = String(daemon.detail);
+        return;
+    }
+    // Sonde en échec (null) ou payload illisible : état inconnu.
+    badge.textContent = 'état inconnu';
+    badge.classList.add('warn');
 }
 
 // ===== Rendu =====

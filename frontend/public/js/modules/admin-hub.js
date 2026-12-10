@@ -122,9 +122,12 @@ function renderAdminHub() {
         + '<div class="card border-0 shadow-sm admin-hub-cockpit">'
         + '<div class="hub-card-head" style="padding:12px 14px">'
         + hubIcon('server') + 'Cockpit système'
-        // Badge d'état piloté par cockpit.js (setCockpitStatusBadge) :
-        // « via hubctl » / « dégradé » / « indisponible » / « erreur réseau ».
-        + '<span id="cockpitStatusBadge" class="hub-status-badge ok ms-auto">via hubctl</span>'
+        // Badge d'état piloté par la sonde daemon (cockpit.js,
+        // setCockpitStatusBadge) : « Daemon opérationnel » (ok) /
+        // « Daemon hors ligne » / « Daemon en erreur » / « état inconnu ».
+        // Placeholder neutre (« — », sans classe) : la première sonde
+        // arrive au premier tick de loadCockpit, jamais d'état inventé.
+        + '<span id="cockpitStatusBadge" class="hub-status-badge ms-auto">—</span>'
         + '</div>'
         + '<div id="cockpitBody" class="card-body">'
         + '<div class="text-muted small text-center py-4">Chargement des métriques…</div>'

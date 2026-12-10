@@ -2447,6 +2447,10 @@ body {
 }
 .pref-save-status.saved { color: var(--bs-success); }
 .pref-save-status.error { color: var(--bs-danger); }
+/* Favori ★ requis (page « Mes préférences ») : autosave suspendu tant qu'un
+   secteur principal manque — même token warning que les badges préférences. */
+.pref-save-status.primary-required { color: var(--bs-warning-text-emphasis); }
+.pref-primary-required { color: var(--bs-warning-text-emphasis); }
 
 /* Chips (≤ 12 valeurs) */
 .pref-chips { display: flex; flex-wrap: wrap; gap: 8px; }

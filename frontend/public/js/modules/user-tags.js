@@ -204,6 +204,15 @@ function prefRebuildPrimaryAround(el) {
     );
     // Notifie le conteneur (la modale de préférences met à jour son bouton).
     root.dispatchEvent(new CustomEvent('pref:changed', { bubbles: true }));
+    // Page « Mes préférences » : les radios viennent de changer (primaire perdue
+    // si sa valeur a été décochée) — réévalue la règle « favori requis » sur
+    // l'état post-reconstruction. Nécessaire car l'autosave déclenché avant, via
+    // prefSyncFieldByContainer, a vu les radios avant reconstruction : ici il est
+    // redéclenché (le clearTimeout annule le debouncé précédent), donc bloquant
+    // immédiat ou reprise du cycle normal selon le nouvel état. La modale
+    // d'onboarding (sans data-pref-autosave) n'est pas concernée.
+    const pageRoot = root.closest('[data-pref-autosave]');
+    if (pageRoot) prefAutosave(pageRoot);
 }
 
 // ─── Interactions (délégation data-action) ────────────────────────
@@ -330,20 +339,88 @@ function setPrefSaveStatus(state) {
         el.innerHTML = '<i class="bi bi-exclamation-triangle" aria-hidden="true"></i> Échec de l\'enregistrement';
         return;
     }
+    if (state === 'primary-required') {
+        // Favori ★ requis-bloquant (page « Mes préférences ») : l'autosave est
+        // suspendu tant qu'un secteur principal manque — pas d'icône, le ★ du
+        // texte joue ce rôle.
+        el.className = 'pref-save-status primary-required';
+        el.textContent = 'Choisissez un favori ★ pour enregistrer';
+        return;
+    }
     // idle
     el.className = 'pref-save-status';
     el.textContent = '';
 }
 
 /**
+ * Catégories de la page « Mes préférences » où le favori ★ est requis-bloquant :
+ * au moins une valeur cochée mais aucun secteur principal désigné. Une catégorie
+ * sans aucune valeur cochée ne bloque pas (rien à désigner). Le DOM est
+ * autoritaire : renderPrefsPage rend tout en une passe avant tout autosave
+ * (déclenché uniquement par des événements sur les inputs rendus), donc
+ * « aucune radio cochée » signifie bien « désélectionné » et non « pas rendu ».
+ * @param {Element} pageRoot - racine [data-pref-autosave] (#prefPageRoot)
+ * @returns {string[]} slugs des catégories bloquantes (vide → enregistrement libre)
+ */
+function prefPrimaryMissingSlugs(pageRoot) {
+    if (!pageRoot) return [];
+    const missing = [];
+    pageRoot.querySelectorAll('.pref-primary[data-primary-slug]').forEach(container => {
+        const slug = container.getAttribute('data-primary-slug');
+        // Les radios ★ portent data-primary-category : ils ne comptent pas comme
+        // valeurs cochées de la catégorie (seules les chips/sélecteurs ① comptent).
+        const hasChecked = pageRoot.querySelector(`input[data-category="${CSS.escape(slug)}"]:checked`);
+        const hasPrimary = container.querySelector('input[type="radio"]:checked');
+        if (hasChecked && !hasPrimary) missing.push(slug);
+    });
+    return missing;
+}
+
+/**
+ * Met à jour la mention « favori requis » de chaque carte concernée (toggle
+ * d-none ciblé, aucun re-rendu de page). Retourne les slugs bloquants.
+ * @param {Element} pageRoot - racine [data-pref-autosave]
+ * @returns {string[]} slugs des catégories bloquantes
+ */
+function updatePrefPrimaryHints(pageRoot) {
+    if (!pageRoot) return [];
+    const missing = prefPrimaryMissingSlugs(pageRoot);
+    pageRoot.querySelectorAll('[data-primary-hint]').forEach(hint => {
+        hint.classList.toggle('d-none', !missing.includes(hint.getAttribute('data-primary-hint')));
+    });
+    return missing;
+}
+
+/**
  * Autosave debouncé : relit tout le formulaire (tags + primaire) et envoie
  * l'objet complet. Resynchronise le cache local depuis la réponse serveur et
  * signale les valeurs obsolètes rejetées (`ignored`).
+ *
+ * SUSPENSION — favori ★ requis (page « Mes préférences ») : tant qu'une
+ * catégorie primary_enabled a des valeurs cochées sans favori désigné, aucune
+ * écriture n'est envoyée (updateMyTags) ; l'indicateur passe à l'état dédié
+ * « primary-required » et le save debouncé en attente éventuel est annulé.
+ * Aucune perte : le payload relit tout le formulaire, donc dès que tous les
+ * favoris requis sont désignés (ou la catégorie désactivée), le prochain
+ * changement relance le cycle normal pending → 600 ms → saved et embarque les
+ * modifications précédentes — pas de save immédiat supplémentaire.
  */
 function prefAutosave(pageRoot) {
+    const missing = updatePrefPrimaryHints(pageRoot);
+    if (missing.length) {
+        clearTimeout(_prefSaveTimer);
+        setPrefSaveStatus('primary-required');
+        return;
+    }
     setPrefSaveStatus('pending');
     clearTimeout(_prefSaveTimer);
     _prefSaveTimer = setTimeout(async () => {
+        // Garde-fou : règle re-vérifiée au moment de l'envoi (aucune écriture
+        // si un favori manque entre-temps).
+        if (updatePrefPrimaryHints(pageRoot).length) {
+            setPrefSaveStatus('primary-required');
+            return;
+        }
         const tags = collectTagsFromForm('#' + pageRoot.id);
         const primary = collectPrimaryFromForm(pageRoot);
         const seq = ++_prefSaveSeq;
@@ -427,6 +504,12 @@ function renderPrefsPage(categories, myTags, primaryMap) {
         const primaryField = cat.primary_enabled
             ? buildPrimaryFieldHTML(cat, liveSelected, primary[cat.slug] || null, 'page')
             : '';
+        // Mention « favori requis » : résidante hors de .pref-primary pour
+        // survivre aux reconstructions des radios (prefRebuildPrimaryAround) ;
+        // masquée par défaut, révélée par updatePrefPrimaryHints.
+        const primaryHint = cat.primary_enabled
+            ? `<div class="form-text pref-primary-required d-none" data-primary-hint="${escapeAttr(cat.slug)}">Choisissez un favori ★ pour enregistrer vos préférences</div>`
+            : '';
         return `
         <div class="pref-card card" id="prefCard_${cat.slug}" data-slug="${cat.slug}"${cat.primary_enabled ? ' data-pref-root="1"' : ''}>
             <div class="card-body">
@@ -436,12 +519,16 @@ function renderPrefsPage(categories, myTags, primaryMap) {
                 </div>
                 ${buildPrefFieldHTML(cat, myTags[cat.slug] || [], 'page')}
                 ${primaryField}
+                ${primaryHint}
             </div>
         </div>`;
     }).join('');
 
     updatePrefSummaryDots(document.getElementById('prefPageRoot'));
-    setPrefSaveStatus('idle');
+    // État initial : bloqué d'emblée si une catégorie ★ a des valeurs cochées
+    // sans favori désigné (ex. primaire obsolète filtrée par la source).
+    const missingPrimary = updatePrefPrimaryHints(document.getElementById('prefPageRoot'));
+    setPrefSaveStatus(missingPrimary.length ? 'primary-required' : 'idle');
 
     // Surlignage de la section visible dans le sommaire
     _prefObserver = new IntersectionObserver(entries => {
