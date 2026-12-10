@@ -30,6 +30,47 @@
 
 ---
 
+## [3.129.0] - 10 décembre 2026
+
+### ⚡ Centre de mises à jour : habillage cockpit admin (direction A)
+
+- Le pane admin « Mises à jour » (`#tabSystemUpdates`) adopte le langage
+  cockpit-v3 de la page Administration : grille 2 colonnes `admin-hub-layout`
+  (carte cockpit « Hub » à gauche ≤380 px, listes à droite), en-têtes
+  `hub-card-head`, tuiles KPI 2×2 (branche, retard git, dernière vérif, apps
+  à mettre à jour), alertes tonées `cockpit-alert`, badges pilules
+  `hub-status-badge` (nouvelle teinte `.err`) — plus aucune carte/table/badge
+  Bootstrap générique dans cette vue.
+- Bandeau de suivi de job redessiné : en-tête `cockpit-note` (état + durée
+  écoulée), liste d'étapes réelles avec durées (`stepTimings`), verdict toné
+  et « Recharger maintenant » inchangés. La barre de progression % disparaît
+  (aucun pourcentage exposé par le moteur — jamais d'état inventé).
+- Listes Applications/Historique en rangées `hub-row` à scroll confiné
+  (`.uc-scroll` : `max-height:440px`, `overflow-y:auto`,
+  `overscroll-behavior:contain`, scrollbar fine) — en-tête et pied de carte
+  toujours visibles, la grille ne se déforme jamais quelle que soit la taille
+  du parc. Repli des rangées <480 px (`.uc-row` scoppé, l'admin hub intact).
+- « Vérifier maintenant » déplacé dans les actions de la carte Hub (le
+  bandeau-titre du pane est supprimé ; son sous-titre verbatim est repris
+  dans la carte) ; compteur « N à mettre à jour · M apps » en tête de liste,
+  « N gérées · M atelier/distantes » en pied.
+- Modales retour arrière et journal re-habillées cockpit (`uc-modal`,
+  en-tête/pied teintés, journal en bloc code `uc-log`) — ids, textes
+  (`rollbackConfirmText` verbatim), mécanique `bootstrap.Modal`
+  (backdrop static, erreur affichée dans la modale, boutons réactivés) et
+  tous les `data-action` inchangés.
+- Nouveau bloc CSS `uc-*` (tokens `--hub-*` uniquement, zéro animation) ;
+  helpers de présentation `ucPillClass/ucJobPillClass/ucPillHtml/ucVerLine/
+  ucAppCounters` dans updates-center.js — le modèle pur `updates-model.js`
+  et `admin-app-deploy.js` (partagé) restent intacts ; backend inchangé.
+- Tests : nouveau `frontend/tests/updates-center-ui.mjs` (mapping pilules +
+  compteurs) ; les 13 fichiers de tests front restent verts ; vérification
+  runtime sur image construite depuis la branche (39 vérifications DOM PASS)
+  et `node --check` de tous les JS via `test_frontend_js_syntax.py` (100
+  passed avec `test_updates_routes.py`).
+
+---
+
 ## [3.128.0] - 10 décembre 2026
 
 ### ⚡ Sonde daemon (badge cockpit) + favori requis « Mes préférences »
