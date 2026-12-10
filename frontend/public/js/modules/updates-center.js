@@ -435,59 +435,74 @@ function renderCenterApps() {
     const rows = appUpdateRows(ucApps, ucJobs, ucChecks, ucRollback);
     ucRowsBySlug = {};
     rows.forEach(function (r) { ucRowsBySlug[r.slug] = r; });
+    const counters = ucAppCounters(rows);
+
+    // Pilule d'en-tête : compteur d'attente (warn) ou « toutes à jour » (ok) ;
+    // sans app gérée → muet sobre.
+    let headPillHtml;
+    if (!rows.length) {
+        headPillHtml = '<span class="hub-status-badge ms-auto">0 app gérée</span>';
+    } else if (counters.updatable > 0) {
+        headPillHtml = '<span class="hub-status-badge warn ms-auto">'
+            + escapeHtml(String(counters.updatable)) + ' à mettre à jour · '
+            + escapeHtml(String(counters.total)) + ' apps</span>';
+    } else {
+        headPillHtml = '<span class="hub-status-badge ok ms-auto">Toutes à jour · '
+            + escapeHtml(String(counters.total)) + ' apps</span>';
+    }
 
     if (!rows.length) {
-        box.innerHTML = '<div class="card border-0 shadow-sm mb-3"><div class="card-body py-3">'
-            + '<div class="text-center text-muted">'
-            + '<i class="bi bi-boxes display-6"></i>'
-            + '<p class="mt-2 mb-0">Aucune application gérée à afficher</p>'
-            + '</div></div></div>';
+        box.innerHTML = '<div class="card border-0 shadow-sm hub-card">'
+            + '<div class="hub-card-head">' + hubIcon('box') + 'Applications du parc'
+            + headPillHtml + '</div>'
+            + '<div class="uc-empty">' + hubIcon('check')
+            + '<div>Aucune application gérée</div></div>'
+            + '</div>';
         return;
     }
 
     const body = rows.map(function (r) {
-        const version = r.targetVersion
-            ? '<code>v' + escapeHtml(String(r.currentVersion || '?')) + '</code> → <code>v'
-                + escapeHtml(String(r.targetVersion)) + '</code>'
-            : '<code>v' + escapeHtml(String(r.currentVersion || '?')) + '</code>';
         const actions = [];
         if (r.updatable) {
-            actions.push('<button type="button" class="btn btn-outline-primary btn-sm"'
+            actions.push('<button type="button" class="uc-btn sm primary"'
                 + ' data-action="updateCenterApp" data-args="' + escapeAttr(r.slug) + '"'
                 + ' title="Le moteur propose un plan avant toute action">'
-                + '<i class="bi bi-arrow-repeat me-1"></i>Mettre à jour</button>');
+                + 'Mettre à jour</button>');
         }
         if (r.canRollback) {
-            const title = r.rollbackTarget
-                ? ' title="Restaure l\'état d\'avant la dernière mise à jour réussie (version restaurée : v'
-                    + escapeAttr(String(r.rollbackTarget)) + ')"'
-                : ' title="Restaure l\'état d\'avant la dernière mise à jour réussie"';
-            actions.push('<button type="button" class="btn btn-outline-warning btn-sm"'
-                + ' data-action="rollbackCenterSubject" data-args="' + escapeAttr(r.slug) + '"'
-                + title + (ucActiveJob(r.slug) ? ' disabled' : '') + '>'
-                + '<i class="bi bi-arrow-counterclockwise me-1"></i>Retour arrière…</button>');
+            actions.push('<button type="button" class="uc-btn sm warn icon"'
+                + ' data-action="rollbackCenterSubject" data-args="'
+                + escapeAttr(r.slug) + '"'
+                + ' title="Retour arrière"'
+                + (ucActiveJob(r.slug) ? ' disabled' : '') + '>'
+                + hubIcon('rotate-ccw') + '</button>');
         }
-        return '<tr>'
-            + '<td><strong>' + escapeHtml(String(r.name)) + '</strong><br>'
-            + '<small class="text-muted">' + escapeHtml(String(r.slug)) + '</small></td>'
-            + '<td>' + version + '</td>'
-            + '<td>' + ucBadgeHtml(r.state) + '</td>'
-            + '<td class="text-end">' + (actions.length ? actions.join(' ') : '—') + '</td>'
-            + '</tr>';
+        return '<div class="hub-row uc-row">'
+            + hubIcon('box', 'hub-row-icon')
+            + '<div class="hub-main flex-grow-1">'
+            + '<div class="hub-name">' + escapeHtml(String(r.name)) + '</div>'
+            + '<div class="hub-desc">'
+            + ucVerLine(r.currentVersion, r.targetVersion) + '</div>'
+            + '</div>'
+            + ucPillHtml(r.state.key, r.state.label)
+            + (actions.length ? actions.join('') : hubIcon('chevron-right', 'hub-chevron'))
+            + '</div>';
     }).join('');
 
-    box.innerHTML = '<div class="card border-0 shadow-sm mb-3">'
-        + '<div class="card-header bg-transparent d-flex justify-content-between align-items-center">'
-        + '<span><i class="bi bi-grid-3x3-gap me-2"></i>Applications du parc</span>'
-        + '<small class="text-muted">' + rows.length + ' app' + (rows.length > 1 ? 's' : '')
-        + ' — les checks GitHub se remplissent en fond</small>'
-        + '</div>'
-        + '<div class="table-responsive">'
-        + '<table class="table table-hover align-middle mb-0">'
-        + '<thead><tr><th>Application</th><th>Version</th><th>État</th>'
-        + '<th class="text-end">Actions</th></tr></thead>'
-        + '<tbody>' + body + '</tbody>'
-        + '</table></div></div>';
+    // Pied : compteurs gérées / atelier-distantes — « Vérifier maintenant »
+    // vit dans la carte Hub (écarts acceptés, un seul endroit).
+    const footer = (counters.side > 0)
+        ? '<div class="uc-actions bordered"><span class="uc-meta">'
+            + escapeHtml(String(counters.managed)) + ' gérées · '
+            + escapeHtml(String(counters.side)) + ' atelier/distantes</span></div>'
+        : '';
+
+    box.innerHTML = '<div class="card border-0 shadow-sm hub-card">'
+        + '<div class="hub-card-head">' + hubIcon('box') + 'Applications du parc'
+        + headPillHtml + '</div>'
+        + '<div class="uc-scroll">' + body + '</div>'
+        + footer
+        + '</div>';
 }
 
 function renderCenterHistory() {
