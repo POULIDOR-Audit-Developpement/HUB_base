@@ -64,18 +64,21 @@ const UC_DOT_COLOR = 'var(--vpn-amber, #d97706)';
 // ===== Entrée : chargement des données du centre =====
 
 /**
- * Charge et rend le centre. `force` ⇒ re-check git côté moteur
- * (?refresh=1) — réservé à « Vérifier maintenant » et au post-verdict ;
- * l'ouverture de la vue est servie par le cache TTL du moteur. Chaque
- * source est indépendante (allSettled) : un échec de statut n'efface ni
- * la liste ni l'historique.
+ * Charge et rend le centre. `force` ⇒ tout est forcé : statut du parc
+ * purgé/rafraîchi (?refresh=1) ET sweep complet des checks (chacun avec
+ * ?refresh=1) — réservé à « Vérifier maintenant » et au post-verdict ;
+ * `statusRefresh` ⇒ seul le statut du parc est purgé/rafraîchi (post-job
+ * hub réussi), SANS re-sweep des checks. L'ouverture de la vue est
+ * servie par les caches TTL du Hub (statut 5 min, checks par slug
+ * 15 min). Chaque source est indépendante (allSettled) : un échec de
+ * statut n'efface ni la liste ni l'historique.
  */
-async function loadUpdatesCenter(force) {
+async function loadUpdatesCenter(force, statusRefresh) {
     if (ucLoadInFlight) return;
     ucLoadInFlight = true;
     ucStatusError = null;
     const results = await Promise.allSettled([
-        api.getUpdatesStatus(!!force),
+        api.getUpdatesStatus(!!force || !!statusRefresh),
         api.getAllApps('all'),
         api.listUpdateJobs({ limit: 30 }),
         api.getAppUpdateInfo('hub'),
@@ -682,7 +685,7 @@ function ucFinishWatch(job) {
         delete ucChecks[job.subject]; // la version a changé : check périmé
         delete ucRollback[job.subject]; // l'indice de retour a peut-être changé
         if (typeof api !== 'undefined' && job.subject !== 'hub') {
-            api.checkUpdate(job.subject).then(function (update) {
+            api.checkUpdate(job.subject, true).then(function (update) {
                 if (update && typeof update === 'object') {
                     ucChecks[job.subject] = update;
                     renderCenterApps();
@@ -694,7 +697,13 @@ function ucFinishWatch(job) {
             && typeof updateHubVersionBadge === 'function') {
         updateHubVersionBadge(); // le Hub vient (probablement) de changer de version
     }
-    loadUpdatesCenter(false)
+    // Job hub réussi : les versions du méta et des composants viennent de
+    // changer ⇒ statut du parc purgé/rafraîchi (?refresh=1 — le cache TTL
+    // Hub en aurait servi une copie 5 min). Les autres fins de job
+    // conservent le cache (rien de hub n'a bougé). SANS re-sweep complet
+    // des checks dans tous les cas : le sujet vient d'être re-checké
+    // unitairement ci-dessus.
+    loadUpdatesCenter(false, !!(job && job.isSuccess && job.kind === 'hub'))
         .then(function () {
             // Statut frais du centre : le badge navbar suit — retiré si la
             // mise à jour n'est plus disponible (jamais un badge one-shot).
@@ -974,11 +983,12 @@ function sweepUpdatesCenterRollback() {
 }
 
 /** Checks GitHub (version → cible par app) — pattern apps-health :
- * pool de 4, cache session, non bloquant ; toute réponse VALIDE remplace
- * le cache, une erreur garde le dernier état connu. */
-function sweepUpdatesCenterChecks(force) {
+ * pool de 4, cache session, non bloquant ; `refresh` ⇒ ?refresh=1 sur
+ * chaque check (bypass du cache TTL Hub par slug). Toute réponse VALIDE
+ * remplace le cache, une erreur garde le dernier état connu. */
+function sweepUpdatesCenterChecks(refresh) {
     if (ucChecksInFlight) return;
-    if (!force && ucChecksSwept) { renderCenterApps(); return; } // cache session
+    if (!refresh && ucChecksSwept) { renderCenterApps(); return; } // cache session
     ucChecksSwept = true;
     const candidates = (Array.isArray(ucApps) ? ucApps : [])
         .filter(function (a) {
@@ -993,7 +1003,7 @@ function sweepUpdatesCenterChecks(force) {
         while (next < candidates.length) {
             const app = candidates[next++];
             try {
-                const update = await api.checkUpdate(app.slug);
+                const update = await api.checkUpdate(app.slug, refresh);
                 if (update && typeof update === 'object') {
                     ucChecks[app.slug] = update;
                     renderCenterApps();
