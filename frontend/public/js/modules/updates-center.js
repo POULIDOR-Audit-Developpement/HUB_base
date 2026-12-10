@@ -510,42 +510,46 @@ function renderCenterHistory() {
     if (!box) return;
     const rows = historyRows(ucJobs);
     if (!rows.length) {
-        box.innerHTML = '<div class="card border-0 shadow-sm">'
-            + '<div class="card-header bg-transparent">'
-            + '<i class="bi bi-clock-history me-2"></i>Historique</div>'
-            + '<div class="card-body py-3 text-center text-muted mb-0">'
-            + 'Aucune mise à jour passée enregistrée dans le miroir.</div></div>';
+        box.innerHTML = '<div class="card border-0 shadow-sm hub-card">'
+            + '<div class="hub-card-head">' + hubIcon('history') + 'Historique</div>'
+            + '<div class="uc-empty">' + hubIcon('check')
+            + '<div>Aucun job enregistré</div></div>'
+            + '</div>';
         return;
     }
     const body = rows.map(function (r) {
-        const versions = (r.fromVersion || r.toVersion)
-            ? '<code>v' + escapeHtml(String(r.fromVersion || '?')) + '</code> → <code>v'
-                + escapeHtml(String(r.toVersion || '?')) + '</code>'
-            : '—';
-        return '<tr>'
-            + '<td><small>' + escapeHtml(ucDate(r.finishedAt) || '—') + '</small></td>'
-            + '<td>' + escapeHtml(r.kindLabel) + '<br>'
-            + '<small class="text-muted">' + escapeHtml(String(r.subject)) + '</small></td>'
-            + '<td>' + ucBadgeHtml({ label: r.stateLabel, cls: r.stateClass }) + '</td>'
-            + '<td>' + versions + '</td>'
-            + '<td>' + escapeHtml(ucDuration(r.durationSec)) + '</td>'
-            + '<td class="text-end">'
-            + '<button type="button" class="btn btn-outline-secondary btn-sm"'
+        // Segments absents omis (versions, date, durée) — jamais de « — »
+        // en cascade : la ligne reste courte et lisible.
+        const segments = [];
+        if (r.fromVersion || r.toVersion) {
+            segments.push(ucVerLine(r.fromVersion || '?', r.toVersion));
+        }
+        const when = ucDate(r.finishedAt);
+        if (when) segments.push(escapeHtml(when));
+        if (r.durationSec !== null && r.durationSec !== undefined) {
+            segments.push(escapeHtml(ucDuration(r.durationSec)));
+        }
+        return '<div class="hub-row uc-row">'
+            + hubIcon('history', 'hub-row-icon')
+            + '<div class="hub-main flex-grow-1">'
+            + '<div class="hub-name">' + escapeHtml(r.kindLabel) + '</div>'
+            + '<div class="hub-desc">'
+            + (segments.join(' · ') || '—') + '</div>'
+            + '</div>'
+            + '<span class="hub-status-badge ' + ucJobPillClass(r.state) + '">'
+            + escapeHtml(r.stateLabel) + '</span>'
+            + '<button type="button" class="uc-btn sm ghost"'
             + ' data-action="showCenterJournal" data-args="' + escapeAttr(r.id) + '">'
-            + '<i class="bi bi-terminal me-1"></i>Journal</button>'
-            + '</td>'
-            + '</tr>';
+            + 'Journal</button>'
+            + '</div>';
     }).join('');
 
-    box.innerHTML = '<div class="card border-0 shadow-sm">'
-        + '<div class="card-header bg-transparent">'
-        + '<i class="bi bi-clock-history me-2"></i>Historique</div>'
-        + '<div class="table-responsive">'
-        + '<table class="table table-hover align-middle mb-0">'
-        + '<thead><tr><th>Finie le</th><th>Job</th><th>Verdict</th><th>Versions</th>'
-        + '<th>Durée</th><th class="text-end">Journal</th></tr></thead>'
-        + '<tbody>' + body + '</tbody>'
-        + '</table></div></div>';
+    box.innerHTML = '<div class="card border-0 shadow-sm hub-card">'
+        + '<div class="hub-card-head">' + hubIcon('history') + 'Historique'
+        + '<span class="hub-status-badge ms-auto">' + escapeHtml(String(rows.length))
+        + ' derniers jobs</span></div>'
+        + '<div class="uc-scroll">' + body + '</div>'
+        + '</div>';
 }
 
 // ===== Bandeau de suivi partagé =====
