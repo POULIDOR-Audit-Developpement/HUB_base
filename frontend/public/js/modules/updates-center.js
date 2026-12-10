@@ -246,48 +246,45 @@ function renderCenterHub() {
     if (!box) return;
     const hubActive = ucActiveJob('hub');
 
-    // Moteur injoignable (503 verbalisé) : carte en erreur SOBRE — boutons
-    // absents (pas grisés « cliquables pour rien »), liste et historique
-    // (miroir) inchangés. Jamais d'état inventé.
+    // Moteur injoignable (503 verbalisé) : encart cockpit SOBRE — aucun
+    // bouton (pas de « cliquable pour rien »), liste et historique (miroir)
+    // inchangés. Jamais d'état inventé.
     if (!ucStatus) {
-        box.innerHTML = '<div class="card border-0 shadow-sm mb-3"><div class="card-body py-3">'
-            + '<div class="alert alert-warning mb-2"><strong>'
-            + '<i class="bi bi-plug me-1"></i>Statut du parc indisponible.</strong> '
+        box.innerHTML = '<div class="card border-0 shadow-sm hub-card">'
+            + '<div class="cockpit-unreachable">'
+            + '<div class="cockpit-unreachable-title">' + hubIcon('server')
+            + 'Statut du parc indisponible</div>'
+            + '<div class="cockpit-unreachable-hint">'
             + escapeHtml(ucStatusError || 'erreur inconnue')
-            + '</div>'
-            + '<div class="text-muted small">La liste des applications et l\'historique '
-            + '(miroir du Hub) restent disponibles. Nouvel essai via « Vérifier maintenant ».</div>'
+            + ' — vérifier le démon hubctl-update. La liste des applications '
+            + 'et l\'historique (miroir du Hub) restent disponibles.</div>'
             + '</div></div>';
         return;
     }
 
     const meta = ucStatus.meta || {};
-    const components = ucStatus.components || {};
-    const available = !!meta.update_available;
-    const anyAvailable = available || updatesAvailableAnywhere(ucStatus);
+    const anyAvailable = updatesAvailableAnywhere(ucStatus);
     const rb = ucRollback.hub || null;
     const hubRollback = mapRollbackStatus(rb);
 
-    const badges = [];
-    if (meta.deployment && typeof meta.commits_behind === 'number' && meta.commits_behind > 0) {
-        badges.push('<span class="badge bg-info text-dark">'
-            + escapeHtml(String(meta.commits_behind))
-            + ' commit(s) d\'avance — en attente de release du méta</span>');
-    } else if (available) {
-        badges.push('<span class="badge bg-warning text-dark">'
-            + escapeHtml(String(meta.version || '?')) + ' → '
-            + escapeHtml(String(meta.version_target || '?')) + '</span>');
-    } else {
-        badges.push('<span class="badge bg-success">à jour</span>');
+    // Pilule d'en-tête — priorité drifted > error > dirty > host > update > ok.
+    function headPill(cls, label) {
+        return '<span class="hub-status-badge ' + cls + ' ms-auto">'
+            + escapeHtml(label) + '</span>';
     }
-    if (meta.dirty) badges.push('<span class="badge bg-warning text-dark">arbre sale</span>');
+    let headPillHtml;
     if (Array.isArray(meta.drifted) && meta.drifted.length) {
-        badges.push('<span class="badge bg-danger">divergé</span>');
-    }
-    if (meta.error) badges.push('<span class="badge bg-danger">erreur</span>');
-    if (hubActive && hubActive.state === 'blocked_host_step') {
-        badges.push('<span class="badge bg-warning text-dark">'
-            + '<i class="bi bi-terminal me-1"></i>Étape hôte requise</span>');
+        headPillHtml = headPill('err', 'Divergé');
+    } else if (meta.error) {
+        headPillHtml = headPill('err', 'Erreur');
+    } else if (meta.dirty) {
+        headPillHtml = headPill('warn', 'Arbre sale');
+    } else if (hubActive && hubActive.state === 'blocked_host_step') {
+        headPillHtml = headPill('warn', 'Étape hôte requise');
+    } else if (anyAvailable) {
+        headPillHtml = headPill('warn', 'Mise à jour dispo');
+    } else {
+        headPillHtml = headPill('ok', 'À jour');
     }
 
     // Remèdes textuels (pattern legacy : arbre sale, fetch en échec).
@@ -299,6 +296,90 @@ function renderCenterHub() {
         remedies.push(String(meta.error) + ' — vérifier l\'accès réseau/git du serveur');
     }
 
+    // Lignes d'alerte (≤ 1 git + 1 hôte + 3 apps + surplus) — cockpit-alerts.
+    const alerts = [];
+    if (remedies.length) {
+        remedies.forEach(function (line) {
+            alerts.push({ tone: 'warn', icon: 'triangle-alert', text: line });
+        });
+    } else {
+        alerts.push({ tone: 'ok', icon: 'check', text: 'Dépôt git cohérent' });
+    }
+    // Étape hôte requise : remède verbatim (même libellé que le bandeau de
+    // suivi — l'admin sait quoi faire sur la machine avant de recontrôler).
+    if (hubActive && hubActive.state === 'blocked_host_step' && hubActive.remedy) {
+        alerts.push({
+            tone: 'warn', icon: 'terminal',
+            html: 'À faire sur la machine : <code>' + escapeHtml(hubActive.remedy)
+                + '</code> — puis « Recontrôler » dans la modale de suivi.',
+        });
+    }
+    // Apps en attente (≤ 3 lignes), surplus en muet — jamais de mur de texte.
+    const appRows = appUpdateRows(ucApps, ucJobs, ucChecks, ucRollback);
+    const counters = ucAppCounters(appRows);
+    const pendingApps = appRows.filter(function (r) {
+        return r.state && r.state.key === 'update';
+    });
+    pendingApps.slice(0, 3).forEach(function (r) {
+        alerts.push({
+            tone: 'warn', icon: 'triangle-alert',
+            text: r.name + ' : v' + (r.targetVersion || '?') + ' disponible (v'
+                + (r.currentVersion || '?') + ' installée)',
+        });
+    });
+    if (pendingApps.length > 3) {
+        alerts.push({
+            tone: 'muted', icon: 'layers',
+            text: '… et ' + (pendingApps.length - 3) + ' autres apps à mettre à jour',
+        });
+    }
+    const alertsHtml = alerts.map(function (a) {
+        const body = a.html || escapeHtml(a.text);
+        return '<div class="cockpit-alert ' + a.tone + '">' + hubIcon(a.icon)
+            + '<span>' + body + '</span></div>';
+    }).join('');
+
+    // Section version : valeur XL + détail sobre (segments absents omis).
+    const checkedAt = ucDate(ucStatus.checked_at);
+    const detailParts = [];
+    if (meta.version_target) {
+        detailParts.push('cible v' + escapeHtml(String(meta.version_target)));
+    }
+    if (meta.branch) {
+        detailParts.push('branche <code>' + escapeHtml(String(meta.branch)) + '</code>');
+    }
+    if (checkedAt) {
+        detailParts.push('vérifié le ' + escapeHtml(checkedAt));
+    }
+    if (typeof meta.commits_behind === 'number' && meta.commits_behind > 0) {
+        detailParts.push(escapeHtml(String(meta.commits_behind)) + ' commit(s) de retard');
+    }
+    if (meta.deployment) {
+        detailParts.push('en attente de release du méta');
+    }
+
+    // KPI 2×2 (branch, retard git, dernière vérif, apps à mettre à jour —
+    // cf. écarts acceptés : pas de version socle exposée par le moteur).
+    function kpi(icon, label, value) {
+        return '<div class="cockpit-kpi"><div class="cockpit-kpi-label">'
+            + hubIcon(icon) + label + '</div>'
+            + '<div class="cockpit-kpi-value">' + value + '</div></div>';
+    }
+    const behindValue = (typeof meta.commits_behind === 'number')
+        ? meta.commits_behind : null;
+    const kpis = '<div class="cockpit-kpis">'
+        + kpi('workflow', 'Branche', escapeHtml(String(meta.branch || '—')))
+        + kpi('activity', 'Retard git',
+            behindValue === null ? '—'
+                : escapeHtml(String(behindValue)) + ' commit(s)')
+        + kpi('clock', 'Dernière vérif', checkedAt ? escapeHtml(checkedAt) : '—')
+        + kpi('layers', 'Apps à mettre à jour',
+            escapeHtml(String(counters.updatable)) + ' / '
+            + escapeHtml(String(counters.total)))
+        + '</div>';
+
+    // Actions : boutons + sous-titre exact du bandeau titre supprimé
+    // (Task 2) — le hint contextuel vit désormais dans le title du bouton.
     const hubBtnDisabled = hubActive || !anyAvailable;
     const hint = hubActive
         ? 'Mise à jour du Hub en cours — suivi ci-dessous.'
@@ -306,47 +387,46 @@ function renderCenterHub() {
             ? 'Le Hub sera redémarré pendant la mise à jour — le suivi reprend après.'
             : 'Tout est à jour.');
 
-    const behind = (typeof meta.commits_behind === 'number' && meta.commits_behind > 0)
-        ? ' · ' + escapeHtml(String(meta.commits_behind)) + ' commit(s) de retard' : '';
-    const checkedAt = ucDate(ucStatus.checked_at);
-
-    box.innerHTML = '<div class="card border-0 shadow-sm mb-3"><div class="card-body py-3">'
-        + '<div class="d-flex justify-content-between align-items-start flex-wrap gap-2">'
-        + '<div>'
-        + '<h6 class="mb-1"><i class="bi bi-box-seam me-1"></i>'
-        + escapeHtml(String(meta.name || 'Parc POULIDOR')) + ' — le Hub</h6>'
-        + '<small class="text-muted">Version <strong>v'
-        + escapeHtml(String(meta.version || '?')) + '</strong>'
-        + (meta.version_target ? ' · cible v' + escapeHtml(String(meta.version_target)) : '')
-        + (meta.branch ? ' · branche <code>' + escapeHtml(String(meta.branch)) + '</code>' : '')
-        + behind
-        + '</small>'
-        + '</div>'
-        + '<div class="text-end">'
-        + '<div>' + badges.join(' ') + '</div>'
-        + (checkedAt ? '<div><small class="text-muted">vérifié le '
-            + escapeHtml(checkedAt) + '</small></div>' : '')
-        + '</div>'
-        + '</div>'
-        + (remedies.length
-            ? '<div class="mt-1 small">' + remedies.map(function (line) {
-                return '<div><i class="bi bi-exclamation-triangle-fill text-warning me-1"></i>'
-                    + escapeHtml(line) + '</div>';
-            }).join('') + '</div>'
-            : '')
-        + '<div class="d-flex align-items-center flex-wrap gap-2 mt-2">'
-        + '<button type="button" class="btn btn-primary btn-sm" data-action="startUpdatesCenterHub"'
-        + (hubBtnDisabled ? ' disabled' : '') + '>'
-        + '<i class="bi bi-arrow-repeat me-1"></i>Mettre à jour le Hub</button>'
+    const actions = '<div class="uc-actions">'
+        + '<button type="button" class="uc-btn primary"'
+        + ' data-action="startUpdatesCenterHub"'
+        + (hubBtnDisabled ? ' disabled' : '')
+        + ' title="' + escapeAttr(hint) + '">'
+        + hubIcon('refresh-cw') + 'Mettre à jour le Hub</button>'
+        + '<button type="button" class="uc-btn ghost"'
+        + ' data-action="checkUpdatesCenterNow">'
+        + hubIcon('refresh-cw') + 'Vérifier maintenant</button>'
         + (hubRollback.canRollback
-            ? '<button type="button" class="btn btn-outline-warning btn-sm"'
-            + ' data-action="rollbackCenterSubject" data-args="hub"'
-            + (hubActive ? ' disabled' : '') + '>'
-            + '<i class="bi bi-arrow-counterclockwise me-1"></i>Retour arrière…</button>'
+            ? '<button type="button" class="uc-btn warn"'
+                + ' data-action="rollbackCenterSubject" data-args="hub"'
+                + (hubActive ? ' disabled' : '') + '>'
+                + hubIcon('rotate-ccw') + 'Retour arrière…</button>'
             : '')
-        + '<small class="text-muted">' + escapeHtml(hint) + '</small>'
+        + '<span class="uc-meta">'
+        + 'Hub, socle et applications — le moteur propose un plan, aucune '
+        + 'action avant confirmation ; le retour manuel restaure l\'état '
+        + 'd\'avant la dernière mise à jour réussie</span>'
+        + '</div>';
+
+    box.innerHTML = '<div class="card border-0 shadow-sm hub-card">'
+        + '<div class="hub-card-head">' + hubIcon('server')
+        + escapeHtml(String(meta.name || 'Parc POULIDOR')) + ' — le Hub'
+        + headPillHtml
         + '</div>'
-        + '</div></div>';
+        + '<div class="cockpit-section">'
+        + '<div class="cockpit-metric-head">' + hubIcon('refresh-cw')
+        + '<span class="cockpit-metric-label">Version installée</span>'
+        + '<span class="cockpit-value-lg">v'
+        + escapeHtml(String(meta.version || '?')) + '</span>'
+        + '</div>'
+        + (detailParts.length
+            ? '<div class="cockpit-value-detail">' + detailParts.join(' · ') + '</div>'
+            : '')
+        + '</div>'
+        + kpis
+        + '<div class="cockpit-alerts">' + alertsHtml + '</div>'
+        + actions
+        + '</div>';
 }
 
 function renderCenterApps() {
