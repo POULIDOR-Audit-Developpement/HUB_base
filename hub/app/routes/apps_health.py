@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Optional, List
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,6 +30,7 @@ from app.health_checker import (
 )
 from app.workshop_service import get_workshop_state, _app_dir, _git_state
 from app.update_engine import EngineError, EngineUnreachable
+from app.update_cache import TTLCache
 from app.routes.updates import _engine_for_request
 
 logger = logging.getLogger(__name__)
@@ -701,9 +703,32 @@ def _engine_eligible(app: Application) -> bool:
         and not bool(getattr(app, "is_remote", False))
 
 
+def _entry_for_fiche(cached: dict, app: Application) -> bool:
+    """L'entrée en cache concerne-t-elle CETTE génération de fiche ?
+    Une fiche recréée sur le même slug (réinstallation, réadoption,
+    slug recyclé sur une autre app) invalide le check en cache : un
+    slug réattribué ne doit jamais hériter du verdict de son
+    prédécesseur."""
+    return (cached.get("app_id") == app.id
+            and cached.get("fiche_created_at") == app.created_at)
+
+
+# Cache mémoire des checks par app (TTL 900 s, patron tags.py) : le
+# sweep du centre paie le git fetch du démon (~1,7 s/app) une fois par
+# TTL au lieu d'à chaque page (spec 2026-12-10). La fraîcheur voyage
+# par le header ``X-Updates-Cache: hit|miss|refresh`` — le corps reste
+# le passthrough strict. ``?refresh=1`` est consommé par le Hub (purge
+# + refetch local), JAMAIS forwardé au démon (params ``{"slug": …}``
+# inchangés) ; les erreurs moteur (état inconnu, ruling 1) restent
+# calculées en direct et ne sont JAMAIS stockées. Entrées scopées par
+# génération de fiche (cf. _entry_for_fiche).
+_CHECKS_CACHE = TTLCache(900)
+
+
 @router.get("/{slug}/update-check", response_model=UpdateCheckResponse)
 async def check_update(
     slug: str,
+    refresh: bool = False,
     current_admin: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
@@ -735,10 +760,75 @@ async def check_update(
     # check périmé affiche un downgrade). Le flux GitHub reste réservé
     # aux apps NON éligibles moteur (unmanaged/remote/sans git_repo_url).
     if _engine_eligible(app):
-        try:
+        key = slug
+        if refresh:
+            # Bypass local : purge puis refetch pour CE slug — le param
+            # est consommé par le Hub, JAMAIS forwardé au démon.
+            _CHECKS_CACHE.invalidate(key)
+            header = "refresh"
+        else:
+            found, cached = _CHECKS_CACHE.get(key)
+            if found and _entry_for_fiche(cached, app):
+                return JSONResponse(content=cached["payload"],
+                                    headers={"X-Updates-Cache": "hit"})
+            if found:
+                # Génération de fiche différente (slug recyclé) : le
+                # verdict d'un autre déploiement est caduque — purge
+                # avant refetch.
+                _CHECKS_CACHE.invalidate(key)
+            header = "miss"
+
+        async def _fetch_engine_check() -> dict:
+            # Le flux moteur actuel, inchangé, encapsulé pour le
+            # TTLCache (params ``{"slug": slug}`` — le refresh du Hub
+            # n'arrive jamais au démon). Lève EngineUnreachable /
+            # EngineError / HTTPException : rien n'est stocké, la
+            # réponse « état inconnu » est produite en direct.
             engine = _engine_for_request()
             entry = await engine._view("/update/app-status",
                                        params={"slug": slug})
+            engine_update = entry.get("update_available")
+            # Dépôt CASSÉ côté moteur (« not initialized », « fetch failed:
+            # … » — refs locales potentiellement PÉRIMÉES, « origin/main
+            # introuvable ») : _component_status rend update_available=False
+            # avec error NON NULL. Ce False n'est PAS un verdict — le moteur
+            # n'a pas pu lire un état git fiable ; le traiter comme « à jour »
+            # inventerait une réponse (ruling 1) sur des refs peut-être
+            # obsolètes. État INCONNU assumé. Le cas honnête « deployment »
+            # (HEAD détaché sur le gitlink, réponse fiable) a error=None et
+            # n'entre jamais ici.
+            if entry.get("error"):
+                logger.info(f"update-check {slug} : moteur OK mais dépôt en "
+                            f"erreur ({entry.get('error')!r}) — état inconnu, "
+                            f"jamais un « à jour »")
+                payload = UpdateCheckResponse(
+                    update_available=None,
+                    current_version=await _quick_probe_version(app),
+                    latest_version=None,
+                    source=None,
+                    fetched_at=entry.get("checked_at") or fetched_at,
+                    repo_configured=True,
+                )
+            else:
+                payload = UpdateCheckResponse(
+                    # Booléen hors contrat (moteur fantaisiste) → None : on ne
+                    # déduit jamais un verdict d'un corps inattendu.
+                    update_available=(engine_update
+                                      if isinstance(engine_update, bool) else None),
+                    # VERSION locale du dépôt (plus fiable que la sonde HTTP de
+                    # l'app qui tourne — la fiche peut mentir, git non).
+                    current_version=entry.get("version"),
+                    latest_version=entry.get("version_target"),
+                    source="engine",
+                    fetched_at=entry.get("checked_at") or fetched_at,
+                    repo_configured=True,
+                )
+            return {"app_id": app.id,
+                    "fiche_created_at": app.created_at,
+                    "payload": payload.model_dump(mode="json")}
+
+        try:
+            stored = await _CHECKS_CACHE.get_or_set(key, _fetch_engine_check)
         except (EngineError, EngineUnreachable, HTTPException) as e:
             logger.info(f"update-check {slug} : moteur indisponible "
                         f"({type(e).__name__}) — état inconnu, pas de "
@@ -751,41 +841,8 @@ async def check_update(
                 fetched_at=fetched_at,
                 repo_configured=True,
             )
-        engine_update = entry.get("update_available")
-        # Dépôt CASSÉ côté moteur (« not initialized », « fetch failed:
-        # … » — refs locales potentiellement PÉRIMÉES, « origin/main
-        # introuvable ») : _component_status rend update_available=False
-        # avec error NON NULL. Ce False n'est PAS un verdict — le moteur
-        # n'a pas pu lire un état git fiable ; le traiter comme « à jour »
-        # inventerait une réponse (ruling 1) sur des refs peut-être
-        # obsolètes. État INCONNU assumé. Le cas honnête « deployment »
-        # (HEAD détaché sur le gitlink, réponse fiable) a error=None et
-        # n'entre jamais ici.
-        if entry.get("error"):
-            logger.info(f"update-check {slug} : moteur OK mais dépôt en "
-                        f"erreur ({entry.get('error')!r}) — état inconnu, "
-                        f"jamais un « à jour »")
-            return UpdateCheckResponse(
-                update_available=None,
-                current_version=await _quick_probe_version(app),
-                latest_version=None,
-                source=None,
-                fetched_at=entry.get("checked_at") or fetched_at,
-                repo_configured=True,
-            )
-        return UpdateCheckResponse(
-            # Booléen hors contrat (moteur fantaisiste) → None : on ne
-            # déduit jamais un verdict d'un corps inattendu.
-            update_available=(engine_update
-                              if isinstance(engine_update, bool) else None),
-            # VERSION locale du dépôt (plus fiable que la sonde HTTP de
-            # l'app qui tourne — la fiche peut mentir, git non).
-            current_version=entry.get("version"),
-            latest_version=entry.get("version_target"),
-            source="engine",
-            fetched_at=entry.get("checked_at") or fetched_at,
-            repo_configured=True,
-        )
+        return JSONResponse(content=stored["payload"],
+                            headers={"X-Updates-Cache": header})
 
     parsed = parse_github_url(app.git_repo_url)
     if not parsed:
