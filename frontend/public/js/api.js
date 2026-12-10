@@ -1556,6 +1556,18 @@ class HubAPI {
         return this.request('/admin/system/stats');
     }
 
+    /**
+     * Sonde de vivacité du démon hubctl-update — proxy GET /health du
+     * moteur (SANS jeton). Route TOLÉRANTE : toujours 200 — démon vivace
+     * ⇒ {"daemon": "ok", "engine", "job_active"} (payload /health transmis
+     * tel quel) ; injoignable ⇒ {"daemon": "unreachable", "hint"} ;
+     * réponse hors contrat ⇒ {"daemon": "error", "detail"}. Non-admin ⇒ 403.
+     * @returns {Promise<{daemon, engine?, job_active?, hint?, detail?}>}
+     */
+    async getDaemonStatus() {
+        return this.request('/admin/system/daemon');
+    }
+
     // ===== Certificat CA (endpoint PUBLIC, cf. cert-download.js) =====
 
     /**
