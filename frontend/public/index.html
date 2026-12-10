@@ -1679,19 +1679,14 @@
                             Mises à jour
                         </h5>
                     </div>
-                    <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
-                        <div>
-                            <h5 class="mb-0"><i class="bi bi-arrow-repeat me-2"></i>Mises à jour du parc</h5>
-                            <small class="text-muted">Hub, socle et applications — le moteur propose un plan, aucune action avant confirmation ; le retour manuel restaure l'état d'avant la dernière mise à jour réussie</small>
-                        </div>
-                        <button class="btn btn-outline-secondary btn-sm" data-action="checkUpdatesCenterNow">
-                            <i class="bi bi-arrow-clockwise me-1"></i>Vérifier maintenant
-                        </button>
-                    </div>
-                    <div id="updatesCenterHubCard"></div>
-                    <div id="updatesCenterApps" class="mb-3"></div>
                     <div id="updatesCenterWatch" class="mb-3 d-none"></div>
-                    <div id="updatesCenterHistory" class="mb-3"></div>
+                    <div class="admin-hub-layout">
+                        <div id="updatesCenterHubCard" class="admin-hub-cockpit"></div>
+                        <div class="admin-hub-menu">
+                            <div id="updatesCenterApps"></div>
+                            <div id="updatesCenterHistory"></div>
+                        </div>
+                    </div>
                 </div>
                 <!-- GitHub Apps Tab -->
                 <div class="admin-tool-pane d-none" id="tabGithubApps">
