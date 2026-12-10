@@ -1,3 +1,35 @@
+## [3.127.2] - 10 décembre 2026
+
+### 📣 Pour les utilisateurs
+- **Corrigé** : la « cible » des applications gérées du centre de mises à jour
+  vient désormais de `origin/main` de leur dépôt (consulté par le démon
+  hubctl 0.33.1 minimum) — plus jamais des tags GitHub figés qui ne
+  correspondaient à rien (l'affichage « v1.8.0 → v1.7.1 » devient impossible).
+- **Amélioré** : un dépôt en erreur (fetch impossible, non initialisé) ou un
+  moteur indisponible affiche « version inconnue » — jamais un « à jour »
+  inventé. Et jamais de mise à jour proposée vers une version antérieure à
+  celle déjà installée.
+
+### 🔧 Cible des apps gérées : origin/main via le moteur
+
+- `GET /api/apps/{slug}/update-check` consulte désormais le démon
+  (`GET /update/app-status?slug=` — HUB_base 3.127.2 requiert le moteur
+  0.33.1 pour la source ; sur démon ancien, l'état est « inconnu »,
+  jamais retombé sur les tags GitHub — ruling mainteneur). Champs
+  `update_available: Optional[bool]` (None = indéterminé) et `fetched_at`
+  ajoutés à la réponse ; les apps non éligibles (atelier, non gérée,
+  distante, sans dépôt) gardent le flux GitHub inchangé.
+- Front : `checkStale` ignore un check dont le `fetched_at` est antérieur au
+  dernier job réussi du sujet vu du miroir (horodatages normalisés UTC —
+  le miroir sérialise du UTC naïf, le check du Hub/du démon porte l'offset),
+  badge « État inconnu » et re-check dans ce cas ; jamais de badge ni de
+  bouton vers une cible antérieure (source tag/release) ; `source=engine`
+  fait foi sur le verdict git.
+
+---
+
+---
+
 ## [3.127.1] - 10 décembre 2026
 
 ### 📣 Pour les utilisateurs
@@ -58,7 +90,6 @@
   pendant un chargement en cours) reste tracée au ledger comme amélioration
   candidate (trailing edge), non traitée en 3.127.1.
 
----
 
 ## [3.127.0] - 9 décembre 2026
 
