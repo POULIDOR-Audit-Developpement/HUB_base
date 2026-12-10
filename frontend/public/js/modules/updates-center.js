@@ -589,54 +589,69 @@ function ucRenderWatch() {
     const strip = document.getElementById('updatesCenterWatch');
     if (!strip || !ucWatchJob) return;
     const job = ucWatchJob;
-    const step = stepLabel(job.step);
     const elapsed = ucElapsedMs(job);
     // Durées par étape (spec §15 : « les six étapes avec état et durée »)
     // — le JSON timings du miroir, traduit par stepTimings ; rien quand
     // le moteur n'en rend pas encore (dégradation sobre : seule la durée
-    // globale reste affichée).
+    // globale reste affichée dans l'en-tête).
     const stepTimes = stepTimings(job.timings);
-    let html = '<div class="card border-0 shadow-sm mb-3">'
-        + '<div class="card-header bg-transparent d-flex align-items-center flex-wrap gap-2">'
-        + '<span><i class="bi bi-activity me-2"></i>Suivi</span>'
-        + ucBadgeHtml({ label: job.stateLabel, cls: job.stateClass })
-        + '<span class="small text-muted">' + escapeHtml(jobKindLabel(job.kind, job.mode))
-        + ' — ' + escapeHtml(String(job.subject || '')) + '</span>'
-        + (step && !job.terminal ? '<span class="small text-muted">étape : '
-            + escapeHtml(step) + '</span>' : '')
-        + (stepTimes.length
-            ? '<span class="small text-muted">étapes : '
-                + stepTimes.map(function (t) {
-                    return escapeHtml((t.label || t.key) + ' ' + ucDuration(t.sec));
-                }).join(' · ') + '</span>'
-            : '')
-        + (elapsed !== null ? '<span class="small text-muted ms-auto">durée : '
-            + escapeHtml(ucDuration(Math.round(elapsed / 1000))) + '</span>' : '')
-        + '</div>';
+    const steps = stepTimes.map(function (t) {
+        return '<div class="uc-step ok">' + hubIcon('check')
+            + '<span>' + escapeHtml(t.label || t.key) + '</span>'
+            + '<span class="uc-dur">' + escapeHtml(ucDuration(t.sec)) + '</span></div>';
+    });
+    // Étape courante (job non terminal) : ligne warn « en cours… ».
+    const currentStep = stepLabel(job.step);
+    if (currentStep && !job.terminal) {
+        steps.push('<div class="uc-step warn">' + hubIcon('refresh-cw')
+            + '<span>' + escapeHtml(currentStep) + '</span>'
+            + '<span class="uc-dur run">en cours…</span></div>');
+    }
+    // Remède hôte (blocked_host_step) : libellé verbatim conservé — l'admin
+    // sait quoi faire sur la machine, puis recontrôle dans la modale partagée.
+    if (job.remedy) {
+        steps.push('<div class="uc-step muted">À faire sur la machine : <code>'
+            + escapeHtml(job.remedy)
+            + '</code> — puis « Recontrôler » dans la modale de suivi.</div>');
+    }
 
-    // Verdict + remède (mapping pur jobVerdictMessage — les notifications
-    // admins restent celles du backend via SSE).
+    let html = '<div class="card border-0 shadow-sm hub-card">'
+        + '<div class="cockpit-note warn">' + hubIcon('refresh-cw')
+        + '<span>Suivi — ' + escapeHtml(jobKindLabel(job.kind, job.mode))
+        + (job.subject ? ' · ' + escapeHtml(String(job.subject)) : '')
+        + '</span>'
+        + '<span class="ms-auto">' + escapeHtml(job.stateLabel)
+        + (elapsed !== null
+            ? ' · ' + escapeHtml(ucDuration(Math.round(elapsed / 1000)))
+            : '')
+        + '</span>'
+        + '</div>'
+        + '<div class="uc-steps">' + steps.join('');
+
+    // Verdict (mapping pur jobVerdictMessage — les notifications admins
+    // restent celles du backend via SSE) : une ligne cockpit-alert tonée.
     const message = jobVerdictMessage(job);
     if (message) {
         const alertCls = {
-            success: 'alert-success', danger: 'alert-danger',
-            warning: 'alert-warning', info: 'alert-info',
-        }[message.tone] || 'alert-secondary';
-        html += '<div class="card-body py-2">'
-            + '<div class="alert ' + alertCls + ' mb-0">' + escapeHtml(message.body) + '</div>';
-        if (job.state === 'blocked_host_step' && job.remedy) {
-            html += '<div class="small mt-1"><i class="bi bi-terminal me-1"></i>À faire sur la machine : '
-                + '<code>' + escapeHtml(job.remedy) + '</code> — puis « Recontrôler » dans la modale de suivi.</div>';
-        }
-        // Hub mis à jour avec succès : le navigateur tourne encore sur le
-        // bundle précédent — proposer le rechargement (comportement legacy).
-        if (job.isSuccess && job.kind === 'hub') {
-            html += '<div class="d-flex align-items-center flex-wrap gap-2 mt-2">'
-                + '<span class="text-muted small">Rechargez la page pour repartir sur un état sain.</span>'
-                + '<button type="button" class="btn btn-primary btn-sm" data-action="reloadHubPage">'
-                + 'Recharger maintenant</button></div>';
-        }
-        html += '</div>';
+            success: 'ok', danger: 'err', warning: 'warn', info: 'muted',
+        }[message.tone] || 'muted';
+        const alertIcon = {
+            ok: 'check', err: 'triangle-alert',
+            warn: 'triangle-alert', muted: 'info',
+        }[alertCls] || 'info';
+        html += '<div class="cockpit-alert ' + alertCls + '">' + hubIcon(alertIcon)
+            + '<span><strong>' + escapeHtml(message.title) + '</strong> — '
+            + escapeHtml(message.body) + '</span></div>';
+    }
+    html += '</div>';
+
+    // Hub mis à jour avec succès : le navigateur tourne encore sur le
+    // bundle précédent — proposer le rechargement (comportement legacy).
+    if (job.isSuccess && job.kind === 'hub') {
+        html += '<div class="uc-actions">'
+            + '<span class="uc-meta">Rechargez la page pour repartir sur un état sain.</span>'
+            + '<button type="button" class="uc-btn ghost" data-action="reloadHubPage">'
+            + 'Recharger maintenant</button></div>';
     }
     html += '</div>';
     strip.innerHTML = html;
