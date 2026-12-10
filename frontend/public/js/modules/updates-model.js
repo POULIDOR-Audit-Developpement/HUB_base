@@ -215,13 +215,119 @@ function jobKindLabel(kind, mode) {
 }
 
 /**
+ * Comparaison semver PURE : true si a > b, false si a <= b, null si
+ * incomparable. Les composants (séparés par « . ») sont comparés
+ * numériquement major/minor/patch ; les composants manquants sont padés
+ * à 0 (« 2 » vaut « 2.0.0 »). TOUT composant non numérique (pré-release
+ * « 1.0.0-rc.1 », suffixe, vide, valeur non string) rend null : on ne
+ * déduit jamais un ordre d'une version illisible, et la fonction ne
+ * lève jamais.
+ */
+function semverGt(a, b) {
+    const parse = function (v) {
+        if (typeof v !== 'string') return null;
+        const nums = [];
+        const parts = v.split('.');
+        for (let i = 0; i < parts.length; i++) {
+            if (!/^\d+$/.test(parts[i].trim())) return null;
+            nums.push(Number(parts[i]));
+        }
+        return nums;
+    };
+    const av = parse(a);
+    const bv = parse(b);
+    if (!av || !bv) return null;
+    const len = Math.max(av.length, bv.length);
+    for (let i = 0; i < len; i++) {
+        const x = av[i] || 0;
+        const y = bv[i] || 0;
+        if (x !== y) return x > y;
+    }
+    return false;
+}
+
+/**
+ * Normalise un horodatage iso vers une chaîne que Date.parse lit en UTC :
+ * offset-aware (se termine par « Z » ou porte un offset ±HH:MM après
+ * l'heure — fetched_at d'apps_health « +00:00 », checked_at local du
+ * démon) → telle quelle ; NAÏF (shape du miroir update_jobs : le tzinfo
+ * est délesté à la sérialisation, la colonne est du UTC naïf) → suffixé
+ * « Z » pour l'ancrer UTC. Sans cela, Date.parse d'un naïf l'interprète
+ * en heure NAVIGATEUR et tout verdict de péremption dépend du fuseau.
+ * Pur, ne lève jamais : non string → tel quel (Date.parse rendra NaN) ;
+ * chaîne illisible → suffixée puis NaN → comparaison false.
+ */
+function asUtc(iso) {
+    if (typeof iso !== 'string') return iso;
+    if (iso.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(iso)) return iso;
+    return iso + 'Z';
+}
+
+/**
+ * Un check update-check est-il PÉRIMÉ ? Pur. Le check porte fetched_at
+ * (horodatage iso de la réponse backend) ; si un job RÉUSSI du sujet a
+ * été mis à jour APRÈS ce check (colonne updated_at du miroir), la
+ * version courante a changé depuis : le check ne décrit plus l'app, il
+ * est périmé et l'UI ne doit rien en déduire (le miroir fait foi).
+ * Les DEUX horodatages passent par asUtc : fetched_at est aware, les
+ * updated_at du miroir sont du UTC naïf — la comparaison ne doit jamais
+ * dépendre du fuseau du navigateur. fetched_at absent, illisible, ou
+ * aucun job réussi postérieur → pas périmé (jamais jugé sur une preuve
+ * absente). Ne lève jamais.
+ */
+function checkStale(check, subjectJobs) {
+    if (!check || typeof check !== 'object' || !check.fetched_at) return false;
+    const fetched = Date.parse(asUtc(check.fetched_at));
+    if (!Number.isFinite(fetched)) return false;
+    const list = Array.isArray(subjectJobs) ? subjectJobs : [];
+    return list.some(function (j) {
+        if (!j || typeof j !== 'object') return false;
+        if (j.state !== 'succeeded') return false;
+        const updated = j.updated_at ? Date.parse(asUtc(j.updated_at)) : NaN;
+        return Number.isFinite(updated) && updated > fetched;
+    });
+}
+
+/**
+ * Le check update-check est-il UTILISABLE pour afficher un badge ou une
+ * cible ? Pur — LA règle, définie une fois, partagée par appRowState et
+ * appUpdateRows. Rend le check tel quel s'il est utilisable, null s'il
+ * doit être IGNORÉ (état inconnu, jamais un badge inventé) :
+ * - check périmé (checkStale : un job réussi du sujet est postérieur à
+ *   fetched_at) — le miroir fait foi dans les deux sens ;
+ * - downgrade PROUVÉ : update_available === true avec source ≠ "engine"
+ *   (tag/release GitHub, figé en cache) et semverGt(latest, courant)
+ *   === false — jamais de badge/bouton vers une cible antérieure ;
+ * - pour source = "engine", le verdict git du moteur fait foi (ruling
+ *   du 10/12 : la fiche peut mentir, git non) — badge conservé même si
+ *   latest ≤ courant ;
+ * - semverGt incomparable (null, ex. pré-release) : pas de downgrade
+ *   PROUVÉ → le check reste (on ne déduit rien de plus).
+ * subjectJobs (jobs du sujet, miroir) et currentVersion (verdict miroir
+ * puis fiche) ne sont pas obligatoires : absents, seules les gardes
+ * évaluables s'appliquent.
+ */
+function checkUsable(check, subjectJobs, currentVersion) {
+    if (!check || typeof check !== 'object') return null;
+    if (checkStale(check, subjectJobs)) return null;
+    if (check.update_available === true
+            && check.source !== 'engine'
+            && semverGt(check.latest_version, currentVersion) === false) {
+        return null;
+    }
+    return check;
+}
+
+/**
  * Badge/état d'une ligne de la liste des apps du centre — priorité :
  * job actif du sujet (ce qui tourne est la vérité du moment), puis
  * drapeaux de fiche (atelier, non gérée, distante — la soumission serait
- * refusée), puis check GitHub (à mettre à jour / à jour), puis état
- * inconnu (sobre, jamais un badge inventé).
+ * refusée), puis check update-check (à mettre à jour / à jour), puis
+ * état inconnu (sobre, jamais un badge inventé). Le check est d'abord
+ * passé au filtre checkUsable (gardes : check périmé par fetched_at,
+ * downgrade prouvé hors engine) — un check ignoré est un état inconnu.
  */
-function appRowState(app, activeJob, check) {
+function appRowState(app, activeJob, check, subjectJobs, currentVersion) {
     if (activeJob && !activeJob.terminal) {
         if (activeJob.state === 'blocked_host_step') {
             return { key: 'host', label: 'Étape hôte requise', cls: 'bg-warning text-dark' };
@@ -231,11 +337,16 @@ function appRowState(app, activeJob, check) {
     if (app && app.is_workshop) return { key: 'workshop', label: 'En atelier', cls: 'bg-info' };
     if (app && app.is_unmanaged) return { key: 'unmanaged', label: 'Non gérée', cls: 'bg-secondary' };
     if (app && app.is_remote) return { key: 'remote', label: 'Distante', cls: 'bg-secondary' };
-    if (check && typeof check === 'object') {
-        if (check.update_available === true) {
+    // Gardes (checkUsable) : un check périmé par le miroir (fetched_at
+    // < dernier job réussi du sujet) ou prouvant un downgrade hors
+    // engine est IGNORÉ — état inconnu, jamais un badge vers une cible
+    // ≤ courante.
+    const usable = checkUsable(check, subjectJobs, currentVersion);
+    if (usable && typeof usable === 'object') {
+        if (usable.update_available === true) {
             return { key: 'update', label: 'À mettre à jour', cls: 'bg-warning text-dark' };
         }
-        if (check.update_available === false) {
+        if (usable.update_available === false) {
             return { key: 'ok', label: 'À jour', cls: 'bg-success' };
         }
     }
@@ -283,8 +394,15 @@ function appUpdateRows(apps, jobs, checks, rollback) {
         const plan = (activeJob && activeJob.plan && typeof activeJob.plan === 'object')
             ? activeJob.plan : null;
         const check = checkMap[app.slug];
+        // Gardes (checkUsable) : le check est ignoré (targetVersion null,
+        // badge inconnu) s'il est périmé — un job réussi du sujet est
+        // postérieur à fetched_at, le miroir fait foi — ou s'il prouve
+        // un downgrade hors engine (jamais de badge/bouton vers une
+        // cible ≤ courante).
+        const usableCheck = checkUsable(check, mine, currentVersion);
         const targetVersion = (plan && plan.to_version)
-            || (check && check.update_available === true && check.latest_version)
+            || (usableCheck && usableCheck.update_available === true
+                && usableCheck.latest_version)
             || null;
         const rb = mapRollbackStatus(rollbackMap[app.slug]);
         const manageable = !app.is_workshop && !app.is_unmanaged && !app.is_remote;
@@ -293,7 +411,7 @@ function appUpdateRows(apps, jobs, checks, rollback) {
             name: app.name || app.slug,
             currentVersion: currentVersion,
             targetVersion: targetVersion,
-            state: appRowState(app, activeJob, check),
+            state: appRowState(app, activeJob, check, mine, currentVersion),
             // Bouton « Mettre à jour » : toute fiche gérable sans job actif
             // (le moteur fait foi — already_up_to_date est un verdict,
             // pas un refus) ; un job en file interdit la double soumission.

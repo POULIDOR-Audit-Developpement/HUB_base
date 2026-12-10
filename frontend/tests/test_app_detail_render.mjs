@@ -169,6 +169,26 @@ assert.ok(t.appDetailVersionBadgeHtml(null, { update_available: false, repo_conf
 const xssVersion = t.appDetailVersionBadgeHtml('<b>x</b>', null);
 assert.ok(!xssVersion.includes('<b>'), 'version échappée');
 
+// I3 (revue T2+T3) — badge null-safe : update_available === null (état
+// INCONNU — échec du passthrough moteur, le backend n'invente pas de
+// verdict, ruling 1) ne doit JAMAIS retomber sur le badge success
+// « à jour » (un truthy check classait null comme non-mis-à-jour) —
+// badge neutre « version inconnue ».
+const unknownVerdict = t.appDetailVersionBadgeHtml('1.2.0', {
+    update_available: null, current_version: '1.2.0', source: null });
+assert.ok(unknownVerdict.includes('version inconnue'),
+    'update_available null (état inconnu) → badge neutre « version inconnue »');
+assert.ok(!unknownVerdict.includes('à jour'),
+    'aucun texte « à jour » inventé sur un état inconnu');
+assert.ok(!unknownVerdict.includes('bg-success'),
+    'aucun ton success inventé sur un état inconnu');
+// Le badge warning (=== true) et le fallback success (updateInfo absent
+// ou update_available false) restent inchangés :
+assert.ok(t.appDetailVersionBadgeHtml('1.2.0', { update_available: true,
+    current_version: '1.2.0', latest_version: '1.3.0' }).includes('text-bg-warning'));
+assert.ok(t.appDetailVersionBadgeHtml('1.2.0', { update_available: false,
+    current_version: '1.2.0' }).includes('— à jour'));
+
 // Utilisateurs
 assert.ok(t.appDetailUsersBadgeHtml(['a', 'b', 'c']).includes('3 utilisateurs'));
 assert.ok(t.appDetailUsersBadgeHtml(['a']).includes('1 utilisateur'), 'singulier');

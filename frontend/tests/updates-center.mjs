@@ -32,7 +32,7 @@ const modulePath = join(
     + `
 ;globalThis.__updatesCenterTest = { rollbackConfirmText, mapRollbackStatus,
     jobKindLabel, appUpdateRows, historyRows, jobVerdictMessage,
-    mapJobView, pollShouldRun, stepTimings };`
+    mapJobView, pollShouldRun, stepTimings, semverGt, checkStale };`
 );
 const t = globalThis.__updatesCenterTest;
 for (const [name, fn] of Object.entries(t)) {
@@ -375,6 +375,156 @@ assert.deepEqual(
 assert.equal(t.mapJobView({ id: 'x', state: 'running' }).timings, null);
 assert.deepEqual(t.mapJobView({ id: 'x', state: 'running', timings: [] }).timings, null);
 
+// ===== semverGt : comparaison semver PURE (jamais de levée) =====
+//
+// true si a > b, false si a <= b, null si incomparable (composant non
+// numérique — pré-release, suffixe, vide — ou valeur non string). Les
+// composants manquants sont padés à 0 (« 2 » vaut « 2.0.0 »).
+
+assert.equal(t.semverGt('1.1.0', '1.0.0'), true, 'major supérieur');
+assert.equal(t.semverGt('1.2.0', '1.1.9'), true, 'minor supérieur');
+assert.equal(t.semverGt('1.0.1', '1.0.0'), true, 'patch supérieur');
+assert.equal(t.semverGt('1.0.0', '1.0.0'), false, 'égale');
+assert.equal(t.semverGt('0.9.0', '1.0.0'), false, 'inférieure');
+assert.equal(t.semverGt('1.0', '1.0.0'), false, 'pad 0 : « 1.0 » vaut « 1.0.0 »');
+assert.equal(t.semverGt('2', '1.9.9'), true, 'pad 0 : « 2 » vaut « 2.0.0 »');
+assert.equal(t.semverGt('1.0.0-rc.1', '1.0.0'), null,
+    'pré-release : composant non numérique → incomparable (null)');
+assert.equal(t.semverGt('abc', '1.0.0'), null);
+assert.equal(t.semverGt(null, '1.0.0'), null);
+assert.equal(t.semverGt('1.0.0', undefined), null);
+assert.equal(t.semverGt('1.0.0', '1.0.0-extra'), null);
+
+// ===== checkStale : un check périmé est ignoré (miroir fait foi) =====
+//
+// Un check porte fetched_at (horodatage du check backend) ; si un job
+// RÉUSSI du sujet a été mis à jour APRÈS ce check, la version courante
+// a changé depuis : le check est périmé, l'UI ne doit rien en déduire.
+
+const STALE_AT = '2026-12-09T10:00:00+00:00';
+const staleProbe = { update_available: true, latest_version: '1.1.0',
+                     source: 'tag', fetched_at: STALE_AT };
+
+assert.equal(t.checkStale(staleProbe, []), false,
+    'aucun job : le check n\'est pas périmé');
+assert.equal(t.checkStale(staleProbe,
+    [{ state: 'succeeded', terminal: true, updated_at: '2026-12-09T09:00:00' }]),
+    false, 'job réussi ANTÉRIEUR au check : pas périmé');
+assert.equal(t.checkStale(staleProbe,
+    [{ state: 'succeeded', terminal: true, updated_at: '2026-12-10T08:00:00' }]),
+    true, 'job réussi POSTÉRIEUR au check : périmé');
+assert.equal(t.checkStale(staleProbe,
+    [{ state: 'failed', terminal: true, updated_at: '2026-12-10T08:00:00' }]),
+    false, 'job en échec postérieur : le check reste valable (rien n\'a changé)');
+assert.equal(t.checkStale(staleProbe,
+    [{ state: 'running', terminal: false, updated_at: '2026-12-10T08:00:00' }]),
+    false, 'job actif (non réussi) : pas de péremption');
+assert.equal(t.checkStale(staleProbe,
+    [{ state: 'succeeded', terminal: true }]), false,
+    'job réussi sans updated_at : pas de preuve de péremption');
+assert.equal(t.checkStale({ update_available: true }, []), false,
+    'check sans fetched_at : jamais jugé périmé');
+assert.equal(t.checkStale(null, null), false, 'entrées dégénérées : pas périmé');
+
+// I1 (revue T2+T3) — MÉLANGE AWARE/NAÏF : fetched_at d'un check est
+// TOUJOURS offset-aware (apps_health sérialise « +00:00 » ; checked_at
+// du démon porte l'offset local) tandis que updated_at du MIROIR est
+// NAÏF UTC (le tzinfo est délesté à la sérialisation). Date.parse d'un
+// naïf l'interprète en heure NAVIGATEUR : sans normalisation, le
+// verdict de péremption dépend du fuseau — un check frais jugé périmé
+// (« État inconnu » à tort pendant des heures) ou un check périmé raté
+// (le défaut visé reste possible 1-2 h). Cas du ruling : fetched_at
+// aware « +01:00 » (= 08:30 UTC) + job réussi naïf 10:00 UTC (> 08:30
+// UTC) → le check DOIT être jugé périmé, QUELLE QUE SOIT la TZ de la
+// machine (les DEUX chaînes sont normalisées UTC avant comparaison ;
+// sous TZ=Asia/Kolkata ce cas était RATÉ avant la normalisation).
+assert.equal(t.checkStale(
+    { update_available: true, latest_version: '1.1.0', source: 'tag',
+      fetched_at: '2026-12-10T09:30:00+01:00' },
+    [{ state: 'succeeded', terminal: true,
+       updated_at: '2026-12-10T10:00:00' }]),
+    true, 'aware +01:00 (= 08:30 UTC) + job naïf UTC 10:00 : périmé — verdict indépendant de la TZ');
+
+// ===== Gardes appUpdateRows : jamais de badge/bouton vers une cible ≤ courante =====
+
+// Garde downgrade (source tag/release) : latest 0.9.0 < current 1.0.0 —
+// le check suit aveuglément update_available (défaut C3) : interdit.
+const dgRows = t.appUpdateRows(
+    [fiche({ slug: 'alpha', name: 'Alpha', version: '1.0.0' })],
+    [],
+    { alpha: { update_available: true, latest_version: '0.9.0', source: 'tag',
+               fetched_at: STALE_AT } },
+    {});
+assert.equal(dgRows[0].state.key, 'unknown',
+    'downgrade prouvé (tag ≤ courant) : état inconnu, jamais le badge');
+assert.notEqual(dgRows[0].state.key, 'update');
+assert.equal(dgRows[0].targetVersion, null,
+    'pas de cible vers une version antérieure');
+assert.equal(dgRows[0].currentVersion, '1.0.0');
+
+// Check périmé : fetched_at 2026-12-09, job réussi du sujet updated_at
+// 2026-12-10 (la fiche a été re-versionnée hors centre) → ignoré.
+const staleRows = t.appUpdateRows(
+    [fiche({ slug: 'alpha', name: 'Alpha', version: '1.0.0' })],
+    [{ id: 'j9', kind: 'app', subject: 'alpha', state: 'succeeded',
+       terminal: true, mode: 'update', updated_at: '2026-12-10T08:00:00',
+       verdict: { reason: 'updated', from_version: '1.0.0', to_version: '1.0.0' } }],
+    { alpha: { update_available: true, latest_version: '1.1.0', source: 'tag',
+               fetched_at: STALE_AT } },
+    {});
+assert.equal(staleRows[0].state.key, 'unknown',
+    'check périmé par un job réussi plus récent : état inconnu');
+assert.equal(staleRows[0].targetVersion, null);
+
+// source "engine" fait foi (ruling 2) : le verdict git du moteur prime
+// même si la cible parait inférieure à la version de la fiche qui
+// ment — badge « À mettre à jour » CONSERVÉ, cible rendue.
+const engineRows = t.appUpdateRows(
+    [fiche({ slug: 'alpha', name: 'Alpha', version: '1.0.0' })],
+    [],
+    { alpha: { update_available: true, latest_version: '0.9.0', source: 'engine',
+               fetched_at: STALE_AT } },
+    {});
+assert.equal(engineRows[0].state.key, 'update',
+    'source engine : le verdict git fait foi, badge conservé');
+assert.equal(engineRows[0].state.label, 'À mettre à jour');
+assert.equal(engineRows[0].targetVersion, '0.9.0');
+assert.equal(engineRows[0].updatable, true);
+
+// semverGt incomparable (pré-release côté tags) : PAS de preuve de
+// downgrade → le check n'est pas ignoré (on ne déduit rien de plus).
+const incomparableRows = t.appUpdateRows(
+    [fiche({ slug: 'alpha', name: 'Alpha', version: '1.0.0' })],
+    [],
+    { alpha: { update_available: true, latest_version: '1.1.0-rc.1', source: 'tag',
+               fetched_at: STALE_AT } },
+    {});
+assert.equal(incomparableRows[0].state.key, 'update',
+    'cible incomparable : pas de downgrade PROUVÉ, le check reste');
+
+// « À jour » (update_available false) périmé : ignoré aussi — le miroir
+// fait foi dans les deux sens.
+const staleOkRows = t.appUpdateRows(
+    [fiche({ slug: 'alpha', name: 'Alpha', version: '2.0.0' })],
+    [{ id: 'j9', kind: 'app', subject: 'alpha', state: 'succeeded',
+       terminal: true, mode: 'update', updated_at: '2026-12-10T08:00:00' }],
+    { alpha: { update_available: false, latest_version: '1.0.0', source: 'tag',
+               fetched_at: STALE_AT } },
+    {});
+assert.equal(staleOkRows[0].state.key, 'unknown',
+    '« à jour » périmé : ignoré (le sujet a peut-être changé depuis)');
+
+// Check SANS fetched_at (réponse d'un Hub ancien) : aucune péremption
+// jugeable — le check reste valable, comportement inchangé.
+const noFetchedRows = t.appUpdateRows(
+    [fiche({ slug: 'alpha', name: 'Alpha', version: '1.0.0' })],
+    [],
+    { alpha: { update_available: true, latest_version: '1.1.0', source: 'tag' } },
+    {});
+assert.equal(noFetchedRows[0].state.key, 'update',
+    'sans fetched_at : pas de péremption jugable, check inchangé');
+assert.equal(noFetchedRows[0].targetVersion, '1.1.0');
+
 // ===== loadUpdatesCenter : Promesse sur TOUS les chemins (early return inclus) =====
 //
 // Le rechargement post-verdict (ucFinishWatch) chaîne .then/.catch sur le
@@ -404,4 +554,5 @@ assert.ok(nominal instanceof Promise, 'appel nominal → une Promise');
 
 console.log('updates-center.mjs : tout est vert (rollbackConfirmText exact §13, mapRollbackStatus, '
     + 'jobKindLabel, appUpdateRows, historyRows, jobVerdictMessage, stepTimings §15, '
+    + 'semverGt + checkStale — gardes downgrade/périmé, engine fait foi, '
     + 'loadUpdatesCenter → Promise sur tous les chemins)');

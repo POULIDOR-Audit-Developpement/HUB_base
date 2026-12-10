@@ -671,14 +671,23 @@ async def test_health_item_containers_count_remote_app_none(client, admin_token,
 
 # ─── Tests releases / diff (GitHub API) ────────────────────────────────
 
-async def _create_github_app(session, slug="gh-app"):
-    """Cree une app avec git_repo_url configure."""
+async def _create_github_app(session, slug="gh-app", unmanaged=True):
+    """Cree une app avec git_repo_url configure.
+
+    unmanaged=True par defaut : depuis la consultation du moteur
+    (update-check passe par le passthrough demon pour les apps gerees —
+    ruling 1 : echec moteur = etat inconnu, jamais les tags), le flux
+    GitHub n'est atteint que pour les apps NON eligibles. Ce drapeau est
+    sans effet sur releases/changelog/diff, qui ne lisent que
+    git_repo_url ; les tests du passthrough moteur passent unmanaged=False.
+    """
     from app.models import Application
     app = Application(
         name="GitHub App", slug=slug,
         api_url="http://localhost:9999",
         git_repo_url="https://github.com/test-org/test-repo.git",
         is_active=True, requires_auth=True,
+        is_unmanaged=unmanaged,
     )
     session.add(app)
     await session.commit()
@@ -893,6 +902,232 @@ async def test_update_check_workshop_no_github_call(client, admin_token, async_s
     assert data["is_workshop"] is True
     fetch_mock.assert_not_awaited()   # aucun appel GitHub
     probe_mock.assert_not_awaited()   # reponse immediate (pas de probe)
+
+
+# ─── Tests update-check via le moteur (source "engine", ruling 1) ─────
+
+ENGINE_HOST = "http://test-engine:8778"
+ENGINE_TOKEN = "token-secret-123"
+
+
+def _use_engine(monkeypatch, tmp_path):
+    """Pointe settings vers un moteur fictif + un fichier token (patron
+    test_updates_routes._use_engine)."""
+    from app.config import get_settings
+    token_file = tmp_path / "atelier_token"
+    token_file.write_text(f"{ENGINE_TOKEN}\n")
+    monkeypatch.setattr(get_settings(), "update_service_url", ENGINE_HOST)
+    monkeypatch.setattr(get_settings(), "atelier_service_token_file",
+                        str(token_file))
+
+
+def _engine_entry(**overrides):
+    """Corps 200 du démon (shape _component_status + slug/checked_at —
+    route GET /update/app-status du démon hubctl)."""
+    entry = {
+        "slug": "gh-app", "name": "test-repo", "path": "APPS/test-repo",
+        "version": "1.2.0", "version_target": "1.4.0",
+        "branch": "main", "commits_behind": 3, "dirty": False,
+        "drifted": [], "deployment": False,
+        "update_available": True, "error": None,
+        "checked_at": "2026-12-10T09:00:00+00:00",
+    }
+    entry.update(overrides)
+    return entry
+
+
+async def test_update_check_engine_source(client, admin_token, async_session,
+                                          monkeypatch, tmp_path):
+    """App gérée éligible : la cible vient du moteur (VERSION sur
+    origin/main) via le démon — source "engine", current_version =
+    version locale du dépôt (entry.version, plus fiable que la sonde
+    HTTP), fetched_at = checked_at du moteur. JAMAIS d'appel GitHub."""
+    import respx
+    from unittest.mock import AsyncMock
+    await _create_github_app(async_session, unmanaged=False)
+    _use_engine(monkeypatch, tmp_path)
+
+    fetch_mock = AsyncMock()
+    probe_mock = AsyncMock(return_value="0.9.0-stale-probe")
+    with respx.mock(assert_all_called=True) as mock:
+        route = mock.get(f"{ENGINE_HOST}/update/app-status",
+                         params={"slug": "gh-app"}).respond(
+            200, json=_engine_entry())
+        with patch.object(apps_health, "fetch_github_json", fetch_mock), \
+             patch.object(apps_health, "_quick_probe_version", probe_mock):
+            resp = await client.get(
+                "/api/apps/gh-app/update-check",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["source"] == "engine"
+    assert data["latest_version"] == "1.4.0"     # version_target (origin/main)
+    assert data["current_version"] == "1.2.0"    # VERSION locale du dépôt
+    assert data["update_available"] is True
+    assert data["repo_configured"] is True
+    assert data["fetched_at"] == "2026-12-10T09:00:00+00:00"
+    assert route.call_count == 1                 # passthrough ciblé, 1 seul échange
+    fetch_mock.assert_not_awaited()              # ruling 1 : jamais les tags
+    probe_mock.assert_not_awaited()              # la sonde HTTP n'est pas consultée
+
+
+async def test_update_check_engine_404_marks_unknown(client, admin_token,
+                                                     async_session,
+                                                     monkeypatch, tmp_path):
+    """Moteur 404 (app non clonée sur l'hôte, démon ancien sans la
+    route) : état INCONNU assumé (update_available None, source None) —
+    ruling 1 : jamais de retombée sur les tags GitHub."""
+    import respx
+    from unittest.mock import AsyncMock
+    await _create_github_app(async_session, unmanaged=False)
+    _use_engine(monkeypatch, tmp_path)
+
+    fetch_mock = AsyncMock()
+    probe_mock = AsyncMock(return_value="1.2.0")
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(f"{ENGINE_HOST}/update/app-status",
+                 params={"slug": "gh-app"}).respond(
+            404, json={"error": "not_found"})
+        with patch.object(apps_health, "fetch_github_json", fetch_mock), \
+             patch.object(apps_health, "_quick_probe_version", probe_mock):
+            resp = await client.get(
+                "/api/apps/gh-app/update-check",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+    assert resp.status_code == 200               # jamais de 500 ni de 404 restitué
+    data = resp.json()
+    assert data["update_available"] is None      # indéterminé
+    assert data["source"] is None
+    assert data["latest_version"] is None
+    assert data["current_version"] == "1.2.0"    # sonde de l'app qui tourne
+    assert data["repo_configured"] is True
+    assert data["fetched_at"]                    # horodaté, lisible en clair
+    fetch_mock.assert_not_awaited()              # ruling 1 : PAS de fallback tags
+
+
+async def test_update_check_engine_unreachable_marks_unknown(
+        client, admin_token, async_session, monkeypatch, tmp_path):
+    """Moteur injoignable : état INCONNU (200, update_available None) —
+    PAS de 503 levé, PAS d'appel GitHub (ruling 1)."""
+    import httpx
+    import respx
+    from unittest.mock import AsyncMock
+    await _create_github_app(async_session, unmanaged=False)
+    _use_engine(monkeypatch, tmp_path)
+
+    fetch_mock = AsyncMock()
+    probe_mock = AsyncMock(return_value="1.2.0")
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(f"{ENGINE_HOST}/update/app-status",
+                 params={"slug": "gh-app"}).mock(
+            side_effect=httpx.ConnectError("connexion refusée"))
+        with patch.object(apps_health, "fetch_github_json", fetch_mock), \
+             patch.object(apps_health, "_quick_probe_version", probe_mock):
+            resp = await client.get(
+                "/api/apps/gh-app/update-check",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+    assert resp.status_code == 200               # PAS de 503
+    data = resp.json()
+    assert data["update_available"] is None
+    assert data["source"] is None
+    assert data["latest_version"] is None
+    assert data["current_version"] == "1.2.0"
+    assert data["fetched_at"]
+    fetch_mock.assert_not_awaited()
+
+
+async def test_update_check_engine_repo_error_marks_unknown(
+        client, admin_token, async_session, monkeypatch, tmp_path):
+    """Moteur 200 mais DÉPÔT CASSÉ (error non null : « not initialized »,
+    « fetch failed: … » — refs locales périmées !, « origin/main
+    introuvable ») : _component_status rend update_available=False avec
+    error non null — ce False n'est PAS un verdict, c'est un non-verdict
+    sur un état git illisible. Le Hub doit répondre état INCONNU
+    (update_available None, source None), JAMAIS un « à jour » inventé
+    (ruling 1). Le cas honnête « deployment » a error=None : non affecté
+    (couvert par test_update_check_engine_source)."""
+    import respx
+    from unittest.mock import AsyncMock
+    await _create_github_app(async_session, unmanaged=False)
+    _use_engine(monkeypatch, tmp_path)
+
+    fetch_mock = AsyncMock()
+    probe_mock = AsyncMock(return_value="1.2.0")
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(f"{ENGINE_HOST}/update/app-status",
+                 params={"slug": "gh-app"}).respond(
+            200, json=_engine_entry(
+                update_available=False,
+                error="fetch failed: Could not resolve host: git.example.tld"))
+        with patch.object(apps_health, "fetch_github_json", fetch_mock), \
+             patch.object(apps_health, "_quick_probe_version", probe_mock):
+            resp = await client.get(
+                "/api/apps/gh-app/update-check",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["update_available"] is None      # un dépôt cassé n'est pas « à jour »
+    assert data["source"] is None                # pas de verdict source engine
+    assert data["latest_version"] is None
+    assert data["current_version"] == "1.2.0"    # sonde de l'app qui tourne (si possible)
+    assert data["repo_configured"] is True
+    assert data["fetched_at"]                    # horodaté, lisible en clair
+    fetch_mock.assert_not_awaited()              # ruling 1 : PAS de fallback tags
+
+
+async def test_update_check_unmanaged_still_github(client, admin_token,
+                                                   async_session,
+                                                   monkeypatch, tmp_path):
+    """App NON éligible (unmanaged) : flux GitHub INCHANGÉ bit-à-bit
+    (source "tag") — le passthrough moteur n'est pas tenté."""
+    import respx
+    from unittest.mock import AsyncMock
+    from app.models import Application
+    app = Application(
+        name="Unmanaged App", slug="unm-app",
+        api_url="http://localhost:9997",
+        git_repo_url="https://github.com/test-org/test-repo.git",
+        is_active=True, requires_auth=True,
+        is_unmanaged=True,
+    )
+    async_session.add(app)
+    await async_session.commit()
+    _use_engine(monkeypatch, tmp_path)
+
+    mock_tags = [{"name": "v1.4.0"}, {"name": "v1.2.0"}]
+
+    async def fake_fetch(url, db=None):
+        if url.endswith("/releases/latest"):
+            return None, 404
+        if "/tags?" in url:
+            return mock_tags, 200
+        return None, 0
+
+    with respx.mock(assert_all_called=False) as mock:
+        engine_route = mock.get(f"{ENGINE_HOST}/update/app-status").respond(200)
+        with patch.object(apps_health, "fetch_github_json",
+                          AsyncMock(side_effect=fake_fetch)), \
+             patch.object(apps_health, "_quick_probe_version",
+                          AsyncMock(return_value="1.2.0")):
+            resp = await client.get(
+                "/api/apps/unm-app/update-check",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+    data = resp.json()
+    assert data["source"] == "tag"               # flux GitHub inchangé
+    assert data["latest_version"] == "1.4.0"
+    assert data["update_available"] is True
+    assert data["repo_configured"] is True
+    assert data["fetched_at"]                    # horodaté sur toutes les réponses
+    assert engine_route.call_count == 0          # pas de passthrough moteur
 
 
 # ─── Tests helper latest_semver_tag (pur, sans I/O) ────────────────────

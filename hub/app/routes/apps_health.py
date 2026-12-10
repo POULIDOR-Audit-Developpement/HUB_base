@@ -8,6 +8,7 @@ import time
 import logging
 import re
 import anyio
+from datetime import datetime, timezone
 from typing import Optional, List
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -27,6 +28,8 @@ from app.health_checker import (
     get_container_states_batch, find_containers_for_app, count_containers_batch,
 )
 from app.workshop_service import get_workshop_state, _app_dir, _git_state
+from app.update_engine import EngineError, EngineUnreachable
+from app.routes.updates import _engine_for_request
 
 logger = logging.getLogger(__name__)
 
@@ -113,18 +116,28 @@ class AppLogsResponse(BaseModel):
 
 
 class UpdateCheckResponse(BaseModel):
-    update_available: bool
+    # None = indéterminé : échec du passthrough moteur (ruling 1 — état
+    # inconnu assumé, jamais une retombée tags qui dirait ce que
+    # origin/main appliquera) ; le front affiche « état inconnu ».
+    update_available: Optional[bool] = None
     current_version: Optional[str] = None
     latest_version: Optional[str] = None
     release_url: Optional[str] = None
     published_at: Optional[str] = None
     repo_configured: bool = False
-    # Provenance de latest_version : "release" (releases/latest), "tag"
-    # (retombée sur le dernier tag semver du repo) ou None (aucun des deux).
+    # Provenance de latest_version : "engine" (cible origin/main via le
+    # démon hubctl), "release" (releases/latest), "tag"
+    # (retombée sur le dernier tag semver du repo) ou None (aucun des
+    # deux / échec du passthrough moteur).
     source: Optional[str] = None
     # Instance atelier : pas une candidate MAJ (elle suit la branche du
     # parent via updateWorkshop) — réponse immédiate, aucun appel GitHub.
     is_workshop: bool = False
+    # Horodatage iso UTC du check (rempli sur TOUTES les réponses) : le
+    # front juge la péremption d'un check en cache contre le dernier job
+    # réussi du sujet (miroir) et ignore un check fabriqué avant cette
+    # mise à jour.
+    fetched_at: Optional[str] = None
 
 
 class ChangelogResponse(BaseModel):
@@ -672,6 +685,22 @@ def latest_semver_tag(tag_names: List[str]) -> Optional[str]:
     return max(candidates, key=lambda pair: pair[0])[1]
 
 
+def _engine_eligible(app: Application) -> bool:
+    """L'app est-elle éligible au passthrough moteur ? Même critère que la
+    route install (updates.py — refus no_repo_url / workshop_app /
+    remote_app / unmanaged) : git_repo_url présent, ni atelier, ni non
+    gérée, ni distante. Le sweep front du centre (updates-center.js)
+    applique ce même socle EN PLUS des filtres is_active /
+    approval_status — le backend, lui, ne les exige pas (un check de
+    l'admin sur une app inactive reste légitime). Les apps hors critère
+    gardent le flux GitHub inchangé.
+    """
+    return bool(app.git_repo_url) \
+        and not bool(app.is_workshop) \
+        and not bool(app.is_unmanaged) \
+        and not bool(getattr(app, "is_remote", False))
+
+
 @router.get("/{slug}/update-check", response_model=UpdateCheckResponse)
 async def check_update(
     slug: str,
@@ -679,6 +708,11 @@ async def check_update(
     db: AsyncSession = Depends(get_db),
 ):
     app = await _get_app_or_404(db, slug)
+
+    # Horodatage iso UTC du check, rempli sur TOUTES les réponses : le
+    # front juge la péremption d'un check en cache contre le dernier job
+    # réussi du sujet (miroir).
+    fetched_at = datetime.now(timezone.utc).isoformat()
 
     # Atelier : pas une candidate MAJ (elle suit la branche du parent via
     # updateWorkshop, pas les versions GitHub) -> reponse immediate, aucun
@@ -688,11 +722,75 @@ async def check_update(
             update_available=False,
             repo_configured=False,
             is_workshop=True,
+            fetched_at=fetched_at,
+        )
+
+    # App gérée : la cible est ce que le moteur applique RÉELLEMENT
+    # (VERSION sur origin/main), consulté via le démon hubctl
+    # (GET /update/app-status). TOUT échec du passthrough — 404 app non
+    # clonée sur l'hôte, 400, démon ancien sans la route, moteur
+    # injoignable, jeton atelier absent — reste un état INCONNU assumé :
+    # JAMAIS de retombée sur les tags GitHub (ruling 1 — les tags ne
+    # disent pas ce qu'origin/main appliquera, et un badge fabriqué d'un
+    # check périmé affiche un downgrade). Le flux GitHub reste réservé
+    # aux apps NON éligibles moteur (unmanaged/remote/sans git_repo_url).
+    if _engine_eligible(app):
+        try:
+            engine = _engine_for_request()
+            entry = await engine._view("/update/app-status",
+                                       params={"slug": slug})
+        except (EngineError, EngineUnreachable, HTTPException) as e:
+            logger.info(f"update-check {slug} : moteur indisponible "
+                        f"({type(e).__name__}) — état inconnu, pas de "
+                        f"retombée tags")
+            return UpdateCheckResponse(
+                update_available=None,
+                current_version=await _quick_probe_version(app),
+                latest_version=None,
+                source=None,
+                fetched_at=fetched_at,
+                repo_configured=True,
+            )
+        engine_update = entry.get("update_available")
+        # Dépôt CASSÉ côté moteur (« not initialized », « fetch failed:
+        # … » — refs locales potentiellement PÉRIMÉES, « origin/main
+        # introuvable ») : _component_status rend update_available=False
+        # avec error NON NULL. Ce False n'est PAS un verdict — le moteur
+        # n'a pas pu lire un état git fiable ; le traiter comme « à jour »
+        # inventerait une réponse (ruling 1) sur des refs peut-être
+        # obsolètes. État INCONNU assumé. Le cas honnête « deployment »
+        # (HEAD détaché sur le gitlink, réponse fiable) a error=None et
+        # n'entre jamais ici.
+        if entry.get("error"):
+            logger.info(f"update-check {slug} : moteur OK mais dépôt en "
+                        f"erreur ({entry.get('error')!r}) — état inconnu, "
+                        f"jamais un « à jour »")
+            return UpdateCheckResponse(
+                update_available=None,
+                current_version=await _quick_probe_version(app),
+                latest_version=None,
+                source=None,
+                fetched_at=entry.get("checked_at") or fetched_at,
+                repo_configured=True,
+            )
+        return UpdateCheckResponse(
+            # Booléen hors contrat (moteur fantaisiste) → None : on ne
+            # déduit jamais un verdict d'un corps inattendu.
+            update_available=(engine_update
+                              if isinstance(engine_update, bool) else None),
+            # VERSION locale du dépôt (plus fiable que la sonde HTTP de
+            # l'app qui tourne — la fiche peut mentir, git non).
+            current_version=entry.get("version"),
+            latest_version=entry.get("version_target"),
+            source="engine",
+            fetched_at=entry.get("checked_at") or fetched_at,
+            repo_configured=True,
         )
 
     parsed = parse_github_url(app.git_repo_url)
     if not parsed:
-        return UpdateCheckResponse(update_available=False, repo_configured=False)
+        return UpdateCheckResponse(update_available=False, repo_configured=False,
+                                   fetched_at=fetched_at)
 
     owner, repo = parsed
 
@@ -738,6 +836,7 @@ async def check_update(
         published_at=published_at,
         repo_configured=True,
         source=source,
+        fetched_at=fetched_at,
     )
 
 
