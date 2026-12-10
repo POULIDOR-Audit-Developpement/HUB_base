@@ -67,6 +67,7 @@ masquer la réponse du moteur derrière une panne d'audit.
 import httpx
 import json
 import logging
+from typing import Awaitable, Callable
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -85,6 +86,7 @@ from app.port_allocator import allocate_ports_for_app
 from app.routes.atelier import _read_atelier_token
 from app.routes.audit import log_action
 from app.schemas import RollbackStatusView, UpdateJobView
+from app.update_cache import TTLCache
 from app.update_engine import EngineClient, EngineError, EngineUnreachable, \
     _header_safe, get_engine
 from app.update_identity import IdentityError, adoption_scan, identity_request, \
@@ -752,6 +754,31 @@ async def submit_hub_update(
         "hub dry_run=False job {job_id}", kind="hub")
 
 
+# Cache mémoire du statut du parc (TTL 300 s, patron tags.py) : ouvrir
+# le centre paie le cycle fetch du moteur UNE fois par TTL au lieu d'à
+# chaque page (spec 2026-12-10). La fraîcheur voyage par le header
+# ``X-Updates-Cache: hit|miss|refresh`` — le corps reste le passthrough
+# strict du moteur. ``?refresh=1`` purge puis refetch (forwardé au
+# démon) ; les erreurs moteur ne sont JAMAIS stockées (une factory qui
+# lève ne remplit pas le TTLCache) : 503/502 restent verbalisés en
+# direct.
+_STATUS_CACHE = TTLCache(300)
+
+
+def _status_factory(refresh: bool) -> Callable[[], Awaitable[dict]]:
+    """Le flux moteur actuel, inchangé, encapsulé pour le TTLCache :
+    client construit par appel (jeton lu ici), ``?refresh=1`` forwardé
+    au démon tel quel — le cache Hub n'altère JAMAIS les params moteur.
+    Lève EngineUnreachable/EngineError : rien n'est stocké, la route
+    verbalise comme avant."""
+    async def _fetch() -> dict:
+        engine = _engine_for_request()
+        return await engine._view(
+            "/update/status", params={"refresh": "1"} if refresh else None)
+
+    return _fetch
+
+
 @router.get("/status")
 async def update_park_status(
     refresh: bool = False,
@@ -763,26 +790,36 @@ async def update_park_status(
     navbar « mise à jour disponible ». Seule route de statut du parc
     depuis le retrait de l'interface legacy (livraison 4).
 
-    ?refresh=1 est forwardé tel quel : le moteur ignore son cache TTL et
-    refait le cycle fetch. STRICT — pas de repli ``{"service":
-    "unreachable"}`` de l'ancienne route : les 503 (jeton absent, jeton
-    inutilisable, moteur injoignable) sont verbalisés, le centre dégrade
-    l'affichage mais ne présente jamais un état inventé comme un état du
-    parc ; un code hors contrat reste un 502 verbalisable.
+    Cache Hub TTL 300 s (spec 2026-12-10) : hit → réponse cachée (header
+    ``hit``, corps identique) ; miss/expiration → fetch moteur puis
+    stockage (header ``miss``) ; ``?refresh=1`` → purge du cache Hub ET
+    fetch — le param reste forwardé tel quel au moteur, qui ignore son
+    propre cache TTL (header ``refresh``). STRICT — pas de repli
+    ``{"service": "unreachable"}`` de l'ancienne route : les 503 (jeton
+    absent, jeton inutilisable, moteur injoignable) sont verbalisés EN
+    DIRECT et jamais servis du cache, le centre dégrade l'affichage mais
+    ne présente jamais un état inventé comme un état du parc ; un code
+    hors contrat reste un 502 verbalisable (restitué sans header, hors
+    cache).
     """
-    engine = _engine_for_request()
+    if refresh:
+        _STATUS_CACHE.invalidate("park")
+        header = "refresh"
+    else:
+        found, cached = _STATUS_CACHE.get("park")
+        if found:
+            return JSONResponse(content=cached,
+                                headers={"X-Updates-Cache": "hit"})
+        header = "miss"
     try:
-        # Lecture primitive du client (_view) : /update/status n'était
-        # pas au contrat figé de la tâche 2, pas de méthode publique
-        # dédiée — même transport (jeton, timeout, EngineError) que les
-        # autres lectures, une seule mécanique d'échange.
-        view = await engine._view(
-            "/update/status", params={"refresh": "1"} if refresh else None)
+        payload = await _STATUS_CACHE.get_or_set(
+            "park", _status_factory(refresh))
     except EngineUnreachable as e:
         raise _unreachable_503(e)
     except EngineError as e:
         return _engine_fault(e)
-    return _passthrough(200, view)
+    return JSONResponse(content=payload,
+                        headers={"X-Updates-Cache": header})
 
 
 # ── Installation d'une app du catalogue ─────────────────────────────────────

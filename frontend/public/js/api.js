@@ -1304,10 +1304,13 @@ class HubAPI {
     /**
      * Verifie si une mise a jour est disponible (GitHub)
      * @param {string} slug
+     * @param {boolean} [refresh] passe ?refresh=1 : bypass/purge du
+     *  cache TTL Hub par app (consommé par le Hub, jamais forwardé au
+     *  moteur).
      * @returns {Promise<{update_available, current_version, latest_version, release_url, published_at, repo_configured}>}
      */
-    async checkUpdate(slug) {
-        return this.request(`/apps/${encodeURIComponent(slug)}/update-check`);
+    async checkUpdate(slug, refresh) {
+        return this.request(`/apps/${encodeURIComponent(slug)}/update-check${refresh ? '?refresh=1' : ''}`);
     }
 
     /**
