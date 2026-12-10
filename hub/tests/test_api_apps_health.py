@@ -1041,6 +1041,47 @@ async def test_update_check_engine_unreachable_marks_unknown(
     fetch_mock.assert_not_awaited()
 
 
+async def test_update_check_engine_repo_error_marks_unknown(
+        client, admin_token, async_session, monkeypatch, tmp_path):
+    """Moteur 200 mais DÉPÔT CASSÉ (error non null : « not initialized »,
+    « fetch failed: … » — refs locales périmées !, « origin/main
+    introuvable ») : _component_status rend update_available=False avec
+    error non null — ce False n'est PAS un verdict, c'est un non-verdict
+    sur un état git illisible. Le Hub doit répondre état INCONNU
+    (update_available None, source None), JAMAIS un « à jour » inventé
+    (ruling 1). Le cas honnête « deployment » a error=None : non affecté
+    (couvert par test_update_check_engine_source)."""
+    import respx
+    from unittest.mock import AsyncMock
+    await _create_github_app(async_session, unmanaged=False)
+    _use_engine(monkeypatch, tmp_path)
+
+    fetch_mock = AsyncMock()
+    probe_mock = AsyncMock(return_value="1.2.0")
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(f"{ENGINE_HOST}/update/app-status",
+                 params={"slug": "gh-app"}).respond(
+            200, json=_engine_entry(
+                update_available=False,
+                error="fetch failed: Could not resolve host: git.example.tld"))
+        with patch.object(apps_health, "fetch_github_json", fetch_mock), \
+             patch.object(apps_health, "_quick_probe_version", probe_mock):
+            resp = await client.get(
+                "/api/apps/gh-app/update-check",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["update_available"] is None      # un dépôt cassé n'est pas « à jour »
+    assert data["source"] is None                # pas de verdict source engine
+    assert data["latest_version"] is None
+    assert data["current_version"] == "1.2.0"    # sonde de l'app qui tourne (si possible)
+    assert data["repo_configured"] is True
+    assert data["fetched_at"]                    # horodaté, lisible en clair
+    fetch_mock.assert_not_awaited()              # ruling 1 : PAS de fallback tags
+
+
 async def test_update_check_unmanaged_still_github(client, admin_token,
                                                    async_session,
                                                    monkeypatch, tmp_path):

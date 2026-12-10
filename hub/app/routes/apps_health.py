@@ -686,10 +686,14 @@ def latest_semver_tag(tag_names: List[str]) -> Optional[str]:
 
 
 def _engine_eligible(app: Application) -> bool:
-    """L'app est-elle éligible au passthrough moteur ? Même critère que le
-    sweep front du centre (updates-center.js L791-796) et la route
-    install : git_repo_url présent, ni atelier, ni non gérée, ni distante.
-    Les apps hors critère gardent le flux GitHub inchangé.
+    """L'app est-elle éligible au passthrough moteur ? Même critère que la
+    route install (updates.py — refus no_repo_url / workshop_app /
+    remote_app / unmanaged) : git_repo_url présent, ni atelier, ni non
+    gérée, ni distante. Le sweep front du centre (updates-center.js)
+    applique ce même socle EN PLUS des filtres is_active /
+    approval_status — le backend, lui, ne les exige pas (un check de
+    l'admin sur une app inactive reste légitime). Les apps hors critère
+    gardent le flux GitHub inchangé.
     """
     return bool(app.git_repo_url) \
         and not bool(app.is_workshop) \
@@ -748,6 +752,27 @@ async def check_update(
                 repo_configured=True,
             )
         engine_update = entry.get("update_available")
+        # Dépôt CASSÉ côté moteur (« not initialized », « fetch failed:
+        # … » — refs locales potentiellement PÉRIMÉES, « origin/main
+        # introuvable ») : _component_status rend update_available=False
+        # avec error NON NULL. Ce False n'est PAS un verdict — le moteur
+        # n'a pas pu lire un état git fiable ; le traiter comme « à jour »
+        # inventerait une réponse (ruling 1) sur des refs peut-être
+        # obsolètes. État INCONNU assumé. Le cas honnête « deployment »
+        # (HEAD détaché sur le gitlink, réponse fiable) a error=None et
+        # n'entre jamais ici.
+        if entry.get("error"):
+            logger.info(f"update-check {slug} : moteur OK mais dépôt en "
+                        f"erreur ({entry.get('error')!r}) — état inconnu, "
+                        f"jamais un « à jour »")
+            return UpdateCheckResponse(
+                update_available=None,
+                current_version=await _quick_probe_version(app),
+                latest_version=None,
+                source=None,
+                fetched_at=entry.get("checked_at") or fetched_at,
+                repo_configured=True,
+            )
         return UpdateCheckResponse(
             # Booléen hors contrat (moteur fantaisiste) → None : on ne
             # déduit jamais un verdict d'un corps inattendu.
