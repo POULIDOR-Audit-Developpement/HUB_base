@@ -634,6 +634,11 @@ body {
     color: var(--hub-warn-fg);
 }
 
+.hub-status-badge.err {
+    background: #f9e3e5;
+    color: var(--hub-err-fg);
+}
+
 /* ─── Cockpit système (colonne gauche, cockpit.js) ───
  * Métriques hôte via /api/admin/system/stats (proxy hubctl), polling 10 s.
  * Maquette cockpit-v3 validée. Redessin SVG sec à chaque tick — aucune
@@ -866,6 +871,194 @@ body {
  * plus de mécanique tab-pane Bootstrap sur la page Administration. */
 .admin-tool-pane {
     /* pas de style propre : simple marqueur sémantique */
+}
+
+/* ─── Centre de mises à jour (uc-*) ───
+ * Panneau « Mises à jour » (updates-center.js) : liste apps à scroll confiné,
+ * rangées cockpit, étapes de suivi, modales rollback/journal.
+ * États purement statiques, zéro effet mouvant — charte perf du parc.
+ */
+
+.uc-scroll {
+    max-height: 440px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: #c3ccd6 transparent;
+}
+
+.uc-scroll::-webkit-scrollbar {
+    width: 8px;
+}
+
+.uc-scroll::-webkit-scrollbar-thumb {
+    background: #c3ccd6;
+    border-radius: 999px;
+}
+
+.uc-scroll::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.uc-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border-radius: 8px;
+    padding: 5px 12px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    border: 1px solid transparent;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.uc-btn.primary {
+    background: var(--hub-accent);
+    color: #fff;
+}
+
+.uc-btn.ghost {
+    background: #fff;
+    color: #444d55;
+    border-color: #d6dbe1;
+}
+
+.uc-btn.warn {
+    background: #fff;
+    color: var(--hub-warn-fg);
+    border-color: #ecd3ac;
+}
+
+.uc-btn.sm {
+    padding: 3px 9px;
+    font-size: 0.68rem;
+    border-radius: 7px;
+}
+
+.uc-btn.sm.icon {
+    padding: 3px 6px;
+}
+
+.uc-btn .hub-icon {
+    width: 0.8rem;
+    height: 0.8rem;
+}
+
+.uc-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 12px 16px;
+}
+
+.uc-actions.bordered {
+    border-top: 1px solid var(--hub-row-border);
+    padding-top: 10px;
+}
+
+/* Pied de modale : actions alignées à droite (convention modales cockpit). */
+.uc-modalfoot {
+    justify-content: flex-end;
+}
+
+.uc-steps {
+    padding: 8px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.uc-step {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.72rem;
+}
+
+.uc-step.ok {
+    color: var(--hub-ok-fg);
+}
+
+.uc-step.warn {
+    color: var(--hub-warn-fg);
+}
+
+.uc-step.muted {
+    color: var(--hub-muted-fg);
+}
+
+.uc-step .hub-icon {
+    flex: none;
+    width: 0.85rem;
+    height: 0.85rem;
+}
+
+.uc-dur {
+    margin-left: auto;
+    font-size: 0.66rem;
+    color: var(--hub-muted-fg);
+    font-family: ui-monospace, monospace;
+}
+
+.uc-dur.run {
+    color: var(--hub-warn-fg);
+    font-weight: 700;
+}
+
+.uc-meta {
+    font-size: 0.66rem;
+    color: var(--hub-muted-fg);
+}
+
+.uc-modal .modal-content {
+    border: none;
+    border-radius: 0.5rem;
+    box-shadow: 0 0.125rem 0.25rem rgba(0, 0, 0, 0.075);
+}
+
+.uc-log {
+    margin: 12px 16px;
+    background: var(--hub-muted-bg);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.66rem;
+    color: #4a5560;
+    white-space: pre;
+    line-height: 1.55;
+    overflow-x: auto;
+}
+
+.uc-empty {
+    padding: 30px 16px;
+    text-align: center;
+    color: var(--hub-muted-fg);
+}
+
+.uc-empty .hub-icon {
+    width: 1.6rem;
+    height: 1.6rem;
+    color: #99a3ab;
+}
+
+@media (max-width: 480px) {
+    .uc-row {
+        flex-wrap: wrap;
+    }
+
+    .uc-row .hub-chevron {
+        display: none;
+    }
+
+    .uc-row .hub-status-badge {
+        margin-left: auto;
+    }
+
+    .uc-row .uc-btn {
+        margin-left: 36px;
+    }
 }
 
 /* Neutral badges */

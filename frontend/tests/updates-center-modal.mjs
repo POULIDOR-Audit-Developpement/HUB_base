@@ -126,6 +126,11 @@ globalThis.bootstrap = {
 globalThis.escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 globalThis.escapeAttr = globalThis.escapeHtml;
+// Stub minimal de hubIcon (admin-hub.js — sprite lucide vendored) : le
+// shell cockpit des modales (uc-modal) l'appelle à la construction ; le
+// harnais n'a ni DOM réel ni admin-hub, seule la shape du SVG compte.
+globalThis.hubIcon = (name, extraClass) => '<svg class="hub-icon'
+    + (extraClass ? ' ' + extraClass : '') + '" data-icon="' + name + '"></svg>';
 globalThis.parseUTCDate = (iso) => {
     if (iso === null || iso === undefined || iso === '') return null;
     const d = new Date(iso);

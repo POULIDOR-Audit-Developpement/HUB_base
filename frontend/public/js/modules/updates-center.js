@@ -158,6 +158,72 @@ function ucBadgeHtml(badge) {
         + escapeHtml(badge.label) + '</span>';
 }
 
+// ===== Présentation cockpit (uc-*) =====
+//
+// Traduction des clés d'état du modèle pur en teintes de pilule cockpit
+// (hub-status-badge ok/warn/err ; muted par défaut). Le modèle reste la
+// source des labels {key,label,cls} — le cls Bootstrap n'est plus consommé
+// par le rendu, les labels si.
+
+/** Clé d'état d'app (appRowState) → teinte de pilule cockpit. */
+function ucPillClass(stateKey) {
+    switch (stateKey) {
+        case 'host': return 'warn';
+        case 'update': return 'warn';
+        case 'ok': return 'ok';
+        default: return 'muted'; // running, workshop, unmanaged, remote, unknown
+    }
+}
+
+/** État de job (moteur) → teinte de pilule cockpit ; inconnu → muted. */
+function ucJobPillClass(jobState) {
+    switch (jobState) {
+        case 'succeeded': return 'ok';
+        case 'failed':
+        case 'rolled_back':
+        case 'rollback_failed': return 'err';
+        case 'awaiting_approval':
+        case 'blocked_host_step':
+        case 'rolling_back':
+        case 'interrupted': return 'warn';
+        default: return 'muted'; // running, preparing, queued, cancelled, inconnu
+    }
+}
+
+/** Pilule cockpit : clé d'état + label du modèle → HTML échappé. */
+function ucPillHtml(stateKey, label) {
+    return '<span class="hub-status-badge ' + ucPillClass(stateKey) + '">'
+        + escapeHtml(label) + '</span>';
+}
+
+/** Ligne de versions « vX → vY » — texte simple échappé (hub-desc) ;
+ * cible absente → version seule, courante absente → « v? » (l'UI n'invente pas). */
+function ucVerLine(current, target) {
+    const cur = (current === null || current === undefined || current === '')
+        ? '?' : String(current);
+    let line = 'v' + escapeHtml(cur);
+    if (target !== null && target !== undefined && target !== '') {
+        line += ' → v' + escapeHtml(String(target));
+    }
+    return line;
+}
+
+/** Compteurs de la carte Apps (langage cockpit) : updatable = lignes
+ * « à mettre à jour », managed = gérées (updatable, à jour ou étape hôte),
+ * side = atelier / non gérée / distante / inconnu. */
+function ucAppCounters(rows) {
+    const list = Array.isArray(rows) ? rows : [];
+    const total = list.length;
+    const updatable = list.filter(function (r) {
+        return r && r.state && r.state.key === 'update';
+    }).length;
+    const managed = list.filter(function (r) {
+        return r && (r.updatable
+            || (r.state && (r.state.key === 'ok' || r.state.key === 'host')));
+    }).length;
+    return { updatable: updatable, total: total, managed: managed, side: total - managed };
+}
+
 /** Le hub est-il « à mettre à jour » (méta OU un composant du socle) ? */
 function updatesAvailableAnywhere(data) {
     if (!data || typeof data !== 'object') return false;
@@ -180,48 +246,45 @@ function renderCenterHub() {
     if (!box) return;
     const hubActive = ucActiveJob('hub');
 
-    // Moteur injoignable (503 verbalisé) : carte en erreur SOBRE — boutons
-    // absents (pas grisés « cliquables pour rien »), liste et historique
-    // (miroir) inchangés. Jamais d'état inventé.
+    // Moteur injoignable (503 verbalisé) : encart cockpit SOBRE — aucun
+    // bouton (pas de « cliquable pour rien »), liste et historique (miroir)
+    // inchangés. Jamais d'état inventé.
     if (!ucStatus) {
-        box.innerHTML = '<div class="card border-0 shadow-sm mb-3"><div class="card-body py-3">'
-            + '<div class="alert alert-warning mb-2"><strong>'
-            + '<i class="bi bi-plug me-1"></i>Statut du parc indisponible.</strong> '
+        box.innerHTML = '<div class="card border-0 shadow-sm hub-card">'
+            + '<div class="cockpit-unreachable">'
+            + '<div class="cockpit-unreachable-title">' + hubIcon('server')
+            + 'Statut du parc indisponible</div>'
+            + '<div class="cockpit-unreachable-hint">'
             + escapeHtml(ucStatusError || 'erreur inconnue')
-            + '</div>'
-            + '<div class="text-muted small">La liste des applications et l\'historique '
-            + '(miroir du Hub) restent disponibles. Nouvel essai via « Vérifier maintenant ».</div>'
+            + ' — vérifier le démon hubctl-update. La liste des applications '
+            + 'et l\'historique (miroir du Hub) restent disponibles.</div>'
             + '</div></div>';
         return;
     }
 
     const meta = ucStatus.meta || {};
-    const components = ucStatus.components || {};
-    const available = !!meta.update_available;
-    const anyAvailable = available || updatesAvailableAnywhere(ucStatus);
+    const anyAvailable = updatesAvailableAnywhere(ucStatus);
     const rb = ucRollback.hub || null;
     const hubRollback = mapRollbackStatus(rb);
 
-    const badges = [];
-    if (meta.deployment && typeof meta.commits_behind === 'number' && meta.commits_behind > 0) {
-        badges.push('<span class="badge bg-info text-dark">'
-            + escapeHtml(String(meta.commits_behind))
-            + ' commit(s) d\'avance — en attente de release du méta</span>');
-    } else if (available) {
-        badges.push('<span class="badge bg-warning text-dark">'
-            + escapeHtml(String(meta.version || '?')) + ' → '
-            + escapeHtml(String(meta.version_target || '?')) + '</span>');
-    } else {
-        badges.push('<span class="badge bg-success">à jour</span>');
+    // Pilule d'en-tête — priorité drifted > error > dirty > host > update > ok.
+    function headPill(cls, label) {
+        return '<span class="hub-status-badge ' + cls + ' ms-auto">'
+            + escapeHtml(label) + '</span>';
     }
-    if (meta.dirty) badges.push('<span class="badge bg-warning text-dark">arbre sale</span>');
+    let headPillHtml;
     if (Array.isArray(meta.drifted) && meta.drifted.length) {
-        badges.push('<span class="badge bg-danger">divergé</span>');
-    }
-    if (meta.error) badges.push('<span class="badge bg-danger">erreur</span>');
-    if (hubActive && hubActive.state === 'blocked_host_step') {
-        badges.push('<span class="badge bg-warning text-dark">'
-            + '<i class="bi bi-terminal me-1"></i>Étape hôte requise</span>');
+        headPillHtml = headPill('err', 'Divergé');
+    } else if (meta.error) {
+        headPillHtml = headPill('err', 'Erreur');
+    } else if (meta.dirty) {
+        headPillHtml = headPill('warn', 'Arbre sale');
+    } else if (hubActive && hubActive.state === 'blocked_host_step') {
+        headPillHtml = headPill('warn', 'Étape hôte requise');
+    } else if (anyAvailable) {
+        headPillHtml = headPill('warn', 'Mise à jour dispo');
+    } else {
+        headPillHtml = headPill('ok', 'À jour');
     }
 
     // Remèdes textuels (pattern legacy : arbre sale, fetch en échec).
@@ -233,6 +296,90 @@ function renderCenterHub() {
         remedies.push(String(meta.error) + ' — vérifier l\'accès réseau/git du serveur');
     }
 
+    // Lignes d'alerte (≤ 1 git + 1 hôte + 3 apps + surplus) — cockpit-alerts.
+    const alerts = [];
+    if (remedies.length) {
+        remedies.forEach(function (line) {
+            alerts.push({ tone: 'warn', icon: 'triangle-alert', text: line });
+        });
+    } else {
+        alerts.push({ tone: 'ok', icon: 'check', text: 'Dépôt git cohérent' });
+    }
+    // Étape hôte requise : remède verbatim (même libellé que le bandeau de
+    // suivi — l'admin sait quoi faire sur la machine avant de recontrôler).
+    if (hubActive && hubActive.state === 'blocked_host_step' && hubActive.remedy) {
+        alerts.push({
+            tone: 'warn', icon: 'terminal',
+            html: 'À faire sur la machine : <code>' + escapeHtml(hubActive.remedy)
+                + '</code> — puis « Recontrôler » dans la modale de suivi.',
+        });
+    }
+    // Apps en attente (≤ 3 lignes), surplus en muet — jamais de mur de texte.
+    const appRows = appUpdateRows(ucApps, ucJobs, ucChecks, ucRollback);
+    const counters = ucAppCounters(appRows);
+    const pendingApps = appRows.filter(function (r) {
+        return r.state && r.state.key === 'update';
+    });
+    pendingApps.slice(0, 3).forEach(function (r) {
+        alerts.push({
+            tone: 'warn', icon: 'triangle-alert',
+            text: r.name + ' : v' + (r.targetVersion || '?') + ' disponible (v'
+                + (r.currentVersion || '?') + ' installée)',
+        });
+    });
+    if (pendingApps.length > 3) {
+        alerts.push({
+            tone: 'muted', icon: 'layers',
+            text: '… et ' + (pendingApps.length - 3) + ' autres apps à mettre à jour',
+        });
+    }
+    const alertsHtml = alerts.map(function (a) {
+        const body = a.html || escapeHtml(a.text);
+        return '<div class="cockpit-alert ' + a.tone + '">' + hubIcon(a.icon)
+            + '<span>' + body + '</span></div>';
+    }).join('');
+
+    // Section version : valeur XL + détail sobre (segments absents omis).
+    const checkedAt = ucDate(ucStatus.checked_at);
+    const detailParts = [];
+    if (meta.version_target) {
+        detailParts.push('cible v' + escapeHtml(String(meta.version_target)));
+    }
+    if (meta.branch) {
+        detailParts.push('branche <code>' + escapeHtml(String(meta.branch)) + '</code>');
+    }
+    if (checkedAt) {
+        detailParts.push('vérifié le ' + escapeHtml(checkedAt));
+    }
+    if (typeof meta.commits_behind === 'number' && meta.commits_behind > 0) {
+        detailParts.push(escapeHtml(String(meta.commits_behind)) + ' commit(s) de retard');
+    }
+    if (meta.deployment) {
+        detailParts.push('en attente de release du méta');
+    }
+
+    // KPI 2×2 (branch, retard git, dernière vérif, apps à mettre à jour —
+    // cf. écarts acceptés : pas de version socle exposée par le moteur).
+    function kpi(icon, label, value) {
+        return '<div class="cockpit-kpi"><div class="cockpit-kpi-label">'
+            + hubIcon(icon) + label + '</div>'
+            + '<div class="cockpit-kpi-value">' + value + '</div></div>';
+    }
+    const behindValue = (typeof meta.commits_behind === 'number')
+        ? meta.commits_behind : null;
+    const kpis = '<div class="cockpit-kpis">'
+        + kpi('workflow', 'Branche', escapeHtml(String(meta.branch || '—')))
+        + kpi('activity', 'Retard git',
+            behindValue === null ? '—'
+                : escapeHtml(String(behindValue)) + ' commit(s)')
+        + kpi('clock', 'Dernière vérif', checkedAt ? escapeHtml(checkedAt) : '—')
+        + kpi('layers', 'Apps à mettre à jour',
+            escapeHtml(String(counters.updatable)) + ' / '
+            + escapeHtml(String(counters.total)))
+        + '</div>';
+
+    // Actions : boutons + sous-titre exact du bandeau titre supprimé
+    // (Task 2) — le hint contextuel vit désormais dans le title du bouton.
     const hubBtnDisabled = hubActive || !anyAvailable;
     const hint = hubActive
         ? 'Mise à jour du Hub en cours — suivi ci-dessous.'
@@ -240,47 +387,46 @@ function renderCenterHub() {
             ? 'Le Hub sera redémarré pendant la mise à jour — le suivi reprend après.'
             : 'Tout est à jour.');
 
-    const behind = (typeof meta.commits_behind === 'number' && meta.commits_behind > 0)
-        ? ' · ' + escapeHtml(String(meta.commits_behind)) + ' commit(s) de retard' : '';
-    const checkedAt = ucDate(ucStatus.checked_at);
-
-    box.innerHTML = '<div class="card border-0 shadow-sm mb-3"><div class="card-body py-3">'
-        + '<div class="d-flex justify-content-between align-items-start flex-wrap gap-2">'
-        + '<div>'
-        + '<h6 class="mb-1"><i class="bi bi-box-seam me-1"></i>'
-        + escapeHtml(String(meta.name || 'Parc POULIDOR')) + ' — le Hub</h6>'
-        + '<small class="text-muted">Version <strong>v'
-        + escapeHtml(String(meta.version || '?')) + '</strong>'
-        + (meta.version_target ? ' · cible v' + escapeHtml(String(meta.version_target)) : '')
-        + (meta.branch ? ' · branche <code>' + escapeHtml(String(meta.branch)) + '</code>' : '')
-        + behind
-        + '</small>'
-        + '</div>'
-        + '<div class="text-end">'
-        + '<div>' + badges.join(' ') + '</div>'
-        + (checkedAt ? '<div><small class="text-muted">vérifié le '
-            + escapeHtml(checkedAt) + '</small></div>' : '')
-        + '</div>'
-        + '</div>'
-        + (remedies.length
-            ? '<div class="mt-1 small">' + remedies.map(function (line) {
-                return '<div><i class="bi bi-exclamation-triangle-fill text-warning me-1"></i>'
-                    + escapeHtml(line) + '</div>';
-            }).join('') + '</div>'
-            : '')
-        + '<div class="d-flex align-items-center flex-wrap gap-2 mt-2">'
-        + '<button type="button" class="btn btn-primary btn-sm" data-action="startUpdatesCenterHub"'
-        + (hubBtnDisabled ? ' disabled' : '') + '>'
-        + '<i class="bi bi-arrow-repeat me-1"></i>Mettre à jour le Hub</button>'
+    const actions = '<div class="uc-actions">'
+        + '<button type="button" class="uc-btn primary"'
+        + ' data-action="startUpdatesCenterHub"'
+        + (hubBtnDisabled ? ' disabled' : '')
+        + ' title="' + escapeAttr(hint) + '">'
+        + hubIcon('refresh-cw') + 'Mettre à jour le Hub</button>'
+        + '<button type="button" class="uc-btn ghost"'
+        + ' data-action="checkUpdatesCenterNow">'
+        + hubIcon('refresh-cw') + 'Vérifier maintenant</button>'
         + (hubRollback.canRollback
-            ? '<button type="button" class="btn btn-outline-warning btn-sm"'
-            + ' data-action="rollbackCenterSubject" data-args="hub"'
-            + (hubActive ? ' disabled' : '') + '>'
-            + '<i class="bi bi-arrow-counterclockwise me-1"></i>Retour arrière…</button>'
+            ? '<button type="button" class="uc-btn warn"'
+                + ' data-action="rollbackCenterSubject" data-args="hub"'
+                + (hubActive ? ' disabled' : '') + '>'
+                + hubIcon('rotate-ccw') + 'Retour arrière…</button>'
             : '')
-        + '<small class="text-muted">' + escapeHtml(hint) + '</small>'
+        + '<span class="uc-meta">'
+        + 'Hub, socle et applications — le moteur propose un plan, aucune '
+        + 'action avant confirmation ; le retour manuel restaure l\'état '
+        + 'd\'avant la dernière mise à jour réussie</span>'
+        + '</div>';
+
+    box.innerHTML = '<div class="card border-0 shadow-sm hub-card">'
+        + '<div class="hub-card-head">' + hubIcon('server')
+        + escapeHtml(String(meta.name || 'Parc POULIDOR')) + ' — le Hub'
+        + headPillHtml
         + '</div>'
-        + '</div></div>';
+        + '<div class="cockpit-section">'
+        + '<div class="cockpit-metric-head">' + hubIcon('refresh-cw')
+        + '<span class="cockpit-metric-label">Version installée</span>'
+        + '<span class="cockpit-value-lg">v'
+        + escapeHtml(String(meta.version || '?')) + '</span>'
+        + '</div>'
+        + (detailParts.length
+            ? '<div class="cockpit-value-detail">' + detailParts.join(' · ') + '</div>'
+            : '')
+        + '</div>'
+        + kpis
+        + '<div class="cockpit-alerts">' + alertsHtml + '</div>'
+        + actions
+        + '</div>';
 }
 
 function renderCenterApps() {
@@ -289,59 +435,74 @@ function renderCenterApps() {
     const rows = appUpdateRows(ucApps, ucJobs, ucChecks, ucRollback);
     ucRowsBySlug = {};
     rows.forEach(function (r) { ucRowsBySlug[r.slug] = r; });
+    const counters = ucAppCounters(rows);
+
+    // Pilule d'en-tête : compteur d'attente (warn) ou « toutes à jour » (ok) ;
+    // sans app gérée → muet sobre.
+    let headPillHtml;
+    if (!rows.length) {
+        headPillHtml = '<span class="hub-status-badge ms-auto">0 app gérée</span>';
+    } else if (counters.updatable > 0) {
+        headPillHtml = '<span class="hub-status-badge warn ms-auto">'
+            + escapeHtml(String(counters.updatable)) + ' à mettre à jour · '
+            + escapeHtml(String(counters.total)) + ' apps</span>';
+    } else {
+        headPillHtml = '<span class="hub-status-badge ok ms-auto">Toutes à jour · '
+            + escapeHtml(String(counters.total)) + ' apps</span>';
+    }
 
     if (!rows.length) {
-        box.innerHTML = '<div class="card border-0 shadow-sm mb-3"><div class="card-body py-3">'
-            + '<div class="text-center text-muted">'
-            + '<i class="bi bi-boxes display-6"></i>'
-            + '<p class="mt-2 mb-0">Aucune application gérée à afficher</p>'
-            + '</div></div></div>';
+        box.innerHTML = '<div class="card border-0 shadow-sm hub-card">'
+            + '<div class="hub-card-head">' + hubIcon('box') + 'Applications du parc'
+            + headPillHtml + '</div>'
+            + '<div class="uc-empty">' + hubIcon('check')
+            + '<div>Aucune application gérée</div></div>'
+            + '</div>';
         return;
     }
 
     const body = rows.map(function (r) {
-        const version = r.targetVersion
-            ? '<code>v' + escapeHtml(String(r.currentVersion || '?')) + '</code> → <code>v'
-                + escapeHtml(String(r.targetVersion)) + '</code>'
-            : '<code>v' + escapeHtml(String(r.currentVersion || '?')) + '</code>';
         const actions = [];
         if (r.updatable) {
-            actions.push('<button type="button" class="btn btn-outline-primary btn-sm"'
+            actions.push('<button type="button" class="uc-btn sm primary"'
                 + ' data-action="updateCenterApp" data-args="' + escapeAttr(r.slug) + '"'
                 + ' title="Le moteur propose un plan avant toute action">'
-                + '<i class="bi bi-arrow-repeat me-1"></i>Mettre à jour</button>');
+                + 'Mettre à jour</button>');
         }
         if (r.canRollback) {
-            const title = r.rollbackTarget
-                ? ' title="Restaure l\'état d\'avant la dernière mise à jour réussie (version restaurée : v'
-                    + escapeAttr(String(r.rollbackTarget)) + ')"'
-                : ' title="Restaure l\'état d\'avant la dernière mise à jour réussie"';
-            actions.push('<button type="button" class="btn btn-outline-warning btn-sm"'
-                + ' data-action="rollbackCenterSubject" data-args="' + escapeAttr(r.slug) + '"'
-                + title + (ucActiveJob(r.slug) ? ' disabled' : '') + '>'
-                + '<i class="bi bi-arrow-counterclockwise me-1"></i>Retour arrière…</button>');
+            actions.push('<button type="button" class="uc-btn sm warn icon"'
+                + ' data-action="rollbackCenterSubject" data-args="'
+                + escapeAttr(r.slug) + '"'
+                + ' title="Retour arrière"'
+                + (ucActiveJob(r.slug) ? ' disabled' : '') + '>'
+                + hubIcon('rotate-ccw') + '</button>');
         }
-        return '<tr>'
-            + '<td><strong>' + escapeHtml(String(r.name)) + '</strong><br>'
-            + '<small class="text-muted">' + escapeHtml(String(r.slug)) + '</small></td>'
-            + '<td>' + version + '</td>'
-            + '<td>' + ucBadgeHtml(r.state) + '</td>'
-            + '<td class="text-end">' + (actions.length ? actions.join(' ') : '—') + '</td>'
-            + '</tr>';
+        return '<div class="hub-row uc-row">'
+            + hubIcon('box', 'hub-row-icon')
+            + '<div class="hub-main flex-grow-1">'
+            + '<div class="hub-name">' + escapeHtml(String(r.name)) + '</div>'
+            + '<div class="hub-desc">'
+            + ucVerLine(r.currentVersion, r.targetVersion) + '</div>'
+            + '</div>'
+            + ucPillHtml(r.state.key, r.state.label)
+            + (actions.length ? actions.join('') : hubIcon('chevron-right', 'hub-chevron'))
+            + '</div>';
     }).join('');
 
-    box.innerHTML = '<div class="card border-0 shadow-sm mb-3">'
-        + '<div class="card-header bg-transparent d-flex justify-content-between align-items-center">'
-        + '<span><i class="bi bi-grid-3x3-gap me-2"></i>Applications du parc</span>'
-        + '<small class="text-muted">' + rows.length + ' app' + (rows.length > 1 ? 's' : '')
-        + ' — les checks GitHub se remplissent en fond</small>'
-        + '</div>'
-        + '<div class="table-responsive">'
-        + '<table class="table table-hover align-middle mb-0">'
-        + '<thead><tr><th>Application</th><th>Version</th><th>État</th>'
-        + '<th class="text-end">Actions</th></tr></thead>'
-        + '<tbody>' + body + '</tbody>'
-        + '</table></div></div>';
+    // Pied : compteurs gérées / atelier-distantes — « Vérifier maintenant »
+    // vit dans la carte Hub (écarts acceptés, un seul endroit).
+    const footer = (counters.side > 0)
+        ? '<div class="uc-actions bordered"><span class="uc-meta">'
+            + escapeHtml(String(counters.managed)) + ' gérées · '
+            + escapeHtml(String(counters.side)) + ' atelier/distantes</span></div>'
+        : '';
+
+    box.innerHTML = '<div class="card border-0 shadow-sm hub-card">'
+        + '<div class="hub-card-head">' + hubIcon('box') + 'Applications du parc'
+        + headPillHtml + '</div>'
+        + '<div class="uc-scroll">' + body + '</div>'
+        + footer
+        + '</div>';
 }
 
 function renderCenterHistory() {
@@ -349,42 +510,46 @@ function renderCenterHistory() {
     if (!box) return;
     const rows = historyRows(ucJobs);
     if (!rows.length) {
-        box.innerHTML = '<div class="card border-0 shadow-sm">'
-            + '<div class="card-header bg-transparent">'
-            + '<i class="bi bi-clock-history me-2"></i>Historique</div>'
-            + '<div class="card-body py-3 text-center text-muted mb-0">'
-            + 'Aucune mise à jour passée enregistrée dans le miroir.</div></div>';
+        box.innerHTML = '<div class="card border-0 shadow-sm hub-card">'
+            + '<div class="hub-card-head">' + hubIcon('history') + 'Historique</div>'
+            + '<div class="uc-empty">' + hubIcon('check')
+            + '<div>Aucun job enregistré</div></div>'
+            + '</div>';
         return;
     }
     const body = rows.map(function (r) {
-        const versions = (r.fromVersion || r.toVersion)
-            ? '<code>v' + escapeHtml(String(r.fromVersion || '?')) + '</code> → <code>v'
-                + escapeHtml(String(r.toVersion || '?')) + '</code>'
-            : '—';
-        return '<tr>'
-            + '<td><small>' + escapeHtml(ucDate(r.finishedAt) || '—') + '</small></td>'
-            + '<td>' + escapeHtml(r.kindLabel) + '<br>'
-            + '<small class="text-muted">' + escapeHtml(String(r.subject)) + '</small></td>'
-            + '<td>' + ucBadgeHtml({ label: r.stateLabel, cls: r.stateClass }) + '</td>'
-            + '<td>' + versions + '</td>'
-            + '<td>' + escapeHtml(ucDuration(r.durationSec)) + '</td>'
-            + '<td class="text-end">'
-            + '<button type="button" class="btn btn-outline-secondary btn-sm"'
+        // Segments absents omis (versions, date, durée) — jamais de « — »
+        // en cascade : la ligne reste courte et lisible.
+        const segments = [];
+        if (r.fromVersion || r.toVersion) {
+            segments.push(ucVerLine(r.fromVersion || '?', r.toVersion));
+        }
+        const when = ucDate(r.finishedAt);
+        if (when) segments.push(escapeHtml(when));
+        if (r.durationSec !== null && r.durationSec !== undefined) {
+            segments.push(escapeHtml(ucDuration(r.durationSec)));
+        }
+        return '<div class="hub-row uc-row">'
+            + hubIcon('history', 'hub-row-icon')
+            + '<div class="hub-main flex-grow-1">'
+            + '<div class="hub-name">' + escapeHtml(r.kindLabel) + '</div>'
+            + '<div class="hub-desc">'
+            + (segments.join(' · ') || '—') + '</div>'
+            + '</div>'
+            + '<span class="hub-status-badge ' + ucJobPillClass(r.state) + '">'
+            + escapeHtml(r.stateLabel) + '</span>'
+            + '<button type="button" class="uc-btn sm ghost"'
             + ' data-action="showCenterJournal" data-args="' + escapeAttr(r.id) + '">'
-            + '<i class="bi bi-terminal me-1"></i>Journal</button>'
-            + '</td>'
-            + '</tr>';
+            + 'Journal</button>'
+            + '</div>';
     }).join('');
 
-    box.innerHTML = '<div class="card border-0 shadow-sm">'
-        + '<div class="card-header bg-transparent">'
-        + '<i class="bi bi-clock-history me-2"></i>Historique</div>'
-        + '<div class="table-responsive">'
-        + '<table class="table table-hover align-middle mb-0">'
-        + '<thead><tr><th>Finie le</th><th>Job</th><th>Verdict</th><th>Versions</th>'
-        + '<th>Durée</th><th class="text-end">Journal</th></tr></thead>'
-        + '<tbody>' + body + '</tbody>'
-        + '</table></div></div>';
+    box.innerHTML = '<div class="card border-0 shadow-sm hub-card">'
+        + '<div class="hub-card-head">' + hubIcon('history') + 'Historique'
+        + '<span class="hub-status-badge ms-auto">' + escapeHtml(String(rows.length))
+        + ' derniers jobs</span></div>'
+        + '<div class="uc-scroll">' + body + '</div>'
+        + '</div>';
 }
 
 // ===== Bandeau de suivi partagé =====
@@ -424,54 +589,69 @@ function ucRenderWatch() {
     const strip = document.getElementById('updatesCenterWatch');
     if (!strip || !ucWatchJob) return;
     const job = ucWatchJob;
-    const step = stepLabel(job.step);
     const elapsed = ucElapsedMs(job);
     // Durées par étape (spec §15 : « les six étapes avec état et durée »)
     // — le JSON timings du miroir, traduit par stepTimings ; rien quand
     // le moteur n'en rend pas encore (dégradation sobre : seule la durée
-    // globale reste affichée).
+    // globale reste affichée dans l'en-tête).
     const stepTimes = stepTimings(job.timings);
-    let html = '<div class="card border-0 shadow-sm mb-3">'
-        + '<div class="card-header bg-transparent d-flex align-items-center flex-wrap gap-2">'
-        + '<span><i class="bi bi-activity me-2"></i>Suivi</span>'
-        + ucBadgeHtml({ label: job.stateLabel, cls: job.stateClass })
-        + '<span class="small text-muted">' + escapeHtml(jobKindLabel(job.kind, job.mode))
-        + ' — ' + escapeHtml(String(job.subject || '')) + '</span>'
-        + (step && !job.terminal ? '<span class="small text-muted">étape : '
-            + escapeHtml(step) + '</span>' : '')
-        + (stepTimes.length
-            ? '<span class="small text-muted">étapes : '
-                + stepTimes.map(function (t) {
-                    return escapeHtml((t.label || t.key) + ' ' + ucDuration(t.sec));
-                }).join(' · ') + '</span>'
-            : '')
-        + (elapsed !== null ? '<span class="small text-muted ms-auto">durée : '
-            + escapeHtml(ucDuration(Math.round(elapsed / 1000))) + '</span>' : '')
-        + '</div>';
+    const steps = stepTimes.map(function (t) {
+        return '<div class="uc-step ok">' + hubIcon('check')
+            + '<span>' + escapeHtml(t.label || t.key) + '</span>'
+            + '<span class="uc-dur">' + escapeHtml(ucDuration(t.sec)) + '</span></div>';
+    });
+    // Étape courante (job non terminal) : ligne warn « en cours… ».
+    const currentStep = stepLabel(job.step);
+    if (currentStep && !job.terminal) {
+        steps.push('<div class="uc-step warn">' + hubIcon('refresh-cw')
+            + '<span>' + escapeHtml(currentStep) + '</span>'
+            + '<span class="uc-dur run">en cours…</span></div>');
+    }
+    // Remède hôte (blocked_host_step) : libellé verbatim conservé — l'admin
+    // sait quoi faire sur la machine, puis recontrôle dans la modale partagée.
+    if (job.remedy) {
+        steps.push('<div class="uc-step muted">À faire sur la machine : <code>'
+            + escapeHtml(job.remedy)
+            + '</code> — puis « Recontrôler » dans la modale de suivi.</div>');
+    }
 
-    // Verdict + remède (mapping pur jobVerdictMessage — les notifications
-    // admins restent celles du backend via SSE).
+    let html = '<div class="card border-0 shadow-sm hub-card">'
+        + '<div class="cockpit-note warn">' + hubIcon('refresh-cw')
+        + '<span>Suivi — ' + escapeHtml(jobKindLabel(job.kind, job.mode))
+        + (job.subject ? ' · ' + escapeHtml(String(job.subject)) : '')
+        + '</span>'
+        + '<span class="ms-auto">' + escapeHtml(job.stateLabel)
+        + (elapsed !== null
+            ? ' · ' + escapeHtml(ucDuration(Math.round(elapsed / 1000)))
+            : '')
+        + '</span>'
+        + '</div>'
+        + '<div class="uc-steps">' + steps.join('');
+
+    // Verdict (mapping pur jobVerdictMessage — les notifications admins
+    // restent celles du backend via SSE) : une ligne cockpit-alert tonée.
     const message = jobVerdictMessage(job);
     if (message) {
         const alertCls = {
-            success: 'alert-success', danger: 'alert-danger',
-            warning: 'alert-warning', info: 'alert-info',
-        }[message.tone] || 'alert-secondary';
-        html += '<div class="card-body py-2">'
-            + '<div class="alert ' + alertCls + ' mb-0">' + escapeHtml(message.body) + '</div>';
-        if (job.state === 'blocked_host_step' && job.remedy) {
-            html += '<div class="small mt-1"><i class="bi bi-terminal me-1"></i>À faire sur la machine : '
-                + '<code>' + escapeHtml(job.remedy) + '</code> — puis « Recontrôler » dans la modale de suivi.</div>';
-        }
-        // Hub mis à jour avec succès : le navigateur tourne encore sur le
-        // bundle précédent — proposer le rechargement (comportement legacy).
-        if (job.isSuccess && job.kind === 'hub') {
-            html += '<div class="d-flex align-items-center flex-wrap gap-2 mt-2">'
-                + '<span class="text-muted small">Rechargez la page pour repartir sur un état sain.</span>'
-                + '<button type="button" class="btn btn-primary btn-sm" data-action="reloadHubPage">'
-                + 'Recharger maintenant</button></div>';
-        }
-        html += '</div>';
+            success: 'ok', danger: 'err', warning: 'warn', info: 'muted',
+        }[message.tone] || 'muted';
+        const alertIcon = {
+            ok: 'check', err: 'triangle-alert',
+            warn: 'triangle-alert', muted: 'info',
+        }[alertCls] || 'info';
+        html += '<div class="cockpit-alert ' + alertCls + '">' + hubIcon(alertIcon)
+            + '<span><strong>' + escapeHtml(message.title) + '</strong> — '
+            + escapeHtml(message.body) + '</span></div>';
+    }
+    html += '</div>';
+
+    // Hub mis à jour avec succès : le navigateur tourne encore sur le
+    // bundle précédent — proposer le rechargement (comportement legacy).
+    if (job.isSuccess && job.kind === 'hub') {
+        html += '<div class="uc-actions">'
+            + '<span class="uc-meta">Rechargez la page pour repartir sur un état sain.</span>'
+            + '<button type="button" class="uc-btn ghost" data-action="reloadHubPage">'
+            + 'Recharger maintenant</button></div>';
     }
     html += '</div>';
     strip.innerHTML = html;
@@ -594,21 +774,20 @@ function _ensureRollbackModal() {
         modalEl.tabIndex = -1;
         modalEl.innerHTML = `
             <div class="modal-dialog">
-                <div class="modal-content">
-                    <div class="modal-header">
-                        <h5 class="modal-title" id="updatesRollbackTitle"></h5>
+                <div class="modal-content uc-modal">
+                    <div class="hub-card-head">
+                        ${hubIcon('rotate-ccw')}
+                        <h5 class="modal-title mb-0" id="updatesRollbackTitle"></h5>
                     </div>
-                    <div class="modal-body">
-                        <p class="mb-2">Le moteur rejoue sa restauration éprouvée depuis le
-                        point de restauration conservé (base, configuration, images).
-                        <span id="updatesRollbackTarget" class="text-muted small"></span></p>
-                        <div class="alert alert-warning mb-2" id="updatesRollbackText"></div>
-                        <div class="alert alert-danger d-none mb-0" id="updatesRollbackError"></div>
+                    <div class="cockpit-section">
+                        <span id="updatesRollbackTarget" class="uc-meta"></span>
+                        <div id="updatesRollbackText" class="uc-step warn mt-2"></div>
+                        <div class="alert alert-danger d-none mb-0 mt-2" id="updatesRollbackError"></div>
                     </div>
-                    <div class="modal-footer">
-                        <button type="button" class="btn btn-secondary" id="updatesRollbackCancel">Annuler</button>
-                        <button type="button" class="btn btn-danger" id="updatesRollbackConfirm">
-                            <i class="bi bi-arrow-counterclockwise me-1"></i>Confirmer le retour arrière</button>
+                    <div class="uc-actions uc-modalfoot">
+                        <button type="button" class="uc-btn ghost" id="updatesRollbackCancel">Annuler</button>
+                        <button type="button" class="uc-btn warn" id="updatesRollbackConfirm">
+                            ${hubIcon('rotate-ccw')}Confirmer le retour arrière</button>
                     </div>
                 </div>
             </div>`;
@@ -695,18 +874,19 @@ function _ensureJournalModal() {
         modalEl.tabIndex = -1;
         modalEl.innerHTML = `
             <div class="modal-dialog modal-lg modal-dialog-scrollable">
-                <div class="modal-content">
-                    <div class="modal-header">
-                        <h5 class="modal-title" id="updatesJournalTitle"></h5>
-                        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                <div class="modal-content uc-modal">
+                    <div class="hub-card-head">
+                        ${hubIcon('terminal')}
+                        <h5 class="modal-title mb-0" id="updatesJournalTitle"></h5>
+                        <span id="updatesJournalVerdict" class="hub-status-badge ms-auto d-none"></span>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fermer"></button>
                     </div>
-                    <div class="modal-body">
-                        <div id="updatesJournalMeta" class="small text-muted mb-2"></div>
-                        <pre id="updatesJournalLog" class="bg-light border rounded p-2 font-monospace mb-0"
-                             style="max-height:260px;overflow:auto;font-size:.75rem"></pre>
+                    <div class="cockpit-section">
+                        <div id="updatesJournalMeta" class="uc-meta"></div>
                     </div>
-                    <div class="modal-footer">
-                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Fermer</button>
+                    <pre id="updatesJournalLog" class="uc-log"></pre>
+                    <div class="uc-actions uc-modalfoot">
+                        <button type="button" class="uc-btn ghost" data-bs-dismiss="modal">Fermer</button>
                     </div>
                 </div>
             </div>`;
@@ -725,6 +905,18 @@ async function showCenterJournal(jobId) {
     modalEl.querySelector('#updatesJournalMeta').textContent = job
         ? (ucDate(job.created_at) + (job.finished_at ? ' → ' + ucDate(job.finished_at) : ''))
         : '';
+    // Pilule verdict de l'en-tête (habillage cockpit) : teinte ucJobPillClass,
+    // label du modèle — masquée sans job (l'UI n'invente pas).
+    const verdictPill = modalEl.querySelector('#updatesJournalVerdict');
+    if (verdictPill) {
+        verdictPill.className = 'hub-status-badge ms-auto d-none';
+        verdictPill.textContent = '';
+        if (job) {
+            verdictPill.className = 'hub-status-badge ms-auto '
+                + ucJobPillClass(job.state);
+            verdictPill.textContent = jobBadge(job.state).label;
+        }
+    }
     const pre = modalEl.querySelector('#updatesJournalLog');
     pre.textContent = 'Chargement du journal…';
     bootstrap.Modal.getOrCreateInstance(modalEl).show();
