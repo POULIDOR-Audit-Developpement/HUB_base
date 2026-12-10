@@ -247,23 +247,43 @@ function semverGt(a, b) {
 }
 
 /**
+ * Normalise un horodatage iso vers une chaîne que Date.parse lit en UTC :
+ * offset-aware (se termine par « Z » ou porte un offset ±HH:MM après
+ * l'heure — fetched_at d'apps_health « +00:00 », checked_at local du
+ * démon) → telle quelle ; NAÏF (shape du miroir update_jobs : le tzinfo
+ * est délesté à la sérialisation, la colonne est du UTC naïf) → suffixé
+ * « Z » pour l'ancrer UTC. Sans cela, Date.parse d'un naïf l'interprète
+ * en heure NAVIGATEUR et tout verdict de péremption dépend du fuseau.
+ * Pur, ne lève jamais : non string → tel quel (Date.parse rendra NaN) ;
+ * chaîne illisible → suffixée puis NaN → comparaison false.
+ */
+function asUtc(iso) {
+    if (typeof iso !== 'string') return iso;
+    if (iso.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(iso)) return iso;
+    return iso + 'Z';
+}
+
+/**
  * Un check update-check est-il PÉRIMÉ ? Pur. Le check porte fetched_at
  * (horodatage iso de la réponse backend) ; si un job RÉUSSI du sujet a
  * été mis à jour APRÈS ce check (colonne updated_at du miroir), la
  * version courante a changé depuis : le check ne décrit plus l'app, il
  * est périmé et l'UI ne doit rien en déduire (le miroir fait foi).
- * fetched_at absent, illisible, ou aucun job réussi postérieur → pas
- * périmé (jamais jugé sur une preuve absente). Ne lève jamais.
+ * Les DEUX horodatages passent par asUtc : fetched_at est aware, les
+ * updated_at du miroir sont du UTC naïf — la comparaison ne doit jamais
+ * dépendre du fuseau du navigateur. fetched_at absent, illisible, ou
+ * aucun job réussi postérieur → pas périmé (jamais jugé sur une preuve
+ * absente). Ne lève jamais.
  */
 function checkStale(check, subjectJobs) {
     if (!check || typeof check !== 'object' || !check.fetched_at) return false;
-    const fetched = Date.parse(check.fetched_at);
+    const fetched = Date.parse(asUtc(check.fetched_at));
     if (!Number.isFinite(fetched)) return false;
     const list = Array.isArray(subjectJobs) ? subjectJobs : [];
     return list.some(function (j) {
         if (!j || typeof j !== 'object') return false;
         if (j.state !== 'succeeded') return false;
-        const updated = j.updated_at ? Date.parse(j.updated_at) : NaN;
+        const updated = j.updated_at ? Date.parse(asUtc(j.updated_at)) : NaN;
         return Number.isFinite(updated) && updated > fetched;
     });
 }

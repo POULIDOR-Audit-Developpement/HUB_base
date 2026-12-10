@@ -252,16 +252,23 @@ function appDetailHealthBadgeHtml(state) {
  * dispo (vY) » (warning via update-check), « version inconnue » (light) si
  * aucune version. `updateInfo` = réponse de /apps/<slug>/update-check ou
  * null (erreur / pas de dépôt) → badge neutre sur la version enregistrée.
+ * update_available === null (état INCONNU — échec du passthrough moteur,
+ * le backend n'invente pas de verdict) → badge neutre « version inconnue »,
+ * JAMAIS le badge « à jour » (ruling 1) : d'où le === true strict (un
+ * truthy check classait null comme non-mis-à-jour).
  */
 function appDetailVersionBadgeHtml(version, updateInfo) {
     const current = (updateInfo && updateInfo.current_version) || version || null;
     if (!current) return '<span class="badge text-bg-light border">version inconnue</span>';
     const label = 'v' + String(current).replace(/^v/i, '');
-    if (updateInfo && updateInfo.update_available && updateInfo.latest_version) {
+    if (updateInfo && updateInfo.update_available === true && updateInfo.latest_version) {
         const latest = 'v' + String(updateInfo.latest_version).replace(/^v/i, '');
         return '<span class="badge text-bg-warning" title="Version installée : '
             + escapeAttr(label) + ' · disponible : ' + escapeAttr(latest) + '">'
             + label + ' — nouvelle version dispo (' + latest + ')</span>';
+    }
+    if (updateInfo && updateInfo.update_available === null) {
+        return '<span class="badge text-bg-light border">version inconnue</span>';
     }
     return '<span class="badge bg-success-subtle text-success-emphasis border">' + escapeHtml(label) + ' — à jour</span>';
 }

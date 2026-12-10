@@ -365,7 +365,9 @@ function renderStateBanner(slug) {
 //   4. MAJ dispo + version connue  → ambre « GH vX » (le détail vit dans le
 //                                    bandeau ambré, jamais l'un sans l'autre) ;
 //   5. version GitHub connue à jour → vert « GH = » ;
-//      sinon (aucun tag sémantique) → gris « GH ? ».
+//      sinon (version inconnue : aucun tag sémantique, check GitHub ou
+//      moteur indisponible, rate-limit…) → gris « GH ? » — title sobre,
+//      jamais une cause affirmée qu'on ne connaît pas.
 function _ghChipHTML(slug) {
     var u = _updateBySlug[slug];
     if (!u || u.is_workshop) {
@@ -387,7 +389,7 @@ function _ghChipHTML(slug) {
     } else {
         fg = '#64748b'; bg = '#f1f5f9';
         text = 'GH ?';
-        title = 'Aucun tag sémantique trouvé sur le dépôt';
+        title = 'Version de mise à jour inconnue (check GitHub ou moteur indisponible)';
     }
     return '<span id="gh-chip-' + slug + '" title="' + escapeHtml(title) + '" '
         + 'style="display:inline-block;font-size:8.5px;font-weight:700;color:' + fg + ';'

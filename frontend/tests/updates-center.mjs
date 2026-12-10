@@ -408,16 +408,16 @@ const staleProbe = { update_available: true, latest_version: '1.1.0',
 assert.equal(t.checkStale(staleProbe, []), false,
     'aucun job : le check n\'est pas périmé');
 assert.equal(t.checkStale(staleProbe,
-    [{ state: 'succeeded', terminal: true, updated_at: '2026-12-09T09:00:00+00:00' }]),
+    [{ state: 'succeeded', terminal: true, updated_at: '2026-12-09T09:00:00' }]),
     false, 'job réussi ANTÉRIEUR au check : pas périmé');
 assert.equal(t.checkStale(staleProbe,
-    [{ state: 'succeeded', terminal: true, updated_at: '2026-12-10T08:00:00+00:00' }]),
+    [{ state: 'succeeded', terminal: true, updated_at: '2026-12-10T08:00:00' }]),
     true, 'job réussi POSTÉRIEUR au check : périmé');
 assert.equal(t.checkStale(staleProbe,
-    [{ state: 'failed', terminal: true, updated_at: '2026-12-10T08:00:00+00:00' }]),
+    [{ state: 'failed', terminal: true, updated_at: '2026-12-10T08:00:00' }]),
     false, 'job en échec postérieur : le check reste valable (rien n\'a changé)');
 assert.equal(t.checkStale(staleProbe,
-    [{ state: 'running', terminal: false, updated_at: '2026-12-10T08:00:00+00:00' }]),
+    [{ state: 'running', terminal: false, updated_at: '2026-12-10T08:00:00' }]),
     false, 'job actif (non réussi) : pas de péremption');
 assert.equal(t.checkStale(staleProbe,
     [{ state: 'succeeded', terminal: true }]), false,
@@ -425,6 +425,25 @@ assert.equal(t.checkStale(staleProbe,
 assert.equal(t.checkStale({ update_available: true }, []), false,
     'check sans fetched_at : jamais jugé périmé');
 assert.equal(t.checkStale(null, null), false, 'entrées dégénérées : pas périmé');
+
+// I1 (revue T2+T3) — MÉLANGE AWARE/NAÏF : fetched_at d'un check est
+// TOUJOURS offset-aware (apps_health sérialise « +00:00 » ; checked_at
+// du démon porte l'offset local) tandis que updated_at du MIROIR est
+// NAÏF UTC (le tzinfo est délesté à la sérialisation). Date.parse d'un
+// naïf l'interprète en heure NAVIGATEUR : sans normalisation, le
+// verdict de péremption dépend du fuseau — un check frais jugé périmé
+// (« État inconnu » à tort pendant des heures) ou un check périmé raté
+// (le défaut visé reste possible 1-2 h). Cas du ruling : fetched_at
+// aware « +01:00 » (= 08:30 UTC) + job réussi naïf 10:00 UTC (> 08:30
+// UTC) → le check DOIT être jugé périmé, QUELLE QUE SOIT la TZ de la
+// machine (les DEUX chaînes sont normalisées UTC avant comparaison ;
+// sous TZ=Asia/Kolkata ce cas était RATÉ avant la normalisation).
+assert.equal(t.checkStale(
+    { update_available: true, latest_version: '1.1.0', source: 'tag',
+      fetched_at: '2026-12-10T09:30:00+01:00' },
+    [{ state: 'succeeded', terminal: true,
+       updated_at: '2026-12-10T10:00:00' }]),
+    true, 'aware +01:00 (= 08:30 UTC) + job naïf UTC 10:00 : périmé — verdict indépendant de la TZ');
 
 // ===== Gardes appUpdateRows : jamais de badge/bouton vers une cible ≤ courante =====
 
@@ -448,7 +467,7 @@ assert.equal(dgRows[0].currentVersion, '1.0.0');
 const staleRows = t.appUpdateRows(
     [fiche({ slug: 'alpha', name: 'Alpha', version: '1.0.0' })],
     [{ id: 'j9', kind: 'app', subject: 'alpha', state: 'succeeded',
-       terminal: true, mode: 'update', updated_at: '2026-12-10T08:00:00+00:00',
+       terminal: true, mode: 'update', updated_at: '2026-12-10T08:00:00',
        verdict: { reason: 'updated', from_version: '1.0.0', to_version: '1.0.0' } }],
     { alpha: { update_available: true, latest_version: '1.1.0', source: 'tag',
                fetched_at: STALE_AT } },
@@ -488,7 +507,7 @@ assert.equal(incomparableRows[0].state.key, 'update',
 const staleOkRows = t.appUpdateRows(
     [fiche({ slug: 'alpha', name: 'Alpha', version: '2.0.0' })],
     [{ id: 'j9', kind: 'app', subject: 'alpha', state: 'succeeded',
-       terminal: true, mode: 'update', updated_at: '2026-12-10T08:00:00+00:00' }],
+       terminal: true, mode: 'update', updated_at: '2026-12-10T08:00:00' }],
     { alpha: { update_available: false, latest_version: '1.0.0', source: 'tag',
                fetched_at: STALE_AT } },
     {});
