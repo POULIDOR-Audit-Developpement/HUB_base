@@ -30,6 +30,37 @@
 
 ---
 
+## [3.130.0] - 10 décembre 2026
+
+### ⚡ Cache TTL côté Hub : statut du parc (5 min) + checks par app (15 min)
+
+- Page « Mises à jour » quasi instantanée quand les caches sont chauds — les
+  ~20 s venaient du sweep des checks (un `git fetch` réseau par app à CHAQUE
+  appel, sans cache démon) et du premier `/status` à froid (cycle fetch
+  complet du parc derrière un TTL démon de 60 s sans single-flight).
+- Nouveau module `hub/app/update_cache.py` : `TTLCache` async à
+  **single-flight par clé** (appels concurrents à froid → un seul fetch
+  moteur), copie profonde au hit, clock injectable pour les tests, dict
+  borné par le nombre de clés (pas d'éviction nécessaire).
+- `GET /api/admin/updates/status` : cache 300 s + header
+  `X-Updates-Cache: hit|miss|refresh` ; `?refresh=1` purge + refetch
+  (forward au démon inchangé) ; **erreurs moteur jamais cachées** (503
+  verbalisé en direct, rien stocké).
+- `GET /api/apps/{slug}/update-check` : cache 900 s par slug (patron
+  `tags.py`), nouveau paramètre `?refresh=1` **consommé par le Hub** (jamais
+  forwardé au démon) ; réponses des apps non éligibles moteur hors cache ;
+  clés de cache scopées par génération de fiche (slug recyclé n'hérite pas
+  du verdict de son prédécesseur).
+- Front : « Vérifier maintenant » force le sweep des checks avec `refresh` ;
+  re-check post-job du sujet avec `refresh` ; après une mise à jour du Hub
+  réussie, le statut du parc est rappelé avec `refresh` (sans re-sweep
+  complet des checks). Modèle pur et suivi partagé intacts.
+- Tests : `test_update_cache.py` (7), extensions `test_updates_routes.py`
+  (+129 l., passthrough épinglé intact), `test_apps_health_updates_cache.py`
+  (7 + recréation de fiche) — 115 passed ciblés ; 13/13 suites front vertes.
+
+---
+
 ## [3.129.0] - 10 décembre 2026
 
 ### ⚡ Centre de mises à jour : habillage cockpit admin (direction A)
