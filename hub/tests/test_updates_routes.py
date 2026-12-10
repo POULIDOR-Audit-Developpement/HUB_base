@@ -32,9 +32,11 @@ supprimé test_system_update_routes.py (fin de fichier) ; l'URL est
 inchangée et la route reste branchée sur settings.update_timeout.
 """
 import json
+import time
 from datetime import datetime, timedelta
 
 import httpx
+import pytest
 import respx
 from sqlalchemy import select
 
@@ -42,6 +44,8 @@ from app.config import get_settings
 from app.host_commands import get_apps_dir
 from app.models import Application, ApprovalStatus, AuditLog, \
     PortAllocation, UpdateJob
+from app.routes import updates as updates_routes
+from app.update_cache import TTLCache
 from app.update_identity import REMEDIES, HubAppIdentity, IdentityError
 from tests.conftest import get_auth_header
 
@@ -1491,6 +1495,11 @@ async def test_hub_update_status_passthrough(client, admin_token, tmp_path,
     assert r.json() == payload  # la shape est celle du moteur, telle quelle
     assert dict(route.calls.last.request.url.params) == {"refresh": "1"}
     assert route.calls.last.request.headers["X-Atelier-Token"] == TOKEN
+    # Cache Hub du statut (cache TTL, header X-Updates-Cache) : purge
+    # entre les deux blocs pour que le 2e exerce réellement le
+    # passthrough sans query — sinon le hit du cache servirait la 2e
+    # réponse sans appel moteur.
+    updates_routes._STATUS_CACHE.invalidate_all()
     with respx.mock(assert_all_called=False) as mock:
         route = mock.get(f"{ENGINE_HOST}/update/status").respond(
             200, json=payload)
@@ -1498,6 +1507,126 @@ async def test_hub_update_status_passthrough(client, admin_token, tmp_path,
                              headers=get_auth_header(admin_token))
     assert r.status_code == 200
     assert not dict(route.calls.last.request.url.params)  # sans query
+
+
+# ── Cache Hub du statut (header X-Updates-Cache, bypass ?refresh=1) ─────────
+
+
+@pytest.fixture
+def _fresh_status_cache(monkeypatch):
+    """Cache statut NEUF par test (reset entre tests) + horloge
+    manœuvrable. L'horloge factice démarre au monotonic réel et ne
+    bouge que si le test avance ``fake["now"]`` ; monkeypatch réinsère
+    un TTLCache(300) vierge pour le test puis restaure l'original
+    (jamais écrit) — aucune fuite de clé entre tests."""
+    fake = {"now": time.monotonic()}
+    monkeypatch.setattr("app.routes.updates._STATUS_CACHE",
+                        TTLCache(300, clock=lambda: fake["now"]))
+    return fake
+
+
+async def test_status_cache_hit_second_call(client, admin_token, tmp_path,
+                                            monkeypatch,
+                                            _fresh_status_cache):
+    """Cache Hub 300 s : deux GET /status rapprochés → UNE SEULE réponse
+    moteur ; la 1ʳᵉ porte X-Updates-Cache: miss, la 2ᵉ hit avec un corps
+    strictement identique (le header est le seul ajout au passthrough)."""
+    _use_engine(monkeypatch, tmp_path)
+    payload = {
+        "service": "ok",
+        "checked_at": "2026-12-10T09:00:00+00:00",
+        "meta": {"version": "3.129.0", "version_target": "3.130.0",
+                 "update_available": True},
+    }
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.get(f"{ENGINE_HOST}/update/status").respond(
+            200, json=payload)
+        r1 = await client.get(f"{PREFIX}/status",
+                              headers=get_auth_header(admin_token))
+        r2 = await client.get(f"{PREFIX}/status",
+                              headers=get_auth_header(admin_token))
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert r1.headers["X-Updates-Cache"] == "miss"
+    assert r2.headers["X-Updates-Cache"] == "hit"
+    assert r1.json() == payload
+    assert r2.json() == payload
+    assert route.call_count == 1  # le moteur n'a été payé qu'une fois
+
+
+async def test_status_refresh_bypasses_cache(client, admin_token, tmp_path,
+                                             monkeypatch,
+                                             _fresh_status_cache):
+    """?refresh=1 : bypass du cache Hub, refetch réel à CHAQUE appel —
+    le param reste forwardé au démon (le moteur ignore aussi son TTL)."""
+    _use_engine(monkeypatch, tmp_path)
+    payload = {
+        "service": "ok",
+        "checked_at": "2026-12-10T09:00:00+00:00",
+        "meta": {"version": "3.129.0", "version_target": "3.130.0",
+                 "update_available": True},
+    }
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.get(f"{ENGINE_HOST}/update/status").respond(
+            200, json=payload)
+        r1 = await client.get(f"{PREFIX}/status?refresh=1",
+                              headers=get_auth_header(admin_token))
+        r2 = await client.get(f"{PREFIX}/status?refresh=1",
+                              headers=get_auth_header(admin_token))
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert r1.headers["X-Updates-Cache"] == "refresh"
+    assert r2.headers["X-Updates-Cache"] == "refresh"
+    assert route.call_count == 2  # bypass : deux fetch réels
+    assert dict(route.calls.last.request.url.params) == {"refresh": "1"}
+
+
+async def test_status_cache_expires(client, admin_token, tmp_path,
+                                    monkeypatch, _fresh_status_cache):
+    """Après TTL 300 s (horloge du cache avancée de 301 s), un GET sans
+    refresh refetch le moteur : header miss, jamais de hit périmé."""
+    _use_engine(monkeypatch, tmp_path)
+    payload = {
+        "service": "ok",
+        "checked_at": "2026-12-10T09:00:00+00:00",
+        "meta": {"version": "3.129.0", "version_target": "3.130.0",
+                 "update_available": True},
+    }
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.get(f"{ENGINE_HOST}/update/status").respond(
+            200, json=payload)
+        r1 = await client.get(f"{PREFIX}/status",
+                              headers=get_auth_header(admin_token))
+        _fresh_status_cache["now"] += 301  # > TTL 300 : expiré
+        r2 = await client.get(f"{PREFIX}/status",
+                              headers=get_auth_header(admin_token))
+    assert r1.headers["X-Updates-Cache"] == "miss"
+    assert r2.headers["X-Updates-Cache"] == "miss"
+    assert route.call_count == 2
+
+
+async def test_status_error_not_cached(client, admin_token, tmp_path,
+                                       monkeypatch, _fresh_status_cache):
+    """Panne moteur : 503 verbalisé en direct, RIEN en cache — moteur
+    de retour, l'appel suivant refetch (miss, JAMAIS de hit après une
+    erreur)."""
+    _use_engine(monkeypatch, tmp_path)
+    payload = {
+        "service": "ok",
+        "checked_at": "2026-12-10T09:00:00+00:00",
+        "meta": {"version": "3.129.0", "version_target": "3.130.0",
+                 "update_available": True},
+    }
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.get(f"{ENGINE_HOST}/update/status").mock(
+            side_effect=httpx.ConnectError("connexion refusée"))
+        r1 = await client.get(f"{PREFIX}/status",
+                              headers=get_auth_header(admin_token))
+        route.respond(200, json=payload)  # le moteur revient
+        r2 = await client.get(f"{PREFIX}/status",
+                              headers=get_auth_header(admin_token))
+    assert r1.status_code == 503
+    assert "hubctl-update" in r1.json()["detail"]  # hint verbalisé en direct
+    assert r2.status_code == 200
+    assert r2.headers["X-Updates-Cache"] == "miss"
 
 
 # ── Adoption du parc ────────────────────────────────────────────────────────
