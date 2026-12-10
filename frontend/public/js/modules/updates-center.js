@@ -158,6 +158,72 @@ function ucBadgeHtml(badge) {
         + escapeHtml(badge.label) + '</span>';
 }
 
+// ===== Présentation cockpit (uc-*) =====
+//
+// Traduction des clés d'état du modèle pur en teintes de pilule cockpit
+// (hub-status-badge ok/warn/err ; muted par défaut). Le modèle reste la
+// source des labels {key,label,cls} — le cls Bootstrap n'est plus consommé
+// par le rendu, les labels si.
+
+/** Clé d'état d'app (appRowState) → teinte de pilule cockpit. */
+function ucPillClass(stateKey) {
+    switch (stateKey) {
+        case 'host': return 'warn';
+        case 'update': return 'warn';
+        case 'ok': return 'ok';
+        default: return 'muted'; // running, workshop, unmanaged, remote, unknown
+    }
+}
+
+/** État de job (moteur) → teinte de pilule cockpit ; inconnu → muted. */
+function ucJobPillClass(jobState) {
+    switch (jobState) {
+        case 'succeeded': return 'ok';
+        case 'failed':
+        case 'rolled_back':
+        case 'rollback_failed': return 'err';
+        case 'awaiting_approval':
+        case 'blocked_host_step':
+        case 'rolling_back':
+        case 'interrupted': return 'warn';
+        default: return 'muted'; // running, preparing, queued, cancelled, inconnu
+    }
+}
+
+/** Pilule cockpit : clé d'état + label du modèle → HTML échappé. */
+function ucPillHtml(stateKey, label) {
+    return '<span class="hub-status-badge ' + ucPillClass(stateKey) + '">'
+        + escapeHtml(label) + '</span>';
+}
+
+/** Ligne de versions « vX → vY » — texte simple échappé (hub-desc) ;
+ * cible absente → version seule, courante absente → « v? » (l'UI n'invente pas). */
+function ucVerLine(current, target) {
+    const cur = (current === null || current === undefined || current === '')
+        ? '?' : String(current);
+    let line = 'v' + escapeHtml(cur);
+    if (target !== null && target !== undefined && target !== '') {
+        line += ' → v' + escapeHtml(String(target));
+    }
+    return line;
+}
+
+/** Compteurs de la carte Apps (langage cockpit) : updatable = lignes
+ * « à mettre à jour », managed = gérées (updatable, à jour ou étape hôte),
+ * side = atelier / non gérée / distante / inconnu. */
+function ucAppCounters(rows) {
+    const list = Array.isArray(rows) ? rows : [];
+    const total = list.length;
+    const updatable = list.filter(function (r) {
+        return r && r.state && r.state.key === 'update';
+    }).length;
+    const managed = list.filter(function (r) {
+        return r && (r.updatable
+            || (r.state && (r.state.key === 'ok' || r.state.key === 'host')));
+    }).length;
+    return { updatable: updatable, total: total, managed: managed, side: total - managed };
+}
+
 /** Le hub est-il « à mettre à jour » (méta OU un composant du socle) ? */
 function updatesAvailableAnywhere(data) {
     if (!data || typeof data !== 'object') return false;
