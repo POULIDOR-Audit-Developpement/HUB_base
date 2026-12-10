@@ -958,6 +958,11 @@ body {
     padding-top: 10px;
 }
 
+/* Pied de modale : actions alignées à droite (convention modales cockpit). */
+.uc-modalfoot {
+    justify-content: flex-end;
+}
+
 .uc-steps {
     padding: 8px 16px;
     display: flex;
