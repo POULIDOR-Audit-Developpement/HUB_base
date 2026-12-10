@@ -30,6 +30,49 @@
 
 ---
 
+## [3.128.0] - 10 décembre 2026
+
+### ⚡ Sonde daemon (badge cockpit) + favori requis « Mes préférences »
+
+- **Ajouté** : `GET /api/admin/system/daemon` (system_router, admin) — sonde
+  de vivacité du démon hubctl-update via `EngineClient.health()` (`GET /health`
+  du moteur, sans jeton ; méthode jusqu'ici jamais appelée). Toujours 200 :
+  vivace ⇒ `{"daemon": "ok", …payload}` (passthrough honnête) ; injoignable
+  (connexion/timeout, ou jeton atelier absent côté Hub : `get_engine` renonce
+  avant tout échange) ⇒ `{"daemon": "unreachable", "hint": UNREACHABLE_HINT}` ;
+  réponse hors contrat ⇒ `{"daemon": "error", "detail"}` verbalisé court
+  (style `_off_contract_502`, le corps du moteur n'est jamais présenté comme
+  un état exploitable). La panne est une information de cockpit, jamais une
+  erreur — même conduite tolérante que `/stats`.
+- **Ajouté** : badge d'état du Cockpit système piloté par la sonde dédiée —
+  « Daemon opérationnel » (ok) / « Daemon hors ligne » (warn, hint en title) /
+  « Daemon en erreur » / « état inconnu » (fetch en échec, convention
+  catch ⇒ null) — remplace le badge générique « via hubctl » alimenté par les
+  stats ; le contenu du cockpit (métriques, sparkline) reste intégralement sur
+  `GET /api/admin/system/stats`. La sonde voyage avec le tick 10 s existant via
+  `Promise.allSettled` (elle ne fait jamais échouer le chargement du cockpit),
+  placeholder initial neutre (« — »), aucun poll supplémentaire, aucune
+  animation, re-rendu ciblé du badge. `api.js` : `getDaemonStatus()`.
+- **Ajouté** : page « Mes préférences » — pour chaque catégorie primary_enabled
+  avec au moins une valeur cochée et aucun secteur principal ★ désigné :
+  mention « Choisissez un favori ★ pour enregistrer vos préférences » sur la
+  carte + suspension de l'autosave (nouvel état `primary-required` de
+  `setPrefSaveStatus`, token warning existant ; timer debouncé annulé et règle
+  re-vérifiée au moment de l'envoi — aucune écriture `PUT /my` tant que le
+  blocage tient). Reprise du cycle normal dès que tous les favoris requis sont
+  désignés ou que la catégorie n'a plus aucune valeur cochée (pas de save
+  immédiat supplémentaire : le payload relit tout le formulaire, aucune perte
+  des modifications antérieures). État initial évalué au rendu ; mention
+  résidante hors de `.pref-primary` pour survivre aux reconstructions de
+  radios ; l'onboarding (bouton désactivé + bandeau) reste inchangé.
+- **Tests** : 4 tests route daemon (passthrough exact, unreachable avec zéro
+  appel HTTP sur `get_engine` renonçant, erreur hors contrat, garde 403
+  admin-only) ; smoke navigateur 22 assertions sur les modules cuits image
+  (badge 4 états + règle favori 9 scénarios) ; suites hôte 2691 passed /
+  Docker (image du worktree, stack test isolée) 2612 passed.
+
+---
+
 ## [3.127.1] - 10 décembre 2026
 
 ### 📣 Pour les utilisateurs
