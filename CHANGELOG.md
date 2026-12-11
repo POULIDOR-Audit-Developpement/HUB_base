@@ -30,6 +30,30 @@
 
 ---
 
+## [3.132.0] - 11 décembre 2026
+
+### 📣 Pour les utilisateurs
+- **Amélioré** : la vue santé ne « clignote » plus — au rechargement de la page,
+  les dernières valeurs connues s'affichent immédiatement (mention « il y a X s »
+  le temps du rafraîchissement), puis le sondage met à jour en place. En cas de
+  sondage en échec, les dernières valeurs connues restent affichées au lieu de
+  disparaître.
+
+### ⚡ Cache de session de la santé des apps
+- `apps-health.js` : la dernière réponse fraîche de `GET /api/apps/health` est
+  stockée en sessionStorage (fetched_at + payload, clé `appsHealth.v1`, TTL
+  10 min). `loadAppsHealth` rend immédiatement depuis ce cache (aucun état
+  « checking », pas de skeletons, étape « pending » sautée) puis lance le
+  sondage complet qui met à jour en place — les hauteurs verrouillées (3.131.0)
+  garantissent zéro replanification. Écriture du cache uniquement sur réponse
+  fraîche (l'âge affiché reste exact) ; cache conservé si le sondage échoue
+  (dernier état connu). Skeletons + rendu « pending » réservés au premier
+  chargement sans cache (anti-clignotement).
+- Vérification : harnais navigateur sur image construite depuis le worktree —
+  13/13 PASS (flux cache → rendu → sondage → cache réécrit, TTL expiré ignoré,
+  JSON corrompu sans exception, hauteurs uniformes) ; 13/13 tests front `.mjs` ;
+  `node --check` OK.
+
 ## [3.131.1] - 11 décembre 2026
 
 ### ⚡ Centre de mises à jour : cohérence des compteurs + scroll préservé
