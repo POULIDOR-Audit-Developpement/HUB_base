@@ -56,6 +56,7 @@ let ucChecksInFlight = false;
 let ucRollbackInFlight = false;
 let ucWatchJob = null;      // dernière vue de job suivie (bandeau de suivi)
 let ucWatchTimer = null;    // tick 2 s du bandeau (durée écoulée) — data, pas animation
+let ucRenderQueued = false; // coalescing des re-rendus des sweeps (Hub + Apps)
 
 // Point du badge navbar : token local (style.css --vpn-amber), fallback
 // orange fixe. Aucune animation — pastille statique.
@@ -435,6 +436,11 @@ function renderCenterHub() {
 function renderCenterApps() {
     const box = document.getElementById('updatesCenterApps');
     if (!box) return;
+    // Les sweeps de statut re-rendent la liste en rafale : le re-render
+    // recrée .uc-scroll (innerHTML) — la position de lecture est capturée
+    // puis restaurée, la liste ne saute jamais en haut toute seule.
+    const prevScroll = box.querySelector('.uc-scroll');
+    const prevScrollTop = prevScroll ? prevScroll.scrollTop : 0;
     const rows = appUpdateRows(ucApps, ucJobs, ucChecks, ucRollback);
     ucRowsBySlug = {};
     rows.forEach(function (r) { ucRowsBySlug[r.slug] = r; });
@@ -506,6 +512,36 @@ function renderCenterApps() {
         + '<div class="uc-scroll">' + body + '</div>'
         + footer
         + '</div>';
+    // Restauration de la position de lecture (clamp natif si la liste a
+    // rétréci) — sans effet au premier rendu (prevScrollTop = 0).
+    if (prevScrollTop > 0) {
+        const scroll = box.querySelector('.uc-scroll');
+        if (scroll) scroll.scrollTop = prevScrollTop;
+    }
+}
+
+// Fenêtre de coalescing des re-rendus des sweeps : une réponse de pool ne
+// re-rend pas immédiatement — les réponses en rafale (38 apps × pools
+// rollback + checks) produisent UN rendu par fenêtre de 150 ms au lieu
+// d'autant de re-rendus innerHTML consécutifs (perf + stabilité visuelle).
+const UC_RENDER_THROTTLE_MS = 150;
+
+/**
+ * Re-rendu coalescé des cartes Hub + Apps — appelé par les sweeps
+ * (rollback, checks) et les re-checks unitaires de fin de job. Les DEUX
+ * cartes sont re-rendues : le KPI « Apps à mettre à jour » et les alertes
+ * d'apps en attente de la carte Hub sortent des mêmes globals
+ * (ucChecks/ucRollback) que le badge de la liste — ne re-rendre que la
+ * liste désynchronisait la gauche (0 / 38 figé) et la droite (badge frais).
+ */
+function ucQueueCenterRender() {
+    if (ucRenderQueued) return;
+    ucRenderQueued = true;
+    setTimeout(function () {
+        ucRenderQueued = false;
+        renderCenterHub();
+        renderCenterApps();
+    }, UC_RENDER_THROTTLE_MS);
 }
 
 function renderCenterHistory() {
@@ -688,7 +724,7 @@ function ucFinishWatch(job) {
             api.checkUpdate(job.subject, true).then(function (update) {
                 if (update && typeof update === 'object') {
                     ucChecks[job.subject] = update;
-                    renderCenterApps();
+                    ucQueueCenterRender();
                 }
             }).catch(function () { /* silencieux : « Vérifier maintenant » refera le sweep */ });
         }
@@ -973,7 +1009,7 @@ function sweepUpdatesCenterRollback() {
             } catch (error) {
                 delete ucRollback[slug]; // 404 app inconnue, panne… : pas de bouton
             }
-            renderCenterApps();
+            ucQueueCenterRender();
         }
         ucRollbackInFlight = false;
     }
@@ -988,7 +1024,7 @@ function sweepUpdatesCenterRollback() {
  * remplace le cache, une erreur garde le dernier état connu. */
 function sweepUpdatesCenterChecks(refresh) {
     if (ucChecksInFlight) return;
-    if (!refresh && ucChecksSwept) { renderCenterApps(); return; } // cache session
+    if (!refresh && ucChecksSwept) { ucQueueCenterRender(); return; } // cache session
     ucChecksSwept = true;
     const candidates = (Array.isArray(ucApps) ? ucApps : [])
         .filter(function (a) {
@@ -1006,7 +1042,7 @@ function sweepUpdatesCenterChecks(refresh) {
                 const update = await api.checkUpdate(app.slug, refresh);
                 if (update && typeof update === 'object') {
                     ucChecks[app.slug] = update;
-                    renderCenterApps();
+                    ucQueueCenterRender();
                 }
             } catch (error) { /* silencieux — le check reste non bloquant */ }
         }
