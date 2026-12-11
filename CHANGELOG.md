@@ -30,6 +30,35 @@
 
 ---
 
+## [3.131.0] - 11 décembre 2026
+
+### 📣 Pour les utilisateurs
+- **Amélioré** : la vue santé des applications se concentre désormais sur la santé,
+  l'état des services et l'atelier. Les mises à jour se gèrent dans l'onglet
+  « Mises à jour », qui reste la référence — plus de badge de mise à jour fantôme
+  ni de bandeau persistant après une mise à jour réussie sur la vue santé.
+- **Amélioré** : les cartes d'applications ne bougent plus pendant le chargement
+  (taille verrouillée) et un squelette grisé les remplace dès l'ouverture de la vue.
+- **Retiré** : le bouton « Mettre à jour » et le badge « GH » de la vue santé
+  (doublons du centre Mises à jour).
+
+### ⚡ Vue santé = santé + atelier ; cartes à taille verrouillée
+- `apps-health.js` : retrait du chip « GH », du bandeau MAJ ambré, du bouton
+  « Mettre à jour », du sweep `checkAllUpdates`, de `refreshGithubCache` et du
+  module changelog de la vue (code mort après retrait du bandeau). `AppHealthActivity`,
+  bandeau d'activité, atelier, branches, logs, socle et SSE intacts. Le centre
+  « Mises à jour » reste la surface unique des mises à jour moteur (même endpoint
+  `POST /api/admin/updates/apps/{slug}`).
+- Anti-CLS : `min-height` verrouillées (corps 51px / carte 143px — calées sur la
+  hauteur naturelle mesurée en runtime du cas nominal max), skeletons statiques de
+  premier chargement aux mêmes dimensions, remplacés en un seul reflow ; un
+  re-sondage ne remet jamais des skeletons sur une grille peuplée. Seule exception
+  documentée : ligne d'erreur supplémentaire (information prioritaire sur la
+  géométrie). Zéro animation ajoutée (cf. HUBCSS/docs/PERFORMANCE.md).
+- Vérification : image frontend construite depuis le worktree + harnais navigateur
+  sur les vrais modules servis — 16/16 PASS (retrait + mesures de hauteur),
+  13/13 tests front `.mjs`, `node --check` OK.
+
 ## [3.130.0] - 10 décembre 2026
 
 ### ⚡ Cache TTL côté Hub : statut du parc (5 min) + checks par app (15 min)
