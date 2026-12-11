@@ -21,6 +21,15 @@ const GH_TILE_ICONS = {
     integrated: 'bi bi-hdd-network',
     archived: 'bi bi-archive',
 };
+// Libellés des motifs de non-certification hub-app.yaml (badge « Non certifié »
+// + notice des dépôts masqués). L'ordre des clés = ordre d'affichage.
+const GH_REASON_LABELS = {
+    manifest_missing: 'sans manifeste',
+    manifest_invalid_yaml: 'YAML invalide',
+    manifest_schema_invalid: 'schéma invalide',
+    manifest_repo_mismatch: 'dépôt différent',
+    manifest_unverifiable: 'accès impossible',
+};
 
 let _ghState = {
     repos: [],
@@ -81,6 +90,7 @@ function loadGithubApps() {
 
 function renderGithubApps() {
     renderGithubTokenBadge();
+    _ghRenderTokenBanner();
     renderGithubHeaderMeta();
     _ghRenderHiddenNotice();
 
@@ -166,12 +176,12 @@ function _ghRenderHiddenNotice() {
     }
     var bd = _ghState.hidden_breakdown || {};
     var parts = [];
-    if (bd.manifest_missing) parts.push(bd.manifest_missing + ' sans manifeste');
-    if (bd.manifest_invalid_yaml) parts.push(bd.manifest_invalid_yaml + ' YAML invalide');
-    if (bd.manifest_schema_invalid) parts.push(bd.manifest_schema_invalid + ' schéma invalide');
-    if (bd.manifest_repo_mismatch) parts.push(bd.manifest_repo_mismatch + ' dépôt différent');
+    Object.keys(GH_REASON_LABELS).forEach(function(key) {
+        if (bd[key]) parts.push(bd[key] + ' ' + GH_REASON_LABELS[key]);
+    });
     if (_ghState.hidden_unchecked_count) parts.push(_ghState.hidden_unchecked_count + ' non vérifiés');
     var detail = parts.length ? 'Masqués : ' + parts.join(' · ') : 'Masqués par le filtrage certification';
+    if (_ghState.token_valid === false) detail = 'Vérification suspendue (token invalide). ' + detail;
     if (!el) {
         el = document.createElement('div');
         el.id = 'githubHiddenCount';
@@ -180,6 +190,31 @@ function _ghRenderHiddenNotice() {
     el.className = 'text-muted small mb-2';
     el.innerHTML = '<i class="bi bi-eye-slash me-1"></i>' + escapeHtml(String(total)) + ' dépôt(s) sans certificat masqués';
     el.setAttribute('title', escapeHtml(detail));
+}
+
+/**
+ * Bannière d'alerte quand le token GitHub est refusé (token_valid === false) :
+ * la certification est suspendue, les badges reflètent le dernier contrôle
+ * réussi. Nœud dédié inséré sous la barre d'outils (pattern
+ * _ghRenderHiddenNotice) — hors #githubAppsGrid pour survivre aux re-rendus ;
+ * retiré dès que le token redevient valide.
+ */
+function _ghRenderTokenBanner() {
+    var grid = document.getElementById('githubAppsGrid');
+    if (!grid || !grid.parentNode) return;
+    var el = document.getElementById('githubTokenBanner');
+    if (_ghState.token_valid !== false) {
+        if (el) el.remove();
+        return;
+    }
+    if (!el) {
+        el = document.createElement('div');
+        el.id = 'githubTokenBanner';
+        grid.parentNode.insertBefore(el, grid);
+    }
+    el.className = 'alert alert-danger py-2 mb-2 d-flex align-items-center justify-content-between gap-2';
+    el.innerHTML = '<span><strong>Token GitHub refusé.</strong> La certification est suspendue : les badges « Certifié » reflètent le dernier contrôle réussi.</span>' +
+        '<button class="btn btn-danger btn-sm text-nowrap" data-action="openGithubTokenModal"><i class="bi bi-key me-1"></i>Renouveler le token</button>';
 }
 
 function _ghEmptyStateHTML(icon, title, text, actionHTML) {
@@ -206,9 +241,19 @@ function _ghRepoBadge(state, repo) {
     if (state === 'integrated') badges = '<span class="badge bg-primary" title="Une app du HUB est liée à ce dépôt"><i class="bi bi-link-45deg me-1"></i>Intégré</span>';
     else if (state === 'archived') badges = '<span class="badge bg-secondary" title="Dépôt archivé sur GitHub"><i class="bi bi-archive me-1"></i>Archivé</span>';
     else badges = '<span class="badge bg-success" title="Dépôt prêt à être ajouté au HUB"><i class="bi bi-check-circle me-1"></i>Dispo</span>';
-    // Certification hub-app.yaml (scan de fond) : badge distinct après le badge d'état
+    // Certification hub-app.yaml (scan de fond) : badge distinct après le badge
+    // d'état. Trois états honnêtes — valid null (inconnu/invérifiable) n'est
+    // JAMAIS présenté comme non certifié (invariant hub_app_manifest.py) ;
+    // manifest_valid absent (vieilles réponses) → aucun badge (défensif).
     if (repo && repo.manifest_valid === true) {
-        badges += ' <span class="badge text-bg-success" title="Manifeste hub-app.yaml vérifié par la dernière certification">Certifié</span>';
+        var certTitle = 'Manifeste hub-app.yaml vérifié' +
+            (repo.manifest_checked_at ? ' ' + formatRelative(repo.manifest_checked_at) : '');
+        badges += ' <span class="badge text-bg-success" title="' + escapeHtml(certTitle) + '">Certifié</span>';
+    } else if (repo && repo.manifest_valid === false) {
+        var reason = GH_REASON_LABELS[repo.manifest_reason] || repo.manifest_reason || 'sans manifeste';
+        badges += ' <span class="badge text-bg-danger" title="' + escapeHtml('hub-app.yaml : ' + reason) + '">Non certifié</span>';
+    } else if (repo && repo.manifest_valid === null) {
+        badges += ' <span class="badge text-bg-warning text-dark" title="' + escapeHtml('Certification impossible à vérifier pour le moment (token GitHub ou réseau)') + '">À vérifier</span>';
     }
     return badges;
 }
