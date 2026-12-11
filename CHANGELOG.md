@@ -30,6 +30,24 @@
 
 ---
 
+## [3.133.1] - 11 décembre 2026
+
+### ⚡ Test de routage blindé contre l'état `certs/` monté du host
+
+- `test_state_shows_app_with_fallback` échouait dans la stack de test isolée
+  (`pouly-test`) : celle-ci monte `certs/` du checkout principal, qui contenait
+  un VRAI wildcard (`*.hub.poulidor.priv`, émis le 03/11/2026) — le GET
+  `/api/routing/state`, lecture seule, le reportait alors que le test suppose
+  un environnement vierge (`wildcard is None`). Échec environnemental, sans
+  rapport avec le code routage (vérifié : aucune différence de code entre
+  versions sur ce chemin).
+- Fix : nouvelle fixture `no_wildcard_cert` (monkeypatch `pki._server_paths`
+  vers un répertoire `tmp_path` vide) — la vraie logique `_wildcard_info`
+  (fichier absent → None) reste exercée. Suite in-container depuis le
+  worktree : 2641 passed, 0 failed (précédemment 2640 + 1 failed).
+
+---
+
 ## [3.133.0] - 11 décembre 2026
 
 ### ⚡ Certification GitHub honnête : inaccessible ≠ manifeste absent
