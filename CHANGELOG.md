@@ -30,6 +30,34 @@
 
 ---
 
+## [3.131.1] - 11 décembre 2026
+
+### ⚡ Centre de mises à jour : cohérence des compteurs + scroll préservé
+
+- Vue « Mises à jour » (bug gauche/droite) : le KPI « Apps à mettre à jour »
+  de la carte Hub et le badge de la liste (« N à mettre à jour · M apps »)
+  sortent des mêmes globals (`ucChecks`/`ucRollback` via `appUpdateRows`),
+  mais les sweeps de statut ne re-rendaient que la liste — le KPI restait
+  figé sur l'état d'avant sweep (« 0 / 38 » face à un badge frais).
+  Nouveau `ucQueueCenterRender()` : les sweeps et les re-checks unitaires
+  re-rendent les DEUX cartes.
+- Vue « Mises à jour » (bug scroll) : chaque `renderCenterApps()` recréait
+  `.uc-scroll` (innerHTML) et les pools parallèles des sweeps (6 rollback +
+  4 checks, un re-render par réponse) faisaient sauter la liste en haut en
+  continu pendant le chargement des statuts. La position de lecture est
+  capturée puis restaurée autour du re-render (clamp natif), et les
+  re-rendus sont coalescés — un seul rendu par fenêtre de 150 ms
+  (`UC_RENDER_THROTTLE_MS`) au lieu d'autant de re-rendus innerHTML
+  consécutifs (perf + stabilité visuelle, aucun ajout d'animation).
+- Tests : `frontend/tests/updates-center-ui.mjs` couvre les deux
+  comportements — préservation du scroll (fausse boîte DOM dont innerHTML
+  recrée `.uc-scroll`, nouveau nœud scrollTop 0) et coalescing + cohérence
+  Hub↔liste (KPI « 1 / 1 » aligné sur le badge, alerte d'app en attente) ;
+  état du module exposé par handle `__ucState` depuis le même eval que le
+  module. Rouge vérifié sans le fix, vert avec.
+
+---
+
 ## [3.131.0] - 11 décembre 2026
 
 ### 📣 Pour les utilisateurs
