@@ -24,6 +24,27 @@ def resolver_up(monkeypatch):
     )
 
 
+@pytest.fixture
+def no_wildcard_cert(monkeypatch, tmp_path):
+    """Isolation de l'état `certs/` du host dans la stack de test.
+
+    La stack `pouly-test` monte `certs/` du checkout principal : elle peut donc
+    contenir un VRAI wildcard déjà émis par le Hub de prod (ex.
+    `*.hub.poulidor.priv` émis le 03/11/2026) — le GET /state, lecture seule,
+    le reporte alors que le test suppose un environnement vierge
+    (échec observé le 11/12/2026 : `wildcard is None` vs cert réel).
+    `_server_paths` est redirigé vers un répertoire vide : la vraie logique
+    `_wildcard_info` (fichier absent → None) reste entièrement exercée.
+    """
+    import pki
+
+    def _isolated_paths(name: str = "hub", certs_root=None):
+        d = tmp_path / "server" / name
+        return d / "server.crt", d / "server.key"
+
+    monkeypatch.setattr(pki, "_server_paths", _isolated_paths)
+
+
 def _auth(admin_token):
     return {"Authorization": f"Bearer {admin_token}"}
 
@@ -68,7 +89,7 @@ async def test_state_zone_not_configured(client, admin_token, async_session, res
 
 @pytest.mark.asyncio
 async def test_state_shows_app_with_fallback(client, admin_token, async_session,
-                                             resolver_up, no_publish):
+                                             resolver_up, no_wildcard_cert, no_publish):
     await _seed_zone(async_session)
     await _seed_app(async_session)
     resp = await client.get(f"{BASE}/state", headers=_auth(admin_token))
