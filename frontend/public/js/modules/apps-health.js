@@ -10,6 +10,39 @@
 
 // ─── Chargement principal ─────────────────────────────────────────────
 
+// Skeletons de premier chargement — mêmes classes de colonnes et mêmes
+// dimensions verrouillées (AHC2_*_MIN_HEIGHT) que les cartes réelles : le
+// remplacement skeleton → cartes pending → cartes santé ne déplace RIEN.
+// Rendu statique (blocs gris), zéro animation — cf. HUBCSS/docs/
+// PERFORMANCE.md : la seule animation tolérée du design system est le
+// fade du scrim de modale.
+function renderAppsHealthSkeletons(count) {
+    var n = count || 12;
+    var col = [];
+    for (var i = 0; i < n; i++) col.push(
+        '<div class="col-6 col-md-4 col-lg-3 col-xl-2" data-skeleton="1">'
+        + '<div style="position:relative;background:#fff;border:1px solid #e2e8f0;border-radius:10px;'
+        + 'box-shadow:0 1px 2px rgba(15,23,42,.05);display:flex;flex-direction:column;min-height:' + AHC2_CARD_MIN_HEIGHT + ';">'
+        + '<div style="background:linear-gradient(135deg,#f8fafc,#ffffff);border-radius:10px 10px 0 0;padding:8px 9px 7px;display:flex;gap:7px;align-items:center;">'
+        + '<div style="width:26px;height:26px;border-radius:7px;background:#e2e8f0;flex:none;"></div>'
+        + '<div style="min-width:0;flex:1;">'
+        + '<div style="height:12px;width:70%;background:#e2e8f0;border-radius:4px;margin:1px 0 3px;"></div>'
+        + '<div style="height:9px;width:45%;background:#f1f5f9;border-radius:4px;"></div>'
+        + '</div></div>'
+        + '<div style="padding:6px 9px 7px;min-height:' + AHC2_BODY_MIN_HEIGHT + ';">'
+        + '<div style="display:flex;justify-content:space-between;gap:6px;padding:1.5px 0;">'
+        + '<div style="height:9px;width:38%;background:#f1f5f9;border-radius:4px;"></div>'
+        + '<div style="height:9px;width:26%;background:#f1f5f9;border-radius:4px;"></div></div>'
+        + '<div style="display:flex;justify-content:space-between;gap:6px;padding:1.5px 0;">'
+        + '<div style="height:9px;width:30%;background:#f1f5f9;border-radius:4px;"></div>'
+        + '<div style="height:9px;width:34%;background:#f1f5f9;border-radius:4px;"></div></div>'
+        + '</div>'
+        + '<div style="margin-top:auto;padding:5px 34px 7px 9px;">'
+        + '<div style="height:9px;width:55%;background:#f1f5f9;border-radius:4px;"></div></div>'
+        + '</div></div>');
+    return col.join('');
+}
+
 var _healthRenderSeq = 0;      // anti-course : le dernier loadAppsHealth gagne
 
 async function loadAppsHealth() {
@@ -17,6 +50,15 @@ async function loadAppsHealth() {
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Sondage…';
     const seq = ++_healthRenderSeq;
+
+    // 0) Premier affichage seulement (grille sans carte réelle rendue —
+    //    loader initial ou vide) : skeletons à dimensions réelles. Un
+    //    re-sondage (bouton, SSE) garde l'existant : on ne remet JAMAIS des
+    //    skeletons sur une grille déjà peuplée (anti-clignotement).
+    var grid0 = document.getElementById('appsHealthGrid');
+    if (grid0 && !grid0.querySelector('[data-slug]')) {
+        grid0.innerHTML = renderAppsHealthSkeletons(12);
+    }
 
     // 1) Rendu IMMÉDIAT : liste des apps (lecture DB, rapide) en état
     //    « vérification… » — plus d'écran vide pendant le sondage du parc.
@@ -86,6 +128,16 @@ var _healthBySlug = {};
 // carte (updateAppsHealthCard) ou le re-sondage complet le restaure donc
 // sans capture DOM fragile.
 var _activityBySlug = {}; // slug -> { label, detail?, step?, total? }
+
+// Stabilité layout (anti-CLS) : dimensions VERROUILLÉES des cartes santé,
+// calées sur la hauteur NATURELLE du cas nominal max (online : corps 2 lignes
+// = 51px, carte = 143px — mesuré en runtime). Le corps réserve ces 2 lignes
+// quel que soit l'état (checking / stopped / aucune donnée) : le passage
+// cartes pending → santé complète ne déplace plus rien, et le re-rendu SSE
+// non plus. Les skeletons de premier chargement partagent ces valeurs
+// (rendu statique, zéro animation — cf. HUBCSS/docs/PERFORMANCE.md).
+var AHC2_BODY_MIN_HEIGHT = '51px';
+var AHC2_CARD_MIN_HEIGHT = '143px';
 
 // Helper global : l'activité est posée/levée par les fonctions déclencheuses
 // (runAppAction, deployBranch) et par le polling du modal atelier
@@ -386,7 +438,7 @@ function renderAppCard(app) {
         ' data-status="' + escapeHtml(app.status || 'checking') + '"' +
         ' data-ws="' + (wsState && wsState.exists ? '1' : '0') + '"' +
         ' data-search="' + escapeHtml((app.name + ' ' + app.slug).toLowerCase()) + '">' +
-        '<div style="position:relative;background:#fff;border:1px solid #e2e8f0;border-radius:10px;box-shadow:0 1px 2px rgba(15,23,42,.05);display:flex;flex-direction:column;height:100%;overflow:visible;">' +
+        '<div style="position:relative;background:#fff;border:1px solid #e2e8f0;border-radius:10px;box-shadow:0 1px 2px rgba(15,23,42,.05);display:flex;flex-direction:column;height:100%;min-height:' + AHC2_CARD_MIN_HEIGHT + ';overflow:visible;">' +
             '<div style="background:' + headGrad + ';border-radius:10px 10px 0 0;padding:8px 9px 7px;display:flex;gap:7px;align-items:center;">' +
                 '<div style="width:26px;height:26px;border-radius:7px;background:' + color + ';display:flex;align-items:center;justify-content:center;color:#fff;font-size:12px;flex:none;">' +
                     '<i class="bi ' + icon + '"></i>' +
@@ -397,7 +449,7 @@ function renderAppCard(app) {
                 '</div>' +
                 _cardDot(app) +
             '</div>' +
-            '<div class="ahc2-body" id="appbody-' + slug + '" style="padding:6px 9px 7px;">' +
+            '<div class="ahc2-body" id="appbody-' + slug + '" style="padding:6px 9px 7px;min-height:' + AHC2_BODY_MIN_HEIGHT + ';">' +
                 _cardBodyLines(app) +
             '</div>' +
             stateBanner +
