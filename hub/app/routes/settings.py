@@ -99,6 +99,14 @@ async def update_setting(
 
     setting.updated_at = utcnow()
     setting.updated_by_id = current_admin.id
+    # Changement de token GitHub NON vide : les certificats établis sous
+    # l'ancien token ne sont plus de confiance → reset de la fraîcheur, le
+    # prochain scan re-certifiera tout le cache. Valeur vide (retrait du
+    # token) : aucun reset, rien n'a été re-vérifié.
+    if key == "github_token" and value:
+        from app.manifest_scan import reset_manifest_revalidation
+
+        await reset_manifest_revalidation(db)
     await db.commit()
 
     # Invalider le cache du token GitHub si concerné

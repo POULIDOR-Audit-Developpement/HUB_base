@@ -10,13 +10,15 @@ ok→invalid. Anti-spam par état persisté (AppSetting). Erreurs réseau
 transitoires non-alarmantes et sans effet sur l'état.
 """
 import asyncio
+from datetime import datetime
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from sqlalchemy import select
 
 from app import github_token_monitor as mon
-from app.models import AppSetting, UserMessage
+from app.models import AppSetting, GithubRepoCache, UserMessage
 
 
 def _transport(status: int) -> httpx.MockTransport:
@@ -191,3 +193,81 @@ class TestPeriodicLoop:
         monkeypatch.setattr(settings, "github_token_check_interval", 0)
         # la boucle doit rendre la main immédiatement (pas de sleep 3600)
         await asyncio.wait_for(mon.periodic_github_token_check(), timeout=1.0)
+
+
+# ─── Transition → valid : re-certification automatique ────────────────
+
+class TestRevalidationOnValidTransition:
+    """Le token redevient valide : les certificats établis sous l'ancien
+    token ne sont plus de confiance → reset de `manifest_checked_at` sur
+    tout le cache + scan de fond non-bloquant (re-certification complète)."""
+
+    async def _seed_certified_repo(self, db, repo_id: int = 11) -> None:
+        db.add(GithubRepoCache(
+            repo_id=repo_id, name="x", full_name="o/x", owner="o",
+            html_url="https://github.com/o/x",
+            clone_url="https://github.com/o/x.git",
+            manifest_valid=True,
+            manifest_checked_at=datetime(2026, 12, 1),
+        ))
+        await db.commit()
+
+    def _mock_scan(self, monkeypatch) -> MagicMock:
+        # Patch au niveau du module manifest_scan : le monitor l'importe
+        # tardivement, l'attribut est résolu à l'appel. Jamais de vrai scan.
+        mock_scan = MagicMock(return_value=True)
+        monkeypatch.setattr("app.manifest_scan.start_manifest_scan", mock_scan)
+        return mock_scan
+
+    async def _reload_checked_at(self, db, repo_id: int = 11):
+        db.expire_all()
+        row = (await db.execute(
+            select(GithubRepoCache).where(GithubRepoCache.repo_id == repo_id)
+        )).scalar_one()
+        return row.manifest_checked_at
+
+    async def test_transition_invalid_to_valid_resets_and_scans(
+            self, async_session, settings, monkeypatch):
+        """invalid→valid (token réparé) : reset des certificats + scan déclenché."""
+        monkeypatch.setattr(settings, "github_token", "ghp_new")
+        await _set_state(async_session, mon.LAST_RESULT_KEY, "invalid")
+        await self._seed_certified_repo(async_session)
+        mock_scan = self._mock_scan(monkeypatch)
+
+        result, alert = await mon.run_check_once(
+            async_session, transport=_transport(200))
+
+        assert (result, alert) == ("valid", False)
+        mock_scan.assert_called_once()  # scan non-bloquant déclenché
+        assert await self._reload_checked_at(async_session) is None
+
+    async def test_transition_error_to_valid_also_resets(
+            self, async_session, settings, monkeypatch):
+        """error→valid (panne réseau puis token réparé) : reset aussi — la
+        condition porte sur le DERNIER RÉSULTAT, pas sur l'état d'alerte."""
+        monkeypatch.setattr(settings, "github_token", "ghp_new")
+        await _set_state(async_session, mon.LAST_RESULT_KEY, "error")
+        await self._seed_certified_repo(async_session)
+        mock_scan = self._mock_scan(monkeypatch)
+
+        result, alert = await mon.run_check_once(
+            async_session, transport=_transport(200))
+
+        assert (result, alert) == ("valid", False)
+        mock_scan.assert_called_once()
+        assert await self._reload_checked_at(async_session) is None
+
+    async def test_stays_valid_does_not_rescan(
+            self, async_session, settings, monkeypatch):
+        """Déjà valid : ni reset ni scan (pas de re-certification inutile)."""
+        monkeypatch.setattr(settings, "github_token", "ghp_ok")
+        await _set_state(async_session, mon.LAST_RESULT_KEY, "valid")
+        await self._seed_certified_repo(async_session)
+        mock_scan = self._mock_scan(monkeypatch)
+
+        result, alert = await mon.run_check_once(
+            async_session, transport=_transport(200))
+
+        assert (result, alert) == ("valid", False)
+        mock_scan.assert_not_called()
+        assert await self._reload_checked_at(async_session) is not None

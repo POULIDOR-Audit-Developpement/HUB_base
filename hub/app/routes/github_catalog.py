@@ -149,6 +149,7 @@ async def list_github_repos(
             manifest_slug=c.manifest_slug,
             manifest_name=c.manifest_name,
             manifest_reason=c.manifest_reason,
+            manifest_checked_at=_iso(c.manifest_checked_at),
         ))
 
     fetched_at = global_fetched

@@ -108,11 +108,24 @@ async def run_check_once(db, *, transport: httpx.AsyncBaseTransport | None = Non
     """
     result = await check_token(db, transport=transport)
     prev_state = await _get_setting(db, STATE_KEY)
+    # Dernier résultat AVANT l'écriture : détecte la transition →valid
+    # (token réparé) pour re-certifier le cache (cadrage sur le dernier
+    # RÉSULTAT, pas sur l'état d'alerte — error→valid doit aussi déclencher).
+    prev_result = await _get_setting(db, LAST_RESULT_KEY)
+    revalidate_manifests = result == "valid" and prev_result != "valid"
     new_state, alert = decide_alert(prev_state, result)
 
     await _set_setting(db, STATE_KEY, new_state)
     await _set_setting(db, LAST_CHECK_KEY, datetime.now(timezone.utc).isoformat())
     await _set_setting(db, LAST_RESULT_KEY, result)
+
+    if revalidate_manifests:
+        # Certificats établis sous l'ancien token : plus de confiance →
+        # reset de la fraîcheur (manifest_checked_at=NULL sur tout le
+        # cache), le scan lancé après le commit re-certifiera tout.
+        from app.manifest_scan import reset_manifest_revalidation
+
+        await reset_manifest_revalidation(db)
 
     if alert:
         result_admins = await db.execute(
@@ -149,6 +162,20 @@ async def run_check_once(db, *, transport: httpx.AsyncBaseTransport | None = Non
         logger.warning("🚨 Token GitHub invalide — %d admin(s) alerté(s)", len(admins))
 
     await db.commit()
+
+    if revalidate_manifests:
+        # Scan de re-certification NON bloquant (import tardif) : un échec
+        # de démarrage ne doit jamais interrompre le moniteur.
+        try:
+            from app.manifest_scan import start_manifest_scan
+
+            start_manifest_scan()
+        except Exception:
+            logger.warning(
+                "Scan de re-certification non démarré (transition token →valid)",
+                exc_info=True,
+            )
+
     return result, alert
 
 
