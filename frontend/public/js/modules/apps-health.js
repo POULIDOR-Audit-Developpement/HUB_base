@@ -8,25 +8,6 @@
  * Fonctions globales pour compatibilite avec les handlers HTML inline.
  */
 
-// Garde cote client : ne pas refresh plus d'une fois / 30s
-var _lastGithubSync = 0;
-
-async function refreshGithubCache() {
-    var now = Date.now();
-    if (now - _lastGithubSync < 30000) return;
-    _lastGithubSync = now;
-    try {
-        var r = await api.refreshGithubRepos();
-        if (!r.token_configured) {
-            // silencieux : l'admin est informe via la vue Apps GitHub
-        } else if (r.error) {
-            console.warn('GitHub cache sync:', r.error);
-        }
-    } catch (e) {
-        // silencieux, non-bloquant
-    }
-}
-
 // ─── Chargement principal ─────────────────────────────────────────────
 
 var _healthRenderSeq = 0;      // anti-course : le dernier loadAppsHealth gagne
@@ -100,17 +81,16 @@ function renderAppsHealthPending(apps) {
 // ciblées SSE (updateAppsHealthCard) sans re-sonder l'API.
 var _healthBySlug = {};
 
-// Caches des bandeaux d'état par carte — le contenu du bandeau est une
-// fonction PURE de ces caches (_stateBannerHTML) : le re-render SSE d'une
-// carte (updateAppsHealthCard) ou le re-sondage complet les restaure donc
+// Cache des bandeaux d'activité par carte — le contenu du bandeau est une
+// fonction PURE de ce cache (_stateBannerHTML) : le re-render SSE d'une
+// carte (updateAppsHealthCard) ou le re-sondage complet le restaure donc
 // sans capture DOM fragile.
-var _updateBySlug = {};   // slug -> payload update-check COMPLET (toute réponse valide : avec ou sans MAJ, y compris atelier / repo non configuré)
 var _activityBySlug = {}; // slug -> { label, detail?, step?, total? }
 
 // Helper global : l'activité est posée/levée par les fonctions déclencheuses
-// (runAppAction, updateApp/triggerDeploy, deployBranch) et par le polling
-// du modal atelier (workshop-ui.js, chargé APRÈS ce fichier). Chaque écriture
-// re-rend le bandeau de la carte concernée.
+// (runAppAction, deployBranch) et par le polling du modal atelier
+// (workshop-ui.js, chargé APRÈS ce fichier). Chaque écriture re-rend le
+// bandeau de la carte concernée.
 window.AppHealthActivity = {
     // Pose l'activité d'un slug (act = {label, detail?, step?, total?}).
     set: function (slug, act) {
@@ -153,12 +133,6 @@ async function renderAppsHealth(data) {
 
     // États atelier : rendus DIRECTEMENT par renderAppCard depuis le payload
     // agrégé (app.workshop) — plus de vague de N x GET /{slug}/workshop.
-
-    // Lance la verification des mises a jour en arriere-plan
-    if (data.apps && data.apps.length) {
-        await refreshGithubCache();
-        checkAllUpdates(data.apps);
-    }
 }
 
 function formatUptime(seconds) {
@@ -192,8 +166,8 @@ function _injectHealthCardStyles() {
         + 'border:1px solid #e2e8f0;border-radius:9px;box-shadow:0 8px 24px rgba(15,23,42,.14);padding:4px;display:none;}'
         // Stabilité de layout : le corps réserve 2 lignes de métriques et le
         // footer 2 lignes de chips (slots cachés systématiques) — les vagues
-        // de chargement (health → chips atelier → chips MàJ) ne changent plus
-        // la hauteur de carte, donc plus rien ne glisse sous un menu ouvert.
+        // de chargement (health → chips atelier) ne changent plus la hauteur
+        // de carte, donc plus rien ne glisse sous un menu ouvert.
         + '.ahc2-body{min-height:44px;}'
         + '.ahc2-foot{min-height:47px;align-content:flex-start;}'
         // Bouton ⋯ : hors du flux du footer, fixé au coin bas-droit de la
@@ -274,127 +248,50 @@ function _cardDot(app) {
         + 'background:' + dot.bg + ';box-shadow:0 0 0 3px ' + dot.halo + ';"></span>';
 }
 
-// Bandeau d'état d'une carte — zone UNIQUE entre corps et panneaux, calculée
-// par priorité depuis les caches : activité en cours > MAJ dispo > rien.
+// Bandeau d'état d'une carte — zone UNIQUE entre corps et panneaux : le
+// bandeau d'activité (bleu) si une activité est posée sur le slug, sinon rien.
 // Vide : slot caché (display:none) — zéro impact layout, le footer ne wrappe
-// jamais différemment entre le premier rendu et le remplissage des caches.
+// jamais différemment entre le premier rendu et le remplissage du cache.
 function _stateBannerHTML(slug) {
     var act = _activityBySlug[slug];
-    var up = _updateBySlug[slug];
-    // Le cache stocke désormais TOUTE réponse du check (chip GH) : le bandeau
-    // MAJ ne se déclenche que sur update_available — une réponse sans MAJ, un
-    // atelier ou un repo non configuré n'affichent rien.
-    var hasUpd = !!(up && up.update_available);
-    if (!act && !hasUpd) {
+    if (!act) {
         return '<div id="state-banner-' + slug + '" style="display:none;"></div>';
     }
-    var inner;
-    if (act) {
-        // Bandeau d'activité (bleu) : spinner + libellé + détail optionnel
-        // + progression « n/total » + barre statique (step/total présents seulement).
-        var bar = '';
-        if (act.step != null && act.total) {
-            var pct = Math.round((act.step / act.total) * 100);
-            bar = '<div style="display:flex;align-items:center;gap:6px;margin-top:3px;">'
-                + '<div style="flex:1;height:4px;background:#bfdbfe;border-radius:2px;overflow:hidden;">'
-                + '<div style="width:' + escapeHtml(String(pct)) + '%;height:100%;background:#2563eb;"></div></div>'
-                + '<span style="flex:none;font-size:9px;font-weight:700;color:#1d4ed8;font-variant-numeric:tabular-nums;">'
-                + escapeHtml(String(act.step)) + '/' + escapeHtml(String(act.total)) + '</span></div>';
-        }
-        inner = '<div style="margin:0 9px 6px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:6px 8px;">'
-            + '<div style="display:flex;align-items:center;gap:7px;">'
-            + '<span class="ahc2-spinner" style="flex:none;"></span>'
-            + '<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10.5px;font-weight:700;color:#1d4ed8;">'
-            + escapeHtml(act.label || '') + '</span></div>'
-            + (act.detail
-                ? '<div style="padding-left:19px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:9.5px;color:#3b82f6;">'
-                  + escapeHtml(act.detail) + '</div>'
-                : '')
-            + bar
-            + '</div>';
-    } else {
-        // Bandeau MAJ (ambré) : label + versions (le slot footer version passe
-        // en visibility:hidden) + bouton « Mettre à jour » + lien changelog.
-        inner = '<div style="margin:0 9px 6px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:6px 8px;">'
-            + '<div style="display:flex;align-items:baseline;gap:5px;flex-wrap:wrap;">'
-            + '<span style="font-size:9px;font-weight:700;color:#92400e;text-transform:uppercase;letter-spacing:.4px;">⬆ MAJ DISPONIBLE</span>'
-            + '<span style="font-size:9.5px;font-weight:600;color:#a16207;font-variant-numeric:tabular-nums;">v'
-            + escapeHtml(up.current_version || '?') + ' → v' + escapeHtml(up.latest_version || '?') + '</span></div>'
-            + '<div style="display:flex;align-items:center;gap:8px;margin-top:4px;">'
-            + '<button data-action="updateApp" data-arg1="' + slug + '" '
-            + 'title="Mise à jour : ' + escapeHtml(up.current_version || '?') + ' → ' + escapeHtml(up.latest_version || '?') + '" '
-            + 'style="background:#d97706;color:#fff;border:0;border-radius:6px;padding:3px 10px;font-size:10px;'
-            + 'font-weight:700;cursor:pointer;white-space:nowrap;">Mettre à jour</button>'
-            + '<span data-action="showChangelog" data-arg1="' + slug + '" data-arg2="' + escapeHtml(up.current_version || '') + '" '
-            + 'title="Voir le changelog" style="font-size:9.5px;color:#a16207;text-decoration:underline;cursor:pointer;">changelog</span>'
-            + '</div></div>';
+    // Bandeau d'activité (bleu) : spinner + libellé + détail optionnel
+    // + progression « n/total » + barre statique (step/total présents seulement).
+    var bar = '';
+    if (act.step != null && act.total) {
+        var pct = Math.round((act.step / act.total) * 100);
+        bar = '<div style="display:flex;align-items:center;gap:6px;margin-top:3px;">'
+            + '<div style="flex:1;height:4px;background:#bfdbfe;border-radius:2px;overflow:hidden;">'
+            + '<div style="width:' + escapeHtml(String(pct)) + '%;height:100%;background:#2563eb;"></div></div>'
+            + '<span style="flex:none;font-size:9px;font-weight:700;color:#1d4ed8;font-variant-numeric:tabular-nums;">'
+            + escapeHtml(String(act.step)) + '/' + escapeHtml(String(act.total)) + '</span></div>';
     }
+    var inner = '<div style="margin:0 9px 6px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:6px 8px;">'
+        + '<div style="display:flex;align-items:center;gap:7px;">'
+        + '<span class="ahc2-spinner" style="flex:none;"></span>'
+        + '<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10.5px;font-weight:700;color:#1d4ed8;">'
+        + escapeHtml(act.label || '') + '</span></div>'
+        + (act.detail
+            ? '<div style="padding-left:19px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:9.5px;color:#3b82f6;">'
+              + escapeHtml(act.detail) + '</div>'
+            : '')
+        + bar
+        + '</div>';
     return '<div id="state-banner-' + slug + '">' + inner + '</div>';
 }
 
-// Re-rend le bandeau d'état d'une carte (slot #state-banner-<slug>) et
-// resynchronise la version du footer : le bandeau MAJ arrive ASYNC (vague
-// checkAllUpdates après le rendu) — sans cette synchro, la version resterait
-// visible en doublon avec les versions du bandeau. Un slot réservé caché
-// (placeholder v0.0.0, sans data-real) ne doit jamais devenir visible.
-// Resynchronise aussi le chip GH du footer (même vague async, cf.
-// _ghChipHTML) — le slot bandeau ET le slot chip vivent dans le même cache.
+// Re-rend le bandeau d'activité d'une carte (slot #state-banner-<slug>) et
+// resynchronise la visibilité de la version du footer (appver-<slug>) :
+// visible seulement si la version réelle (data-real="1") est présente —
+// un slot réservé caché (placeholder v0.0.0, sans data-real) ne doit
+// jamais devenir visible.
 function renderStateBanner(slug) {
     var slot = document.getElementById('state-banner-' + slug);
     if (slot) slot.outerHTML = _stateBannerHTML(slug);
-    var up = _updateBySlug[slug];
-    var hasUpd = !!(up && up.update_available);
     var ver = document.getElementById('appver-' + slug);
-    if (ver) ver.style.visibility = (hasUpd || !ver.getAttribute('data-real')) ? 'hidden' : '';
-    var chip = document.getElementById('gh-chip-' + slug);
-    if (chip) chip.outerHTML = _ghChipHTML(slug);
-}
-
-// Chip « GH … » du footer — version GitHub (release ou dernier tag sémantique,
-// cf. contrat check_update : source "release"|"tag"|null) affichée à côté de
-// la version du parc. Fonction PURE du cache _updateBySlug : rendue par
-// renderAppCard (le chip survit au re-render SSE updateAppsHealthCard) et
-// resynchronisée par renderStateBanner quand le check async complète.
-// 5 états, dans l'ordre :
-//   1. pas de réponse encore       → slot réservé caché « GH v9.9.9 » (zéro
-//                                    saut de layout au premier check) ;
-//   2. atelier (is_workshop)       → slot réservé caché aussi — PAS de chip GH
-//                                    sur une instance atelier (elle suit une
-//                                    branche du parent, pas les versions GitHub) ;
-//   3. repo non configuré          → gris « GH ? » (dépôt git absent — action admin) ;
-//   4. MAJ dispo + version connue  → ambre « GH vX » (le détail vit dans le
-//                                    bandeau ambré, jamais l'un sans l'autre) ;
-//   5. version GitHub connue à jour → vert « GH = » ;
-//      sinon (version inconnue : aucun tag sémantique, check GitHub ou
-//      moteur indisponible, rate-limit…) → gris « GH ? » — title sobre,
-//      jamais une cause affirmée qu'on ne connaît pas.
-function _ghChipHTML(slug) {
-    var u = _updateBySlug[slug];
-    if (!u || u.is_workshop) {
-        return '<span id="gh-chip-' + slug + '" style="visibility:hidden;display:inline-block;">GH v9.9.9</span>';
-    }
-    var fg, bg, text, title;
-    if (!u.repo_configured) {
-        fg = '#64748b'; bg = '#f1f5f9';
-        text = 'GH ?';
-        title = 'Dépôt git non configuré (admin) — détection impossible';
-    } else if (u.update_available && u.latest_version) {
-        fg = '#92400e'; bg = '#fef3c7';
-        text = 'GH v' + escapeHtml(u.latest_version);
-        title = 'GitHub v' + u.latest_version + ' disponible — voir le bandeau ambré';
-    } else if (u.latest_version) {
-        fg = '#166534'; bg = '#dcfce7';
-        text = 'GH =';
-        title = 'À jour : GitHub v' + u.latest_version;
-    } else {
-        fg = '#64748b'; bg = '#f1f5f9';
-        text = 'GH ?';
-        title = 'Version de mise à jour inconnue (check GitHub ou moteur indisponible)';
-    }
-    return '<span id="gh-chip-' + slug + '" title="' + escapeHtml(title) + '" '
-        + 'style="display:inline-block;font-size:8.5px;font-weight:700;color:' + fg + ';'
-        + 'background:' + bg + ';border-radius:4px;padding:1px 5px;border:0;cursor:default;">'
-        + text + '</span>';
+    if (ver) ver.style.visibility = ver.getAttribute('data-real') ? '' : 'hidden';
 }
 
 function renderAppCard(app) {
@@ -429,24 +326,12 @@ function renderAppCard(app) {
 
     // Version courante — slot réservé si inconnue au premier rendu (vague
     // /apps/all) : largeur fixe cachée, la vraie version arrive avec /health.
-    // Bandeau MAJ affiché : les versions vivent dans le bandeau, le slot
-    // footer reste réservé (visibility:hidden — PAS display:none) pour ne
-    // jamais changer la composition du footer.
-    var hasUpd = !!(_updateBySlug[slug] && _updateBySlug[slug].update_available);
-    var versionSpan = hasUpd
-        ? '<span id="appver-' + slug + '" style="visibility:hidden;">v0.0.0·</span>'
-        : (version
-            ? '<span id="appver-' + slug + '" data-real="1" title="Version déployée">v' + escapeHtml(version) + '</span><span style="color:#cbd5e1;">·</span>'
-            : '<span id="appver-' + slug + '" style="visibility:hidden;">v0.0.0·</span>');
+    var versionSpan = version
+        ? '<span id="appver-' + slug + '" data-real="1" title="Version déployée">v' + escapeHtml(version) + '</span><span style="color:#cbd5e1;">·</span>'
+        : '<span id="appver-' + slug + '" style="visibility:hidden;">v0.0.0·</span>';
 
-    // Chip GH (version GitHub : release ou dernier tag sémantique) — fonction
-    // pure du cache (slot réservé caché avant le premier check), inséré après
-    // la version du parc et avant le label Hub. Survit au re-render SSE :
-    // rendu depuis le cache, jamais capturé depuis le DOM.
-    var ghChip = _ghChipHTML(slug);
-
-    // Bandeau d'état (activité > MAJ > vide) — rendu depuis les caches module,
-    // inséré entre le corps et les panneaux (voir _stateBannerHTML).
+    // Bandeau d'activité — rendu depuis le cache module, inséré entre le
+    // corps et les panneaux (voir _stateBannerHTML).
     var stateBanner = _stateBannerHTML(slug);
 
     // Compteur de conteneurs — slot RÉSERVÉ (placeholder caché de largeur max)
@@ -473,7 +358,7 @@ function renderAppCard(app) {
 
     // Menu ⋯ unique (dropdown vanilla, instantané) — absent pour les apps système.
     // Items activés selon le statut : Démarrer si stopped|offline ; Arrêter +
-    // Redémarrer + Socle si online|degraded ; Logs / MàJ / Branches toujours.
+    // Redémarrer + Socle si online|degraded ; Logs / Branches toujours.
     var moreMenu = '';
     if (!isSystemApp) {
         var st = app.status || 'checking';
@@ -492,7 +377,6 @@ function renderAppCard(app) {
             + '<div class="sep"></div>'
             + '<button role="menuitem" data-action="showLogs" data-arg1="' + slug + '"><span class="mi">📋</span> Logs</button>'
             + '<button role="menuitem"' + dis(canStopRestart) + ' data-action="socleCheck" data-arg1="' + slug + '"><span class="mi">🩺</span> Socle</button>'
-            + '<button role="menuitem" data-action="updateApp" data-arg1="' + slug + '"><span class="mi">⬆</span> Mettre à jour</button>'
             + '<button role="menuitem" data-action="toggleBranches" data-arg1="' + slug + '"><span class="mi">🌿</span> Branches</button>'
             + '</div>';
     }
@@ -522,7 +406,6 @@ function renderAppCard(app) {
             '<div class="ahc2-foot" style="margin-top:auto;padding:5px 34px 7px 9px;display:flex;align-items:center;flex-wrap:wrap;font-size:9.5px;color:#94a3b8;gap:4px;">' +
                 systemChip +
                 versionSpan +
-                ghChip +
                 '<span title="Intégration Hub">' + hubLabel + '</span>' +
                 contSpan +
                 wsChip +
@@ -625,35 +508,6 @@ async function deployBranch(slug) {
     } catch (e) {
         AppHealthActivity.clear(slug);
         showToast('Atelier', e.message, 'danger');
-    }
-}
-
-// ─── Mise à jour par le moteur (livraison 3 : plan puis confirmation) ───
-
-async function updateApp(slug) {
-    // Anti double-clic : une activité déjà posée sur ce slug (action ou MAJ en
-    // cours) suffit — l'ancien bouton « Mettre à jour » n'est plus rendu.
-    if (AppHealthActivity.get(slug)) return;
-    if (!confirm('Mettre à jour ' + slug + ' ? Le moteur propose un plan — aucune action n\'est menée avant votre confirmation.')) return;
-    AppHealthActivity.set(slug, { label: 'Mise à jour…' });
-    try {
-        // Le suivi complet vit dans triggerDeploy (admin-app-deploy.js) :
-        // modale de plan à awaiting_approval (Approuver/Annuler), remède +
-        // Recontrôler à blocked_host_step, Reprendre à interrupted, journal
-        // <pre>, verdict toasté. Le bandeau suit l'étape courante via le
-        // modèle front (updates-model.stepLabel) — le moteur n'a pas d'ordre
-        // fixe d'étapes : pas de progression « n/total ».
-        await triggerDeploy(slug, {
-            onChange: function (job) {
-                var label = stepLabel(job.step) || job.stateLabel;
-                AppHealthActivity.set(slug, { label: 'Mise à jour — ' + label });
-            },
-            onFinish: function () { loadAppsHealth(); },
-        });
-    } finally {
-        // Source UNIQUE de nettoyage du bandeau : verdict, abandon du suivi
-        // (plafond 2 h) ou refus de soumission — il disparaît ici.
-        AppHealthActivity.clear(slug);
     }
 }
 
@@ -825,293 +679,12 @@ async function showLogs(slug) {
     }
 }
 
-// ─── Update check + Changelog ─────────────────────────────────────────
-
-// Check des mises à jour — pool de concurrence 5 (séquentiel, le badge
-// n'apparaissait que très tard sur un parc complet). Toute réponse VALIDE
-// remplace le cache (désormais TOUTE réponse est stockée : avec ou sans MAJ,
-// y compris atelier / repo non configuré — cf. contrat check_update) : le
-// chip GH et le bandeau se rendent depuis ce dernier état connu, et une MAJ
-// disparue n'a plus de fantôme (la nouvelle réponse la remplace, le bandeau
-// repasse à display:none). Erreur réseau/HTTP → cache INCHANGÉ (dernier
-// état connu conservé) et pas de re-rendu — le check reste non-bloquant.
-async function checkAllUpdates(apps) {
-    var next = 0;
-    async function worker() {
-        while (next < apps.length) {
-            var app = apps[next++];
-            try {
-                var update = await api.checkUpdate(app.slug);
-                if (update && typeof update === 'object') {
-                    _updateBySlug[app.slug] = update;
-                    renderStateBanner(app.slug);
-                }
-                // Réponse malformée (null/absente) → dernier état connu conservé.
-            } catch (e) {
-                // Silencieux — le check de mise a jour est non-bloquant,
-                // le cache garde le dernier état connu.
-            }
-        }
-    }
-    var workers = [];
-    for (var w = 0; w < 5 && w < apps.length; w++) workers.push(worker());
-    await Promise.all(workers);
-}
-
-async function showChangelog(slug, currentVersion) {
-    _changelogState = { slug: slug, releases: [], selectedIndex: 0, tab: 'notes', currentVersion: currentVersion || null };
-    var modal = _showModal('Changelog — ' + slug,
-        '<div class="text-center py-4"><div class="spinner-border spinner-border-sm"></div> Chargement des releases…</div>');
-    try {
-        var result = await api.getReleases(slug);
-        if (!result.ok || !result.releases || !result.releases.length) {
-            return await _showRawChangelog(modal, slug);
-        }
-        _changelogState.releases = result.releases;
-        _renderChangelogBody(modal);
-    } catch (error) {
-        modal.querySelector('.modal-body').innerHTML =
-            '<div class="alert alert-danger">Erreur: ' + escapeHtml(error.message) + '</div>';
-    }
-}
-
-var _changelogState = { slug: null, releases: [], selectedIndex: 0, tab: 'notes' };
-
-async function _showRawChangelog(modal, slug) {
-    try {
-        var result = await api.getChangelog(slug);
-        if (!result.ok || !result.markdown) {
-            modal.querySelector('.modal-body').innerHTML =
-                '<div class="alert alert-warning">Aucun changelog disponible (repo non configuré ou inaccessible).</div>';
-            return;
-        }
-        modal.querySelector('.modal-body').innerHTML =
-            '<pre style="font-size:12px;line-height:1.5;max-height:60vh;overflow:auto;background:#f8fafc;color:#334155;padding:16px;border-radius:6px;white-space:pre-wrap;font-family:system-ui,-apple-system,sans-serif;">' +
-            escapeHtml(result.markdown) + '</pre>';
-    } catch (error) {
-        modal.querySelector('.modal-body').innerHTML =
-            '<div class="alert alert-danger">Erreur: ' + escapeHtml(error.message) + '</div>';
-    }
-}
-
-function _renderChangelogBody(modal) {
-    var s = _changelogState;
-    var options = s.releases.map(function (r, i) {
-        return '<option value="' + i + '"' + (i === s.selectedIndex ? ' selected' : '') + '>' +
-            escapeHtml(r.tag) + (r.published_at ? ' — ' + _formatDate(r.published_at) : '') +
-            '</option>';
-    }).join('');
-
-    var release = s.releases[s.selectedIndex];
-    var prevTag = (s.selectedIndex + 1 < s.releases.length) ? s.releases[s.selectedIndex + 1].tag : null;
-    var notesBtn = s.tab === 'notes' ? 'btn-primary' : 'btn-outline-secondary';
-    var codeBtn = s.tab === 'code' ? 'btn-primary' : 'btn-outline-secondary';
-
-    modal.querySelector('.modal-body').innerHTML =
-        '<div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap;">' +
-            '<select data-action="_changelogSelectVersion" data-arg1="$el" class="form-select form-select-sm" style="width:auto;">' +
-                options +
-            '</select>' +
-            (release.html_url ? '<a href="' + escapeHtml(release.html_url) + '" target="_blank" style="font-size:12px;color:#6366f1;text-decoration:none;">GitHub ↗</a>' : '') +
-            '<div style="margin-left:auto;">' +
-                '<button data-action="_changelogTab" data-args="notes" class="btn btn-sm ' + notesBtn + '">📖 Notes</button> ' +
-                '<button data-action="_changelogTab" data-args="code" class="btn btn-sm ' + codeBtn + '"' +
-                    (prevTag ? '' : ' disabled title="Première version : pas de comparaison"') +
-                '> Code</button>' +
-            '</div>' +
-        '</div>' +
-        '<div id="changelogTabContent"></div>';
-
-    if (s.tab === 'notes') {
-        _renderNotesTab(release);
-    } else {
-        _loadDiffTab(s.slug, prevTag, release.tag);
-    }
-}
-
-function _renderNotesTab(release) {
-    var el = document.getElementById('changelogTabContent');
-    if (!el) return;
-
-    // Mode cumulatif : afficher les notes de TOUTES les versions
-    // entre la version actuelle (depuis le badge) et la derniere release.
-    var s = _changelogState;
-    // Mode cumulatif : uniquement depuis le badge (currentVersion fourni)
-    // et quand on regarde la derniere version (selectedIndex === 0).
-    if (s.currentVersion && s.selectedIndex === 0) {
-        var newerReleases = s.releases.filter(function (r) {
-            return _versionNewer(r.tag, s.currentVersion);
-        });
-        // Si au moins 2 releases plus recentes (ou 1 mais differente de la selection),
-        // on affiche le cumul. Sinon on tombe sur le mode normal.
-        if (newerReleases.length >= 1) {
-            _renderCumulativeNotes(newerReleases, s.currentVersion);
-            return;
-        }
-    }
-
-    // Mode normal : notes d'une seule version
-    _renderSingleNotes(release);
-}
-
-function _renderSingleNotes(release) {
-    var el = document.getElementById('changelogTabContent');
-    if (!el) return;
-    var body = release.body ? escapeHtml(release.body) : '(pas de notes pour cette version)';
-    el.innerHTML =
-        '<pre style="font-size:12px;line-height:1.5;max-height:55vh;overflow:auto;background:#f8fafc;color:#334155;padding:16px;border-radius:6px;white-space:pre-wrap;font-family:system-ui,-apple-system,sans-serif;">' +
-        body + '</pre>';
-}
-
-function _renderCumulativeNotes(newerReleases, fromVersion) {
-    var el = document.getElementById('changelogTabContent');
-    if (!el) return;
-
-    var toVersion = newerReleases[0].tag;
-    var header = '<div style="font-size:13px;color:#6366f1;margin-bottom:10px;font-weight:600;">' +
-        '📋 Notes cumulatives : <strong>' + escapeHtml(fromVersion) + '</strong> → <strong>' + escapeHtml(toVersion) + '</strong> ' +
-        '(' + newerReleases.length + ' version' + (newerReleases.length > 1 ? 's' : '') + ')' +
-        '</div>';
-
-    var sections = newerReleases.map(function (r) {
-        var body = r.body ? escapeHtml(r.body) : '(pas de notes)';
-        return '<div style="border:1px solid #e2e8f0;border-radius:6px;margin-bottom:10px;padding:12px;background:#fff;">' +
-            '<div style="font-weight:600;font-size:13px;color:#0f172a;margin-bottom:6px;">' +
-            escapeHtml(r.tag) + (r.published_at ? ' — <span style="color:#94a3b8;font-weight:400;">' + _formatDate(r.published_at) + '</span>' : '') +
-            '</div>' +
-            '<pre style="font-size:12px;line-height:1.5;background:#f8fafc;color:#334155;padding:10px;border-radius:4px;white-space:pre-wrap;font-family:system-ui,-apple-system,sans-serif;margin:0;">' +
-            body + '</pre>' +
-            '</div>';
-    }).join('');
-
-    el.innerHTML =
-        '<div style="max-height:55vh;overflow:auto;">' +
-        header +
-        sections +
-        '<div style="font-size:11px;color:#94a3b8;margin-top:8px;">Utilisez le selecteur de version ci-dessus pour voir les details d\'une version specifique.</div>' +
-        '</div>';
-}
-
-function _parseVersion(v) {
-    return (v || '0').split('.').map(function (p) { return parseInt(p, 10) || 0; });
-}
-
-function _versionNewer(a, b) {
-    var pa = _parseVersion(a), pb = _parseVersion(b);
-    for (var i = 0; i < 3; i++) {
-        if (pa[i] > pb[i]) return true;
-        if (pa[i] < pb[i]) return false;
-    }
-    return false;
-}
-
-async function _loadDiffTab(slug, fromTag, toTag) {
-    var el = document.getElementById('changelogTabContent');
-    if (!el) return;
-    el.innerHTML = '<div class="text-center py-3"><div class="spinner-border spinner-border-sm"></div> Chargement du diff…</div>';
-    try {
-        var result = await api.getDiff(slug, fromTag, toTag);
-        if (!result.ok || !result.files || !result.files.length) {
-            el.innerHTML = '<div class="alert alert-warning">Aucun fichier modifié trouvé (comparaison ' +
-                escapeHtml(fromTag) + ' → ' + escapeHtml(toTag) + ').</div>';
-            return;
-        }
-        _renderDiffTab(result);
-    } catch (error) {
-        el.innerHTML = '<div class="alert alert-danger">Erreur: ' + escapeHtml(error.message) + '</div>';
-    }
-}
-
-function _renderDiffTab(diff) {
-    var el = document.getElementById('changelogTabContent');
-    if (!el) return;
-
-    var totalAdd = 0, totalDel = 0;
-    diff.files.forEach(function (f) { totalAdd += f.additions; totalDel += f.deletions; });
-
-    var summary = diff.total_commits + ' commit' + (diff.total_commits !== 1 ? 's' : '') +
-        ' · ' + diff.files.length + ' fichier' + (diff.files.length !== 1 ? 's' : '') +
-        ' · <span style="color:#16a34a;">+' + totalAdd + '</span>' +
-        ' <span style="color:#dc2626;">-' + totalDel + '</span>';
-
-    var fileList = diff.files.map(function (f, i) {
-        var icon = f.status === 'added' ? '🟢' : f.status === 'removed' ? '🔴' : f.status === 'renamed' ? '🔄' : '🟡';
-        var toggleBtn = f.patch
-            ? '<button data-action="_toggleDiff" data-arg1="diff-' + i + '" data-arg2="$el" class="btn btn-sm btn-outline-secondary py-0 px-1" style="font-size:11px;">▸</button>'
-            : '<span style="font-size:11px;color:#94a3b8;">(diff trop grand)</span>';
-        var patchHtml = f.patch
-            ? '<div id="diff-' + i + '" style="display:none;margin-top:6px;">' + _colorizeDiff(f.patch) + '</div>'
-            : '';
-        return '<div style="padding:5px 0;border-bottom:1px solid #f1f5f9;">' +
-            '<div style="display:flex;align-items:center;gap:8px;font-size:12px;">' +
-                '<span>' + icon + '</span>' +
-                '<span style="flex:1;font-family:monospace;color:#334155;word-break:break-all;">' + escapeHtml(f.filename) + '</span>' +
-                '<span style="color:#16a34a;font-size:11px;white-space:nowrap;">+' + f.additions + '</span>' +
-                '<span style="color:#dc2626;font-size:11px;white-space:nowrap;">-' + f.deletions + '</span>' +
-                toggleBtn +
-            '</div>' +
-            patchHtml +
-        '</div>';
-    }).join('');
-
-    el.innerHTML =
-        '<div style="font-size:12px;color:#64748b;margin-bottom:8px;">' + summary + '</div>' +
-        '<div style="max-height:55vh;overflow:auto;">' + fileList + '</div>' +
-        (diff.html_url ? '<div style="margin-top:8px;"><a href="' + escapeHtml(diff.html_url) + '" target="_blank" style="font-size:12px;color:#6366f1;">Voir la comparaison complète sur GitHub ↗</a></div>' : '');
-}
-
-function _colorizeDiff(patch) {
-    var lines = escapeHtml(patch).split('\n');
-    return '<pre style="font-size:11px;line-height:1.4;background:#1e293b;color:#cbd5e1;padding:10px;border-radius:4px;overflow-x:auto;white-space:pre-wrap;">' +
-        lines.map(function (line) {
-            if (line.charAt(0) === '+') return '<span style="color:#4ade80;">' + line + '</span>';
-            if (line.charAt(0) === '-') return '<span style="color:#f87171;">' + line + '</span>';
-            if (line.substring(0, 2) === '@@') return '<span style="color:#818cf8;">' + line + '</span>';
-            return line;
-        }).join('\n') + '</pre>';
-}
-
-function _toggleDiff(id, btn) {
-    var el = document.getElementById(id);
-    if (!el) return;
-    if (el.style.display === 'none') {
-        el.style.display = 'block';
-        btn.textContent = '▾';
-    } else {
-        el.style.display = 'none';
-        btn.textContent = '▸';
-    }
-}
-
-function _changelogSelectVersion(el) {
-    _changelogState.selectedIndex = parseInt(el.value, 10);
-    _changelogState.tab = 'notes';
-    var modal = document.getElementById('appsHealthModal');
-    if (modal) _renderChangelogBody(modal);
-}
-
 /**
  * Ferme le modal de santé des apps (data-action du btn-close du modal généré)
  */
 function closeAppsHealthModal() {
     var modal = document.getElementById('appsHealthModal');
     if (modal) modal.remove();
-}
-
-function _changelogTab(tab) {
-    _changelogState.tab = tab;
-    var modal = document.getElementById('appsHealthModal');
-    if (modal) _renderChangelogBody(modal);
-}
-
-function _formatDate(iso) {
-    if (!iso) return '';
-    try {
-        var d = new Date(iso);
-        return d.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' });
-    } catch (e) {
-        return iso.substring(0, 10);
-    }
 }
 
 // ─── Modal utilitaire ─────────────────────────────────────────────────
@@ -1179,9 +752,9 @@ function updateAppsHealthCard(slug, healthItem) {
     }
 
     // États à préserver (le re-render d'une carte les recrée fermés/vides) :
-    // panneaux branch/atelier, chip atelier, data-ws. Le bandeau d'état
-    // (MAJ/activité) n'a PAS besoin de capture : renderAppCard le recrée
-    // depuis les caches _updateBySlug/_activityBySlug.
+    // panneaux branch/atelier, chip atelier, data-ws. Le bandeau d'activité
+    // n'a PAS besoin de capture : renderAppCard le recrée depuis le cache
+    // _activityBySlug.
     // visibility fait partie de l'état : les slots réservés (placeholders
     // cachés) sont différenciés des chips réellement remplis.
     function _capture(id) {
