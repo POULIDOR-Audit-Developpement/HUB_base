@@ -30,6 +30,44 @@
 
 ---
 
+## [3.133.0] - 11 décembre 2026
+
+### ⚡ Certification GitHub honnête : inaccessible ≠ manifeste absent
+
+- Racine du bug constaté sur `controle-prevoyance` : token GitHub invalide +
+  dépôt privé → raw.githubusercontent répond 404 MÊME authentifié, et
+  `check_manifest` assimilait ce 404 à un `manifest_missing` — d'où un 422
+  « Certificat hub-app.yaml invalide » sur un dépôt affiché « Certifié ».
+- `check_manifest` sonde désormais `GET /repos/{owner}/{repo}` (mêmes infos de
+  token) sur un 404 raw : sonde 200 → `manifest_missing` réel ; sonde
+  401/403/404 → `manifest_unverifiable` (inconnu, jamais une décertification) ;
+  sonde en panne/autre → inconnu neutre (comportement inchangé). Invariant
+  « inconnu ≠ non certifié » intact (`update_cache_manifest` inchangé).
+- Messages 422 des deux portes de certification (`POST /prepare` du catalogue,
+  `POST /api/apps/`) orientés token quand `reason_key=manifest_unverifiable`,
+  avec renvoi explicite à la vue Apps GitHub.
+- Re-certification automatique au changement de token : nouveau helper
+  `reset_manifest_revalidation()` (`manifest_checked_at=NULL` sur tout le
+  cache, sans toucher `manifest_valid`/`manifest_reason`), appelé (1) à la
+  sauvegarde d'un `github_token` non vide (route settings, même transaction) et
+  (2) à la transition `→valid` du moniteur de token (cadrée sur le dernier
+  RÉSULTAT, pas sur l'état d'alerte — `error→valid` déclenche aussi) ; scan de
+  re-certification lancé non-bloquant après commit.
+- `GET /api/apps/github/repos` expose `manifest_checked_at` (ISO ou None) :
+  fraîcheur du dernier certificat RÉSOLU.
+- Vue admin Apps GitHub : badges certificat à 3 états honnêtes — « Certifié »
+  (succès, avec ancienneté au survol via `manifest_checked_at`), « À vérifier »
+  (inconnu/invérifiable, ambre), « Non certifié » (rouge, motif au survol via
+  nouvelle map `GH_REASON_LABELS`, incluant « accès impossible ») ; bannière
+  d'alerte dédiée quand le token est refusé (bouton « Renouveler le token »,
+  nœud hors grille, pattern `_ghRenderHiddenNotice`) ; notice des dépôts
+  masqués ventilée par `GH_REASON_LABELS` et préfixée « Vérification suspendue
+  (token invalide) » le cas échéant.
+- Tests : +14 (sonde 404 ×4, reset revalidation + save setting + transitions
+  moniteur ×10) ; suite complète 2720 passed, 1 skipped.
+
+---
+
 ## [3.132.0] - 11 décembre 2026
 
 ### 📣 Pour les utilisateurs
