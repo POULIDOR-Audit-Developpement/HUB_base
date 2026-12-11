@@ -24,7 +24,8 @@ import logging
 from datetime import timedelta
 from typing import Optional
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.hub_app_manifest import (
     ManifestCheckResult,
@@ -90,6 +91,22 @@ def start_manifest_scan() -> bool:
         _scan_state["running"] = False
         raise
     return True
+
+
+async def reset_manifest_revalidation(db: AsyncSession) -> int:
+    """Reset la fraîcheur du certificat de TOUTES les lignes du cache.
+
+    `manifest_checked_at=NULL` : la règle de revalidation resélectionnera
+    tout le cache au prochain scan. Appelé au changement de token GitHub
+    (sauvegarde du setting, transition →valid du moniteur) : les certificats
+    établis sous l'ancien token ne sont plus de confiance. Ne modifie NI
+    `manifest_valid` NI `manifest_reason` (invariant : inconnu ≠ non
+    certifié). Retourne le rowcount (lignes réinitialisées).
+    """
+    res = await db.execute(
+        update(GithubRepoCache).values(manifest_checked_at=None)
+    )
+    return res.rowcount
 
 
 async def _select_repo_ids_to_revalidate() -> list[int]:

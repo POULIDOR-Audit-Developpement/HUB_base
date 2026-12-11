@@ -2250,6 +2250,9 @@ class GithubRepo(BaseModel):
     manifest_slug: Optional[str] = None
     manifest_name: Optional[str] = None
     manifest_reason: Optional[str] = None
+    # Fraîcheur du certificat (ISO ou None) : date du dernier contrôle
+    # RÉSOLU (valid=None n'avance jamais cette date — update_cache_manifest).
+    manifest_checked_at: Optional[str] = None
 
 
 class GithubRepoListResponse(BaseModel):

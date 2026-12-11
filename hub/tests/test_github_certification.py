@@ -15,7 +15,8 @@ Task 8 : POST /api/apps/ exige le certificat (branche par défaut résolue par
 le cache puis l'API GitHub) ; bypass admin explicite autorisé et loggué ;
 URL non-GitHub : check sauté.
 """
-from datetime import timedelta
+from datetime import datetime, timedelta
+from typing import Optional
 
 import pytest
 
@@ -550,3 +551,95 @@ async def test_create_app_blocks_on_github_unreachable(client, admin_token, asyn
     rows = (await async_session.execute(
         select(Application).where(Application.slug == "x-app-down"))).scalars().all()
     assert rows == []                            # aucune ligne en cas de refus
+
+
+# ===== Task 2 : réactivation des certifications au changement de token =====
+
+from sqlalchemy import select
+
+from app.manifest_scan import reset_manifest_revalidation
+
+
+def _seed_certified(async_session, repo_id: int, name: str,
+                    checked_at: Optional[datetime] = None):
+    """Seed une ligne certifiée (manifest_valid=True) avec sa date de certificat."""
+    async_session.add(GithubRepoCache(
+        repo_id=repo_id, name=name, full_name=f"MYCOMPANY/{name}",
+        owner="MYCOMPANY",
+        html_url=f"https://github.com/MYCOMPANY/{name}",
+        clone_url=f"https://github.com/MYCOMPANY/{name}.git",
+        manifest_valid=True,
+        manifest_checked_at=checked_at,
+    ))
+
+
+@pytest.mark.asyncio
+async def test_reset_manifest_revalidation_clears_checked_at(async_session):
+    """Reset global : manifest_checked_at=NULL sur TOUTES les lignes du cache,
+    rowcount retourné — le prochain scan re-certifiera tout le dépôt."""
+    _seed_certified(async_session, 701, "reset-a", datetime(2026, 12, 1))
+    _seed_certified(async_session, 702, "reset-b", datetime(2026, 12, 2))
+    await async_session.commit()
+
+    n = await reset_manifest_revalidation(async_session)
+    await async_session.commit()
+    assert n == 2
+
+    async_session.expire_all()  # sync : écriture bulk, objets possiblement périmés
+    rows = (await async_session.execute(
+        select(GithubRepoCache).order_by(GithubRepoCache.repo_id))).scalars().all()
+    assert [r.repo_id for r in rows] == [701, 702]
+    assert all(r.manifest_checked_at is None for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_save_github_token_resets_revalidation(client, admin_token, async_session):
+    """PUT /api/settings/github_token NON vide → reset de la fraîcheur des
+    certificats AVANT le commit (les anciens certificats datent de l'ancien
+    token). La valeur du token n'est JAMAIS renvoyée en clair."""
+    _seed_certified(async_session, 703, "reset-save", datetime(2026, 12, 1))
+    await async_session.commit()
+
+    r = await client.put("/api/settings/github_token",
+                         json={"value": "ghp_test_new"},
+                         headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    assert r.json()["value"] is None  # réglage secret : valeur masquée
+
+    async_session.expire_all()
+    row = (await async_session.execute(
+        select(GithubRepoCache).where(GithubRepoCache.repo_id == 703))).scalar_one()
+    assert row.manifest_checked_at is None
+
+
+@pytest.mark.asyncio
+async def test_save_github_token_empty_does_not_reset(client, admin_token, async_session):
+    """PUT /api/settings/github_token VIDE (retrait du token) → aucun reset :
+    rien n'a été re-vérifié, les certificats restent intacts."""
+    _seed_certified(async_session, 704, "reset-empty", datetime(2026, 12, 1))
+    await async_session.commit()
+
+    r = await client.put("/api/settings/github_token",
+                         json={"value": ""},
+                         headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+
+    async_session.expire_all()
+    row = (await async_session.execute(
+        select(GithubRepoCache).where(GithubRepoCache.repo_id == 704))).scalar_one()
+    assert row.manifest_checked_at is not None
+
+
+@pytest.mark.asyncio
+async def test_list_exposes_manifest_checked_at(client, admin_token, async_session):
+    """GET /repos expose la fraîcheur du certificat (ISO ou None) par repo."""
+    _seed_certified(async_session, 705, "certified-fresh",
+                    datetime(2026, 12, 10, 12, 30))
+    _seed_certified(async_session, 706, "certified-never", None)
+    await async_session.commit()
+
+    r = await client.get("/api/apps/github/repos", headers=get_auth_header(admin_token))
+    assert r.status_code == 200
+    by_name = {x["name"]: x for x in r.json()["repos"]}
+    assert by_name["certified-fresh"]["manifest_checked_at"] == "2026-12-10T12:30:00"
+    assert by_name["certified-never"]["manifest_checked_at"] is None
