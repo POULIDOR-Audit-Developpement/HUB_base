@@ -9,7 +9,8 @@ distingue trois états, matérialisés par `ManifestCheckResult.valid` :
 
 - ``True``  : certifié (schéma OK, repository cross-checké le cas échéant) ;
 - ``False`` : invalidé (``reason_key`` précise la cause) ;
-- ``None``  : inconnu (jamais vérifié, ou GitHub raw injoignable) —
+- ``None``  : inconnu (jamais vérifié, GitHub raw injoignable, ou dépôt
+  inaccessible — sonde API en 401/403/404 après un 404 raw) —
   inconnu ≠ non certifié : une panne réseau ne doit jamais décertifier.
 
 Raison keys (``manifest_reason`` en base) : ``manifest_missing``,
@@ -23,7 +24,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.github_client import fetch_github_raw_with_status, normalize_github_url
+from app.github_client import (
+    fetch_github_json,
+    fetch_github_raw_with_status,
+    normalize_github_url,
+)
 from app.models import GithubRepoCache, utcnow
 
 MANIFEST_FILENAME = "hub-app.yaml"
@@ -150,9 +155,12 @@ async def check_manifest(
 
     Fetch raw GitHub (PAT via `fetch_github_raw_with_status`), puis routage :
     panne (status 0) ou code ≥ 400 autre que 404 → résultat INCONNU
-    (valid=None, jamais une décertification) ; 404 → `manifest_missing` ;
-    2xx → validation du texte, cross-checkée contre le clone_url canonique
-    reconstruit depuis (owner, repo).
+    (valid=None, jamais une décertification) ; 404 → sonde de l'API
+    `GET /repos/{owner}/{repo}` pour lever l'ambiguïté — sur un dépôt privé
+    avec un token invalide, raw répond 404 MÊME authentifié, il ne faut donc
+    conclure « manifest_missing » que si la sonde confirme l'accès au dépôt
+    (200) ; 2xx → validation du texte, cross-checkée contre le clone_url
+    canonique reconstruit depuis (owner, repo).
     """
     url = (
         f"https://raw.githubusercontent.com/{owner}/{repo}/"
@@ -163,7 +171,22 @@ async def check_manifest(
         # Panne réseau : pas de réponse — inconnu ≠ non certifié.
         return ManifestCheckResult(valid=None, reason_key=None)
     if status == 404:
-        return ManifestCheckResult(valid=False, reason_key=REASON_MISSING)
+        # 404 raw ambigu (cf. docstring) : sonde l'API du dépôt avec les
+        # mêmes informations de token pour distinguer « fichier absent »
+        # (dépôt visible) de « dépôt inaccessible » (token refusé).
+        _, probe_status = await fetch_github_json(
+            f"https://api.github.com/repos/{owner}/{repo}", db
+        )
+        if probe_status == 200:
+            # Dépôt accessible : le manifeste est vraiment absent.
+            return ManifestCheckResult(valid=False, reason_key=REASON_MISSING)
+        if probe_status in (401, 403, 404):
+            # Dépôt inaccessible (token refusé/insuffisant, privé+404) :
+            # aucune certitude sur le fichier → invérifiable, jamais une
+            # décertification.
+            return ManifestCheckResult(valid=None, reason_key=REASON_UNVERIFIABLE)
+        # Sonde en panne (0) ou statut inattendu : neutre, inchangé.
+        return ManifestCheckResult(valid=None, reason_key=None)
     if 200 <= status < 300:
         return validate_manifest_text(
             text, f"https://github.com/{owner}/{repo}.git"

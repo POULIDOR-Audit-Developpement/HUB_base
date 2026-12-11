@@ -1102,9 +1102,22 @@ async def create_app(
             if result.valid is None:
                 # Inconnu ≠ non certifié (invariant fondateur, spec §3) :
                 # panne raw GitHub → motif « invérifiable », jamais une
-                # décertification avec reason_key null.
+                # décertification avec reason_key null. Dépôt inaccessible
+                # après 404 raw (sonde API 401/403/404) : message orienté
+                # token, parité avec la porte /prepare du catalogue.
+                if result.reason_key == REASON_UNVERIFIABLE:
+                    message = (
+                        "Certification impossible à vérifier : accès GitHub refusé "
+                        "pour ce dépôt (token invalide ou dépôt inaccessible). "
+                        "Renouvelez le token depuis la vue Apps GitHub puis réessayez."
+                    )
+                else:
+                    message = (
+                        "GitHub raw injoignable — certificat invérifiable, "
+                        "réessayez ou resynchronisez."
+                    )
                 raise HTTPException(status_code=422, detail={
-                    "message": "GitHub raw injoignable — certificat invérifiable, réessayez ou resynchronisez.",
+                    "message": message,
                     "reason_key": REASON_UNVERIFIABLE})
             elif result.valid is not True:
                 raise HTTPException(status_code=422, detail={

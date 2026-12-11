@@ -7,7 +7,7 @@ from sqlalchemy import select
 from app.models import GithubRepoCache
 from app.hub_app_manifest import (validate_manifest_text, check_manifest,
                                   update_cache_manifest, ManifestCheckResult,
-                                  REASON_MISSING,
+                                  REASON_MISSING, REASON_UNVERIFIABLE,
                                   REASON_INVALID_YAML, REASON_SCHEMA_INVALID,
                                   REASON_REPO_MISMATCH)
 from unittest.mock import AsyncMock
@@ -85,10 +85,69 @@ def test_no_repository_field_ok(): assert _reason(VALID_YAML.replace("  reposito
 
 @pytest.mark.asyncio
 async def test_check_manifest_404_is_missing(async_session, monkeypatch):
+    """404 raw + sonde /repos 200 : le dépôt est visible, le fichier est
+    vraiment absent → manifest_missing (comportement historique conservé)."""
     monkeypatch.setattr("app.hub_app_manifest.fetch_github_raw_with_status",
                         AsyncMock(return_value=(None, 404)))
+    monkeypatch.setattr("app.hub_app_manifest.fetch_github_json",
+                        AsyncMock(return_value=(None, 200)))
     r = await check_manifest("org", "repo", "main", async_session)
     assert r.valid is False and r.reason_key == REASON_MISSING
+
+
+# ---------------------------------------------------------------------------
+# Sonde 404 : dépôt inaccessible ≠ fichier absent (repo privé + token invalide
+# → raw répond 404 MÊME authentifié ; seul un 200 de la sonde API autorise
+# à conclure « sans manifeste »).
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_check_manifest_404_probe_repo_ok_is_missing(async_session, monkeypatch):
+    """Raw 404 mais sonde GET /repos/{owner}/{repo} 200 : le dépôt est
+    accessible, le manifeste est absent → manifest_missing (décertification
+    légitime)."""
+    monkeypatch.setattr("app.hub_app_manifest.fetch_github_raw_with_status",
+                        AsyncMock(return_value=(None, 404)))
+    monkeypatch.setattr("app.hub_app_manifest.fetch_github_json",
+                        AsyncMock(return_value=(None, 200)))
+    r = await check_manifest("org", "repo", "main", async_session)
+    assert r.valid is False and r.reason_key == REASON_MISSING
+
+@pytest.mark.asyncio
+async def test_check_manifest_404_repo_invisible_is_unverifiable(async_session, monkeypatch):
+    """Repo privé + token invalide : raw 404 ET sonde 404 → le dépôt est
+    inaccessible (GitHub répond 404 même authentifié) → invérifiable,
+    JAMAIS manifest_missing (le cache peut dire « Certifié »)."""
+    monkeypatch.setattr("app.hub_app_manifest.fetch_github_raw_with_status",
+                        AsyncMock(return_value=(None, 404)))
+    monkeypatch.setattr("app.hub_app_manifest.fetch_github_json",
+                        AsyncMock(return_value=(None, 404)))
+    r = await check_manifest("org", "repo", "main", async_session)
+    assert r.valid is None and r.reason_key == REASON_UNVERIFIABLE
+
+@pytest.mark.asyncio
+async def test_check_manifest_404_token_refused_is_unverifiable(async_session, monkeypatch):
+    """Sonde 401/403 : le token est refusé sur l'API → aucune certitude sur
+    le fichier → invérifiable (inconnu ≠ non certifié)."""
+    monkeypatch.setattr("app.hub_app_manifest.fetch_github_raw_with_status",
+                        AsyncMock(return_value=(None, 404)))
+    for probe_status in (401, 403):
+        monkeypatch.setattr("app.hub_app_manifest.fetch_github_json",
+                            AsyncMock(return_value=(None, probe_status)))
+        r = await check_manifest("org", "repo", "main", async_session)
+        assert r.valid is None and r.reason_key == REASON_UNVERIFIABLE, probe_status
+
+@pytest.mark.asyncio
+async def test_check_manifest_404_probe_down_is_unknown(async_session, monkeypatch):
+    """Sonde en panne (status 0) ou code inattendu : neutre — valid=None,
+    reason_key=None (invariant : une panne ne décertifie jamais)."""
+    monkeypatch.setattr("app.hub_app_manifest.fetch_github_raw_with_status",
+                        AsyncMock(return_value=(None, 404)))
+    for probe_status in (0, 500):
+        monkeypatch.setattr("app.hub_app_manifest.fetch_github_json",
+                            AsyncMock(return_value=(None, probe_status)))
+        r = await check_manifest("org", "repo", "main", async_session)
+        assert r.valid is None and r.reason_key is None, probe_status
 
 @pytest.mark.asyncio
 async def test_check_manifest_network_error_is_unknown(async_session, monkeypatch):

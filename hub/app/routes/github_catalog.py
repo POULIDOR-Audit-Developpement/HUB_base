@@ -395,13 +395,23 @@ async def prepare_app_from_repo(
         # Inconnu ≠ non certifié (invariant fondateur, spec §3) : panne raw
         # GitHub / rate-limit → blocage avec le motif « invérifiable », pas
         # une décertification (« invalide : None » / reason_key null).
+        # Dépôt inaccessible après 404 raw (sonde API 401/403/404) : le
+        # message pointe vers le token — c'est la cause la plus probable.
+        if result.reason_key == REASON_UNVERIFIABLE:
+            message = (
+                "Certification impossible à vérifier : accès GitHub refusé "
+                "pour ce dépôt (token invalide ou dépôt inaccessible). "
+                "Renouvelez le token depuis la vue Apps GitHub puis réessayez."
+            )
+        else:
+            message = (
+                "GitHub raw injoignable — certificat invérifiable, "
+                "réessayez ou resynchronisez."
+            )
         raise HTTPException(
             status_code=422,
             detail={
-                "message": (
-                    "GitHub raw injoignable — certificat invérifiable, "
-                    "réessayez ou resynchronisez."
-                ),
+                "message": message,
                 "reason_key": REASON_UNVERIFIABLE,
             },
         )
