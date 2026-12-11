@@ -51,21 +51,33 @@ async function loadAppsHealth() {
     btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Sondage…';
     const seq = ++_healthRenderSeq;
 
-    // 0) Premier affichage seulement (grille sans carte réelle rendue —
-    //    loader initial ou vide) : skeletons à dimensions réelles. Un
-    //    re-sondage (bouton, SSE) garde l'existant : on ne remet JAMAIS des
-    //    skeletons sur une grille déjà peuplée (anti-clignotement).
+    // 0) Cache de session : les dernières valeurs connues (réponse fraîche du
+    //    précédent sondage complet, < TTL) s'affichent IMMÉDIATEMENT — pas
+    //    d'état « checking », pas de skeletons. Le sondage complet suit et
+    //    met à jour (hauteurs verrouillées : aucune replanification). En cas
+    //    d'échec de sondage, ce cache reste le dernier état connu affiché.
+    var cached = readCachedHealth();
+    if (cached && seq === _healthRenderSeq) {
+        await renderAppsHealth(cached.data, { from_cache_age_s: cached.age_s });
+    }
+
+    // 1) Premier affichage seulement (grille sans carte réelle rendue —
+    //    loader initial ou vide, et AUCUN cache utilisable) : skeletons à
+    //    dimensions réelles. Un re-sondage (bouton, SSE) garde l'existant :
+    //    on ne remet JAMAIS des skeletons sur une grille déjà peuplée
+    //    (anti-clignotement).
     var grid0 = document.getElementById('appsHealthGrid');
-    if (grid0 && !grid0.querySelector('[data-slug]')) {
+    if (!cached && grid0 && !grid0.querySelector('[data-slug]')) {
         grid0.innerHTML = renderAppsHealthSkeletons(12);
     }
 
-    // 1) Rendu IMMÉDIAT : liste des apps (lecture DB, rapide) en état
-    //    « vérification… » — plus d'écran vide pendant le sondage du parc.
-    //    Périmètre IDENTIQUE à /apps/health (is_active && !is_unmanaged) :
-    //    sinon les apps désactivées / non gérées s'affichent en « Sondage… »
-    //    puis disparaissent au rendu final (flash de la grille au chargement).
-    try {
+    // 2) Rendu IMMÉDIAT (SANS cache utilisable) : liste des apps (lecture DB,
+    //    rapide) en état « vérification… » — plus d'écran vide pendant le
+    //    sondage du parc. Périmètre IDENTIQUE à /apps/health (is_active &&
+    //    !is_unmanaged) : sinon les apps désactivées / non gérées s'affichent
+    //    en « Sondage… » puis disparaissent au rendu final (flash de la
+    //    grille au chargement).
+    if (!cached) try {
         const listing = await api.getAllApps('false');
         const raw = Array.isArray(listing) ? listing : (listing.apps || []);
         const probeable = raw.filter(function (a) {
@@ -85,7 +97,8 @@ async function loadAppsHealth() {
         // Non bloquant : le sondage complet rendra les cartes de toute façon.
     }
 
-    // 2) Sondage santé complet (long — timeouts des apps offline) → re-render.
+    // 3) Sondage santé complet (long — timeouts des apps offline) → re-render
+    //    en place + cache de session rafraîchi (renderAppsHealth).
     try {
         const result = await api.getAppsHealth();
         if (seq === _healthRenderSeq) await renderAppsHealth(result);
@@ -129,6 +142,42 @@ var _healthBySlug = {};
 // sans capture DOM fragile.
 var _activityBySlug = {}; // slug -> { label, detail?, step?, total? }
 
+// Cache de SESSION des dernières valeurs de santé — même philosophie que le
+// centre « Mises à jour » (checks en session) : au rechargement de la page ou
+// au re-sondage, les dernières valeurs connues s'affichent IMMÉDIATEMENT
+// (pas d'état « checking », pas de skeletons), le sondage complet suit et
+// met à jour. Écrit UNIQUEMENT sur une réponse fraîche du sondage complet ;
+// en cas d'échec de sondage, le cache est conservé (dernier état connu).
+var AHC2_CACHE_KEY = 'appsHealth.v1';
+var AHC2_CACHE_TTL_MS = 10 * 60 * 1000; // au-delà : valeurs trop vieilles → comportement « premier chargement »
+
+function cacheHealth(data) {
+    try {
+        sessionStorage.setItem(AHC2_CACHE_KEY, JSON.stringify({
+            fetched_at: new Date().toISOString(),
+            data: data,
+        }));
+    } catch (e) {
+        // Quota dépassé / navigation privée : le cache est un confort, jamais
+        // une dépendance — silencieux.
+    }
+}
+
+function readCachedHealth() {
+    try {
+        var raw = sessionStorage.getItem(AHC2_CACHE_KEY);
+        if (!raw) return null;
+        var parsed = JSON.parse(raw);
+        var ts = parsed && parsed.fetched_at ? Date.parse(parsed.fetched_at) : NaN;
+        if (!Number.isFinite(ts) || (Date.now() - ts) > AHC2_CACHE_TTL_MS) return null;
+        var data = parsed && parsed.data;
+        if (!data || !Array.isArray(data.apps) || !data.apps.length || !data.summary) return null;
+        return { data: data, age_s: Math.max(0, Math.round((Date.now() - ts) / 1000)) };
+    } catch (e) {
+        return null; // JSON corrompu / storage inaccessible : comportement standard
+    }
+}
+
 // Stabilité layout (anti-CLS) : dimensions VERROUILLÉES des cartes santé,
 // calées sur la hauteur NATURELLE du cas nominal max (online : corps 2 lignes
 // = 51px, carte = 143px — mesuré en runtime). Le corps réserve ces 2 lignes
@@ -161,7 +210,8 @@ window.AppHealthActivity = {
     },
 };
 
-async function renderAppsHealth(data) {
+async function renderAppsHealth(data, opts) {
+    const fromCache = !!(opts && opts.from_cache_age_s != null);
     const summary = data.summary;
     const sumEl = document.getElementById('appsHealthSummary');
     sumEl.innerHTML =
@@ -170,6 +220,10 @@ async function renderAppsHealth(data) {
         (summary.degraded > 0 ? ' · <span style="color:#f59e0b;">●</span> ' + summary.degraded + ' degrade' : '') +
         (summary.stopped > 0 ? ' · <span style="color:#94a3b8;">●</span> ' + summary.stopped + ' stoppée(s)' : '') +
         ' · ' + summary.total + ' apps' +
+        (fromCache
+            ? ' · <span title="Valeurs du cache de session — le sondage complet est en cours">il y a '
+              + opts.from_cache_age_s + ' s</span>'
+            : '') +
         '<span style="float:right;display:inline-block;font-size:9.5px;background:#eef2ff;color:#4338ca;'
         + 'border-radius:5px;padding:2px 6px;font-weight:600;">Live SSE · maj au changement</span>';
 
@@ -182,6 +236,11 @@ async function renderAppsHealth(data) {
     // Le filtre actif doit s'appliquer dès ce re-rendu complet (sinon la grille
     // réapparaît non filtrée jusqu'aux mises à jour SSE ciblées).
     _applyHealthFilters();
+
+    // Cache de session : uniquement des données FRAÎCHES (réponse du sondage
+    // complet). Un rendu depuis le cache ne réécrit pas fetched_at — l'âge
+    // affiché reste exact.
+    if (!fromCache) cacheHealth(data);
 
     // États atelier : rendus DIRECTEMENT par renderAppCard depuis le payload
     // agrégé (app.workshop) — plus de vague de N x GET /{slug}/workshop.
