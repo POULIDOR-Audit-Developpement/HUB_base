@@ -1,6 +1,6 @@
 # HUB — Hub central POULIDOR
 
-![version](https://img.shields.io/badge/version-3.106.2-blue)
+![version](https://img.shields.io/badge/version-3.133.1-blue)
 
 Portail central du parc POULIDOR : **authentification SSO**, registre des applications,
 messagerie, sauvegardes et administration. Toutes les applications du parc s'y
@@ -31,9 +31,12 @@ authentifient et y trouvent leurs services communs — l'alternative légère et
   quiesce DB) et **snapshots complets chiffrés du Hub** (pg_dump + secrets + config),
   export S3/MinIO optionnel, restauration bare-metal.
 - **Santé & pilotage** — health checks des apps, vérification de compatibilité socle,
-  scan du socket Docker, audit (logs, sessions actives, KPIs d'usage).
+  scan du socket Docker, audit (logs, sessions actives, KPIs d'usage), **centre de
+  mises à jour** : Hub, socle et applications mis à jour par le moteur de la station,
+  avec plan confirmé, journal en direct et retours arrière.
 - **Atelier & déploiement** — cycle atelier (workshop) pilotable depuis l'UI, déploiement
-  d'apps depuis un repo Git, catalogue GitHub.
+  d'apps depuis un repo Git, installation depuis le catalogue GitHub en une transaction
+  serveur.
 - **Réseau & sécurité** — PKI interne auto-générée (HTTPS dual-stack :80/:443), serveur
   **WireGuard VPN** intégré, whitelist réseaux, allocation de ports et sous-réseaux apps.
 
@@ -103,7 +106,7 @@ boot (`hub/pki.py`).
 
 ```
 HUB_base/
-├── hub/            ← Backend FastAPI : app/, routes/ (23 routeurs), migrations/, tests/
+├── hub/            ← Backend FastAPI : app/, routes/ (33 routeurs), migrations/, tests/
 ├── frontend/       ← SPA vanilla JS servie par nginx (public/, js/modules/)
 ├── docs/           ← Guides : installation, admin, architecture, HTTPS, cahier des charges
 ├── scripts/        ← gen-secrets.sh, migration secrets legacy
@@ -147,7 +150,7 @@ git submodule update --init --recursive
 
 ## Versionnage
 
-`VERSION` fait foi (actuellement 3.106.1), synchronisée dans le frontend par
+`VERSION` fait foi (actuellement 3.133.1), synchronisée dans le frontend par
 `sync_version.py`. Historique : [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
